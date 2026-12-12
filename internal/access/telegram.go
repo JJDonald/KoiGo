@@ -246,19 +246,49 @@ func NewTelegramAuthorizer(st *store.Store, keys *store.CryptoKeyRing, policy Te
 	}, nil
 }
 
+func normalizeEvalTime(now time.Time) time.Time {
+	if now.IsZero() {
+		return time.Time{}
+	}
+	return now.UTC()
+}
+
+func (a *TelegramAuthorizer) buildPrincipal(st store.TelegramGrantState) *Principal {
+	if !st.EffectiveUse || !a.execPolicyReady {
+		return nil
+	}
+	role := "user"
+	if st.Admin.Effective {
+		role = "admin"
+	}
+	return &Principal{
+		ID:                   st.OwnerNamespaceID,
+		Name:                 st.IdentityID, // opaque internal ID, never raw UID or username
+		Role:                 role,
+		AllowedBackends:      cloneStringSet(a.allowedBackends),
+		AllowedModes:         cloneStringSet(a.allowedModes),
+		MaxConcurrency:       a.policy.MaxConcurrency,
+		MaxQueueDepth:        a.policy.MaxQueueDepth,
+		MaxNodesPerTask:      a.policy.MaxNodesPerTask,
+		DailyNodeUnitLimit:   a.policy.DailyNodeUnitLimit,
+		DailyWorkLimit:       a.policy.DailyWorkLimit,
+		MaxDownloadDurationS: a.policy.MaxDownloadDurationS,
+		MaxDownloadThreads:   a.policy.MaxDownloadThreads,
+	}
+}
+
 // ResolveSubject reads live subject state from SQLite at `now` (UTC).
+// When `now` is zero, it is passed through as zero so the store captures the real UTC time
+// inside the SQLite read transaction AFTER reading grant rows (preventing pre-wait clock skew).
 // Personal actors and group actors are strictly separated; groups can never masquerade as personal users.
 func (a *TelegramAuthorizer) ResolveSubject(ctx context.Context, actor VerifiedTelegramIdentity, now time.Time) (ResolvedTelegramSubject, error) {
-	if now.IsZero() {
-		now = time.Now().UTC()
-	}
-	now = now.UTC()
+	evalTime := normalizeEvalTime(now)
 
 	if actor.Kind == TelegramActorGroup {
 		if actor.ChatID >= 0 || actor.IsAnonymousAdmin || actor.IsBot {
 			return ResolvedTelegramSubject{}, ErrInvalidTelegramActor
 		}
-		gs, err := a.store.LookupGroupGrantState(ctx, a.keys, actor.ChatID, now)
+		gs, err := a.store.LookupGroupGrantState(ctx, a.keys, actor.ChatID, evalTime)
 		if err != nil {
 			return ResolvedTelegramSubject{}, err
 		}
@@ -276,7 +306,7 @@ func (a *TelegramAuthorizer) ResolveSubject(ctx context.Context, actor VerifiedT
 		return ResolvedTelegramSubject{}, ErrInvalidTelegramActor
 	}
 
-	st, err := a.store.LookupTelegramGrantState(ctx, a.keys, actor.UserID, now)
+	st, err := a.store.LookupTelegramGrantState(ctx, a.keys, actor.UserID, evalTime)
 	if err != nil {
 		return ResolvedTelegramSubject{}, err
 	}
@@ -302,27 +332,7 @@ func (a *TelegramAuthorizer) ResolveSubject(ctx context.Context, actor VerifiedT
 		EffectiveFullIP:      st.EffectiveFullIP,
 		FullIPExpiresAt:      st.FullIP.ExpiresAt,
 		ExecutionPolicyReady: a.execPolicyReady,
-	}
-
-	if res.EffectiveUse && a.execPolicyReady {
-		role := "user"
-		if res.IsAdmin {
-			role = "admin"
-		}
-		res.Principal = &Principal{
-			ID:                   st.OwnerNamespaceID,
-			Name:                 st.IdentityID, // opaque internal ID, never raw UID or username
-			Role:                 role,
-			AllowedBackends:      cloneStringSet(a.allowedBackends),
-			AllowedModes:         cloneStringSet(a.allowedModes),
-			MaxConcurrency:       a.policy.MaxConcurrency,
-			MaxQueueDepth:        a.policy.MaxQueueDepth,
-			MaxNodesPerTask:      a.policy.MaxNodesPerTask,
-			DailyNodeUnitLimit:   a.policy.DailyNodeUnitLimit,
-			DailyWorkLimit:       a.policy.DailyWorkLimit,
-			MaxDownloadDurationS: a.policy.MaxDownloadDurationS,
-			MaxDownloadThreads:   a.policy.MaxDownloadThreads,
-		}
+		Principal:            a.buildPrincipal(st),
 	}
 	return res, nil
 }
@@ -333,10 +343,7 @@ func (a *TelegramAuthorizer) CheckInviteGroup(ctx context.Context, chatID int64,
 	if chatID >= 0 {
 		return InviteGroupDecision{Allowed: false, ReasonCode: "invalid_group_chat_id"}
 	}
-	if now.IsZero() {
-		now = time.Now().UTC()
-	}
-	gs, err := a.store.LookupGroupGrantState(ctx, a.keys, chatID, now.UTC())
+	gs, err := a.store.LookupGroupGrantState(ctx, a.keys, chatID, normalizeEvalTime(now))
 	if err != nil {
 		return InviteGroupDecision{Allowed: false, ReasonCode: "storage_error"}
 	}
@@ -356,14 +363,12 @@ func (a *TelegramAuthorizer) CheckInviteGroup(ctx context.Context, chatID int64,
 
 // CheckTaskEligibility performs a live (uncached) authorization check suitable for re-verification
 // before submit, claim, read, and send. Never widens unconfigured backends, modes, or quotas.
+// When `now` is zero, the store captures live UTC time inside the read transaction after reading grants.
 func (a *TelegramAuthorizer) CheckTaskEligibility(ctx context.Context, actor VerifiedTelegramIdentity, backendID, mode string, now time.Time) TaskEligibilityDecision {
 	if !actor.IsVerifiedPersonal() {
 		return TaskEligibilityDecision{Allowed: false, ReasonCode: "non_personal_or_anonymous_actor"}
 	}
-	if now.IsZero() {
-		now = time.Now().UTC()
-	}
-	st, err := a.store.LookupTelegramGrantState(ctx, a.keys, actor.UserID, now.UTC())
+	st, err := a.store.LookupTelegramGrantState(ctx, a.keys, actor.UserID, normalizeEvalTime(now))
 	if err != nil {
 		return TaskEligibilityDecision{Allowed: false, ReasonCode: "storage_error"}
 	}
@@ -419,31 +424,29 @@ func (a *TelegramAuthorizer) CheckTaskEligibility(ctx context.Context, actor Ver
 			}
 		}
 	}
-	subj, err := a.ResolveSubject(ctx, actor, now)
-	if err != nil || !subj.EffectiveUse || subj.Principal == nil {
+	principal := a.buildPrincipal(st)
+	if principal == nil {
 		return TaskEligibilityDecision{Allowed: false, ReasonCode: "storage_error"}
 	}
 	return TaskEligibilityDecision{
 		Allowed:    true,
 		ReasonCode: "allowed",
-		IdentityID: subj.IdentityID,
-		OwnerID:    subj.OwnerID,
-		Revision:   subj.Revision,
-		Principal:  subj.Principal,
+		IdentityID: st.IdentityID,
+		OwnerID:    st.OwnerNamespaceID,
+		Revision:   st.Revision,
+		Principal:  principal,
 	}
 }
 
 // GetOwnedPrivateRule decrypts an active private rule strictly for its verified, currently-authorized owner.
 // Cross-user rules and quarantined/disabled rules are treated as invisible (store.ErrNotFound).
 // Revoked/expired users receive ErrForbidden while their persisted rules remain intact in SQLite.
+// When `now` is zero, the store captures live UTC time inside the read transaction after reading grants.
 func (a *TelegramAuthorizer) GetOwnedPrivateRule(ctx context.Context, actor VerifiedTelegramIdentity, exactRuleName string, now time.Time) (*store.OwnedPrivateRule, error) {
 	if !actor.IsVerifiedPersonal() {
 		return nil, ErrInvalidTelegramActor
 	}
-	if now.IsZero() {
-		now = time.Now().UTC()
-	}
-	st, err := a.store.LookupTelegramGrantState(ctx, a.keys, actor.UserID, now.UTC())
+	st, err := a.store.LookupTelegramGrantState(ctx, a.keys, actor.UserID, normalizeEvalTime(now))
 	if err != nil {
 		return nil, err
 	}
@@ -465,14 +468,12 @@ func (a *TelegramAuthorizer) GetOwnedPrivateRule(ctx context.Context, actor Veri
 
 // ListOwnedPrivateRules decrypts ONLY status='active' private rules owned by the verified,
 // currently-authorized personal actor. Admins have no bulk cross-user plaintext read access.
+// When `now` is zero, the store captures live UTC time inside the read transaction after reading grants.
 func (a *TelegramAuthorizer) ListOwnedPrivateRules(ctx context.Context, actor VerifiedTelegramIdentity, now time.Time) ([]store.OwnedPrivateRule, error) {
 	if !actor.IsVerifiedPersonal() {
 		return nil, ErrInvalidTelegramActor
 	}
-	if now.IsZero() {
-		now = time.Now().UTC()
-	}
-	st, err := a.store.LookupTelegramGrantState(ctx, a.keys, actor.UserID, now.UTC())
+	st, err := a.store.LookupTelegramGrantState(ctx, a.keys, actor.UserID, normalizeEvalTime(now))
 	if err != nil {
 		return nil, err
 	}
@@ -488,7 +489,7 @@ func (a *TelegramAuthorizer) ListOwnedPrivateRules(ctx context.Context, actor Ve
 //   - personal 1:1 private DM (ChatType==ChatPrivate && ChatID==UserID>0)
 //   - NOT normal redacted topology, NOT invite callback back to group, NOT retest without clear origin
 //   - raw command explicitly allowlisted in policy.AllowedFullIPCommands
-//   - active general `use` eligibility at `now` UTC (`now >= expires_at` => expired)
+//   - active general `use` eligibility at `now` UTC (`now >= expires_at` => expired; zero `now` evaluated inside tx)
 //   - EITHER active independent `full_ip` grant at `now` UTC OR explicit `policy.AdminFullIPExempt && active admin`
 //   - fail-closed on storage error or unknown state
 func (a *TelegramAuthorizer) DecideFullIP(ctx context.Context, req FullIPRequest, now time.Time) FullIPDecision {
@@ -519,10 +520,7 @@ func (a *TelegramAuthorizer) DecideFullIP(ctx context.Context, req FullIPRequest
 		return FullIPDecision{Allowed: false, ReasonCode: "command_not_allowed"}
 	}
 
-	if now.IsZero() {
-		now = time.Now().UTC()
-	}
-	st, err := a.store.LookupTelegramGrantState(ctx, a.keys, req.Actor.UserID, now.UTC())
+	st, err := a.store.LookupTelegramGrantState(ctx, a.keys, req.Actor.UserID, normalizeEvalTime(now))
 	if err != nil {
 		return FullIPDecision{Allowed: false, ReasonCode: "storage_error"}
 	}

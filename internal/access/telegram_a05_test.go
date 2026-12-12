@@ -3,11 +3,14 @@ package access_test
 import (
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -590,4 +593,334 @@ func TestM07R01NaturalExpiryRegrantNeverResurrectsFullIPAndPreservesInValidityRe
 	if d := tgAuth.DecideFullIP(ctx, access.FullIPRequest{Actor: dmActor(uid), RawCommand: "topo"}, t0.Add(17*time.Minute)); d.Allowed {
 		t.Fatalf("old full_ip replay must NOT resurrect full_ip, got %+v", d)
 	}
+}
+
+func TestM07LockWaitLiveReadSemantics(t *testing.T) {
+	ctx := context.Background()
+	_, _, keys := setupA05Keys(t)
+
+	const userUID int64 = 9007199254745001
+	const userUIDStr = "9007199254745001"
+	const ruleName = "UserLockWaitRule"
+
+	tmpDir := t.TempDir()
+	dbPath := filepath.Join(tmpDir, "private", "m07-lockwait.db")
+	dummyCfg := filepath.Join(tmpDir, "src.yaml")
+
+	// Seed user with active use grant and an active private rule via M06 trial migration batch.
+	if _, err := store.ApplyTrialMigration(ctx, dbPath, dummyCfg, keys, store.TrialMigrationBatch{
+		PlanID:        "mp1_m07_lockwait_seed_001",
+		PolicyVersion: "m06-v2",
+		SourceSHA256:  "seed-sha",
+		CountsJSON:    `{"identities":1,"private_rules":1}`,
+		BuildReceipt: func(runID string, appliedAt time.Time, auditOps int) (string, error) {
+			b, err := json.Marshal(map[string]any{"run_id": runID, "audit_ops": auditOps})
+			return string(b), err
+		},
+		Identities: []store.TrialIdentityInput{{
+			Key:         "u1",
+			Kind:        store.IdentityKindTelegramUID,
+			LookupValue: userUIDStr,
+			Profile:     store.IdentityProfile{Kind: store.IdentityKindTelegramUID, TelegramUID: userUIDStr},
+			Source:      "koipy_yaml",
+			Grants: []store.TrialGrantInput{{
+				Permission: store.PermissionUse,
+				Enabled:    true,
+				Source:     "koipy_yaml:user",
+				ReasonCode: "seed_use",
+			}},
+		}},
+		PrivateRules: []store.TrialPrivateRuleInput{{
+			OwnerKey:  "u1",
+			ExactName: ruleName,
+			Status:    store.PrivateRuleStatusActive,
+			Payload: store.PrivateRulePayload{
+				PayloadVersion: store.TrialPayloadFormatVersion,
+				Name:           ruleName,
+				URL:            "https://sub.example.invalid/lockwait-user",
+				SourceIndex:    0,
+			},
+		}},
+	}); err != nil {
+		t.Fatalf("ApplyTrialMigration seed: %v", err)
+	}
+
+	st, err := store.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	tgAuth, err := access.NewTelegramAuthorizer(st, keys, access.TelegramPolicy{
+		AllowedBackends:       []string{"east"},
+		AllowedModes:          []string{"ping"},
+		MaxConcurrency:        1,
+		MaxQueueDepth:         4,
+		MaxNodesPerTask:       20,
+		DailyNodeUnitLimit:    100,
+		DailyWorkLimit:        200,
+		AdminFullIPExempt:     false,
+		AllowedFullIPCommands: []string{"topo"},
+	})
+	if err != nil {
+		t.Fatalf("NewTelegramAuthorizer: %v", err)
+	}
+
+	holdDBConn := func(t *testing.T, blockerUID int64, idemKey string) func() {
+		t.Helper()
+		locked := make(chan struct{})
+		release := make(chan struct{})
+		done := make(chan error, 1)
+		go func() {
+			_, err := st.ChangeTelegramGrant(ctx, keys, store.GrantChangeInput{
+				CallerID:         "m07-lock-blocker",
+				IdempotencyKey:   idemKey,
+				TelegramUID:      blockerUID,
+				Permission:       store.PermissionUse,
+				Enabled:          true,
+				ExpectedRevision: 0,
+				CommitHook: func(tx *sql.Tx) error {
+					close(locked)
+					<-release
+					return tx.Commit()
+				},
+			})
+			done <- err
+		}()
+		<-locked
+		return func() {
+			close(release)
+			if err := <-done; err != nil {
+				t.Fatalf("blocker tx failed: %v", err)
+			}
+		}
+	}
+
+	type fiveReadResults struct {
+		fullIPDec access.FullIPDecision
+		subj      access.ResolvedTelegramSubject
+		subjErr   error
+		eligDec   access.TaskEligibilityDecision
+		rule      *store.OwnedPrivateRule
+		ruleErr   error
+		rules     []store.OwnedPrivateRule
+		rulesErr  error
+	}
+
+	// launchAllFiveLiveStarts runs all 5 M07 read methods concurrently with zero `now` (live clock)
+	// and waits until every goroutine has started and entered the DB queue wait.
+	launchAllFiveLive := func() (started <-chan struct{}, done <-chan fiveReadResults) {
+		stCh := make(chan struct{})
+		resCh := make(chan fiveReadResults, 1)
+		go func() {
+			var res fiveReadResults
+			var startWG, endWG sync.WaitGroup
+			startWG.Add(5)
+			endWG.Add(5)
+
+			go func() {
+				defer endWG.Done()
+				startWG.Done()
+				res.fullIPDec = tgAuth.DecideFullIP(ctx, access.FullIPRequest{
+					Actor:      dmActor(userUID),
+					RawCommand: "/topo",
+				}, time.Time{})
+			}()
+			go func() {
+				defer endWG.Done()
+				startWG.Done()
+				res.subj, res.subjErr = tgAuth.ResolveSubject(ctx, dmActor(userUID), time.Time{})
+			}()
+			go func() {
+				defer endWG.Done()
+				startWG.Done()
+				res.eligDec = tgAuth.CheckTaskEligibility(ctx, dmActor(userUID), "east", "ping", time.Time{})
+			}()
+			go func() {
+				defer endWG.Done()
+				startWG.Done()
+				res.rule, res.ruleErr = tgAuth.GetOwnedPrivateRule(ctx, dmActor(userUID), ruleName, time.Time{})
+			}()
+			go func() {
+				defer endWG.Done()
+				startWG.Done()
+				res.rules, res.rulesErr = tgAuth.ListOwnedPrivateRules(ctx, dmActor(userUID), time.Time{})
+			}()
+
+			startWG.Wait()
+			close(stCh)
+			endWG.Wait()
+			resCh <- res
+		}()
+		return stCh, resCh
+	}
+
+	rev := int64(1)
+
+	// Scenario 1: `use` expires while all 5 live M07 reads are queued waiting on DB (`full_ip` is permanent).
+	// Every FIRST call MUST observe post-wait expiry without needing a second query.
+	t.Run("use_expires_during_db_wait_first_call_denies", func(t *testing.T) {
+		useExp := time.Now().UTC().Add(650 * time.Millisecond).Truncate(time.Millisecond)
+		r1, err := st.ChangeTelegramGrant(ctx, keys, store.GrantChangeInput{
+			CallerID: "portal", IdempotencyKey: "m07-lw-1-use",
+			TelegramUID: userUID, Permission: store.PermissionUse, Enabled: true,
+			ExpiresAt: &useExp, ExpectedRevision: rev,
+		})
+		if err != nil {
+			t.Fatalf("set short use: %v", err)
+		}
+		rev = r1.Revision
+		r2, err := st.ChangeTelegramGrant(ctx, keys, store.GrantChangeInput{
+			CallerID: "portal", IdempotencyKey: "m07-lw-1-ip",
+			TelegramUID: userUID, Permission: store.PermissionFullIP, Enabled: true,
+			ExpectedRevision: rev,
+		})
+		if err != nil {
+			t.Fatalf("set permanent full_ip: %v", err)
+		}
+		rev = r2.Revision
+
+		release := holdDBConn(t, 9007199254745091, "m07-lw-1-blocker")
+		startedCh, resCh := launchAllFiveLive()
+		<-startedCh
+		time.Sleep(60 * time.Millisecond)
+		if !time.Now().UTC().Before(useExp) {
+			release()
+			t.Fatalf("reads did not queue strictly before useExp")
+		}
+		// Keep DB connection blocked until strictly AFTER useExp (+180ms), then release!
+		time.Sleep(time.Until(useExp) + 180*time.Millisecond)
+		release()
+
+		res := <-resCh
+		if res.fullIPDec.Allowed || res.fullIPDec.ReasonCode != "use_expired" {
+			t.Fatalf("first DecideFullIP must deny with use_expired after DB wait, got %+v", res.fullIPDec)
+		}
+		if res.subjErr != nil || res.subj.EffectiveUse || res.subj.EffectiveFullIP || res.subj.Principal != nil {
+			t.Fatalf("first ResolveSubject must report expired use/full_ip, got subj=%+v err=%v", res.subj, res.subjErr)
+		}
+		if res.eligDec.Allowed || res.eligDec.ReasonCode != "use_expired" {
+			t.Fatalf("first CheckTaskEligibility must deny with use_expired, got %+v", res.eligDec)
+		}
+		if !errors.Is(res.ruleErr, access.ErrForbidden) {
+			t.Fatalf("first GetOwnedPrivateRule must return ErrForbidden, got rule=%+v err=%v", res.rule, res.ruleErr)
+		}
+		if !errors.Is(res.rulesErr, access.ErrForbidden) {
+			t.Fatalf("first ListOwnedPrivateRules must return ErrForbidden, got rules=%+v err=%v", res.rules, res.rulesErr)
+		}
+
+		// Explicit fixed time BEFORE useExp MUST still preserve deterministic test semantics!
+		fixedBefore := useExp.Add(-100 * time.Millisecond)
+		if dec := tgAuth.DecideFullIP(ctx, access.FullIPRequest{Actor: dmActor(userUID), RawCommand: "/topo"}, fixedBefore); !dec.Allowed || dec.ReasonCode != "allowed_by_full_ip_grant" {
+			t.Fatalf("explicit fixed time before expiry should still allow, got %+v", dec)
+		}
+		if r, err := tgAuth.GetOwnedPrivateRule(ctx, dmActor(userUID), ruleName, fixedBefore); err != nil || r.Payload.Name != ruleName {
+			t.Fatalf("explicit fixed time GetOwnedPrivateRule should still allow, got r=%+v err=%v", r, err)
+		}
+	})
+
+	// Scenario 2: `full_ip` expires while live M07 reads are queued waiting on DB (`use` remains permanent).
+	// First DecideFullIP / ResolveSubject MUST deny full_ip while general use & private rules remain allowed.
+	t.Run("full_ip_expires_during_db_wait_first_call_denies", func(t *testing.T) {
+		r1, err := st.ChangeTelegramGrant(ctx, keys, store.GrantChangeInput{
+			CallerID: "portal", IdempotencyKey: "m07-lw-2-use",
+			TelegramUID: userUID, Permission: store.PermissionUse, Enabled: true,
+			ExpectedRevision: rev,
+		})
+		if err != nil {
+			t.Fatalf("restore permanent use: %v", err)
+		}
+		rev = r1.Revision
+
+		fullIPExp := time.Now().UTC().Add(650 * time.Millisecond).Truncate(time.Millisecond)
+		r2, err := st.ChangeTelegramGrant(ctx, keys, store.GrantChangeInput{
+			CallerID: "portal", IdempotencyKey: "m07-lw-2-ip",
+			TelegramUID: userUID, Permission: store.PermissionFullIP, Enabled: true,
+			ExpiresAt: &fullIPExp, ExpectedRevision: rev,
+		})
+		if err != nil {
+			t.Fatalf("set short full_ip: %v", err)
+		}
+		rev = r2.Revision
+
+		release := holdDBConn(t, 9007199254745092, "m07-lw-2-blocker")
+		startedCh, resCh := launchAllFiveLive()
+		<-startedCh
+		time.Sleep(60 * time.Millisecond)
+		if !time.Now().UTC().Before(fullIPExp) {
+			release()
+			t.Fatalf("reads did not queue strictly before fullIPExp")
+		}
+		time.Sleep(time.Until(fullIPExp) + 180*time.Millisecond)
+		release()
+
+		res := <-resCh
+		if res.fullIPDec.Allowed || res.fullIPDec.ReasonCode != "full_ip_expired" {
+			t.Fatalf("first DecideFullIP must deny with full_ip_expired after DB wait, got %+v", res.fullIPDec)
+		}
+		if res.subjErr != nil || !res.subj.EffectiveUse || !res.subj.FullIPGrantEnabled || res.subj.EffectiveFullIP {
+			t.Fatalf("first ResolveSubject must report use=true full_ip=false, got subj=%+v err=%v", res.subj, res.subjErr)
+		}
+		if !res.eligDec.Allowed || res.eligDec.ReasonCode != "allowed" {
+			t.Fatalf("first CheckTaskEligibility must stay allowed when only full_ip expired, got %+v", res.eligDec)
+		}
+		if res.ruleErr != nil || res.rule == nil || res.rule.Payload.Name != ruleName {
+			t.Fatalf("first GetOwnedPrivateRule must stay allowed when only full_ip expired, got rule=%+v err=%v", res.rule, res.ruleErr)
+		}
+		if res.rulesErr != nil || len(res.rules) != 1 {
+			t.Fatalf("first ListOwnedPrivateRules must stay allowed when only full_ip expired, got rules=%+v err=%v", res.rules, res.rulesErr)
+		}
+
+		// Explicit fixed time before fullIPExp preserves deterministic fixed-clock semantics.
+		if dec := tgAuth.DecideFullIP(ctx, access.FullIPRequest{Actor: dmActor(userUID), RawCommand: "/topo"}, fullIPExp.Add(-100*time.Millisecond)); !dec.Allowed || dec.ReasonCode != "allowed_by_full_ip_grant" {
+			t.Fatalf("explicit fixed time before fullIPExp should allow, got %+v", dec)
+		}
+	})
+
+	// Scenario 3: Live M07 reads wait behind DB lock and complete strictly WITHIN validity -> all 5 allow on first call.
+	t.Run("within_validity_after_db_wait_first_call_allows", func(t *testing.T) {
+		useExp := time.Now().UTC().Add(10 * time.Second).Truncate(time.Millisecond)
+		fullIPExp := time.Now().UTC().Add(8 * time.Second).Truncate(time.Millisecond)
+		r1, err := st.ChangeTelegramGrant(ctx, keys, store.GrantChangeInput{
+			CallerID: "portal", IdempotencyKey: "m07-lw-3-use",
+			TelegramUID: userUID, Permission: store.PermissionUse, Enabled: true,
+			ExpiresAt: &useExp, ExpectedRevision: rev,
+		})
+		if err != nil {
+			t.Fatalf("set valid use: %v", err)
+		}
+		rev = r1.Revision
+		r2, err := st.ChangeTelegramGrant(ctx, keys, store.GrantChangeInput{
+			CallerID: "portal", IdempotencyKey: "m07-lw-3-ip",
+			TelegramUID: userUID, Permission: store.PermissionFullIP, Enabled: true,
+			ExpiresAt: &fullIPExp, ExpectedRevision: rev,
+		})
+		if err != nil {
+			t.Fatalf("set valid full_ip: %v", err)
+		}
+		rev = r2.Revision
+
+		release := holdDBConn(t, 9007199254745093, "m07-lw-3-blocker")
+		startedCh, resCh := launchAllFiveLive()
+		<-startedCh
+		time.Sleep(120 * time.Millisecond)
+		release()
+
+		res := <-resCh
+		if !res.fullIPDec.Allowed || res.fullIPDec.ReasonCode != "allowed_by_full_ip_grant" {
+			t.Fatalf("first DecideFullIP within validity must allow, got %+v", res.fullIPDec)
+		}
+		if res.subjErr != nil || !res.subj.EffectiveUse || !res.subj.EffectiveFullIP || res.subj.Principal == nil {
+			t.Fatalf("first ResolveSubject within validity must allow, got subj=%+v err=%v", res.subj, res.subjErr)
+		}
+		if !res.eligDec.Allowed || res.eligDec.ReasonCode != "allowed" {
+			t.Fatalf("first CheckTaskEligibility within validity must allow, got %+v", res.eligDec)
+		}
+		if res.ruleErr != nil || res.rule == nil || res.rule.Payload.Name != ruleName {
+			t.Fatalf("first GetOwnedPrivateRule within validity must succeed, got rule=%+v err=%v", res.rule, res.ruleErr)
+		}
+		if res.rulesErr != nil || len(res.rules) != 1 || res.rules[0].Payload.Name != ruleName {
+			t.Fatalf("first ListOwnedPrivateRules within validity must succeed, got rules=%+v err=%v", res.rules, res.rulesErr)
+		}
+	})
 }
