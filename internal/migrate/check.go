@@ -89,13 +89,7 @@ func updateSectionDispositions(sections []SectionSummary, col *Collector) []Sect
 	return out
 }
 
-// Placeholder analysis types populated progressively in M04-M05.
-type m04Result struct{}
-
-func analyzeM04(doc *KoipyDoc, resourcesRoot string, m02 *m02Result, m03 *m03Result, counts *Counts, col *Collector) *m04Result {
-	return &m04Result{}
-}
-
+// Placeholder analysis hook populated in M05.
 func buildM05Previews(doc *KoipyDoc, m02 *m02Result, m03 *m03Result, m04 *m04Result, counts *Counts, col *Collector) []CommandPreview {
 	return []CommandPreview{}
 }
