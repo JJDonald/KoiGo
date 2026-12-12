@@ -125,20 +125,24 @@ var dangerousNodeKeys = map[string]string{
 	"cmd":                 "external_script_option",
 }
 
-// forbiddenProxyTypes are Clash pseudo/local-routing proxy types that bypass or redirect traffic locally.
-var forbiddenProxyTypes = map[string]struct{}{
-	"direct":       {},
-	"reject":       {},
-	"reject-drop":  {},
-	"pass":         {},
-	"compatible":   {},
-	"dns":          {},
-	"relay":        {},
-	"load-balance": {},
-	"url-test":     {},
-	"fallback":     {},
-	"select":       {},
-	"file":         {},
+// allowedProxyTypes is the explicit allowlist of Clash/Mihomo proxy protocols accepted by KoiGo v0.2 (R05).
+// Any local/pseudo routing type (direct, reject, relay, dns, file, select, etc.) or unknown protocol
+// string is rejected before task admission and quota reservation across inline, subscription, and Sub-Store.
+var allowedProxyTypes = map[string]struct{}{
+	"ss":        {},
+	"ssr":       {},
+	"vmess":     {},
+	"vless":     {},
+	"trojan":    {},
+	"snell":     {},
+	"socks5":    {},
+	"http":      {},
+	"hysteria":  {},
+	"hysteria2": {},
+	"tuic":      {},
+	"wireguard": {},
+	"anytls":    {},
+	"mieru":     {},
 }
 
 // forbiddenDomainSuffixes are always rejected regardless of admin allowlists.
@@ -218,11 +222,11 @@ func (p NodePolicy) ValidateNodeYAML(payload string) error {
 			Message:    "node missing required type field",
 		}
 	}
-	if _, bad := forbiddenProxyTypes[proxyType]; bad {
+	if _, supported := allowedProxyTypes[proxyType]; !supported {
 		return &api.ImportError{
 			HTTPStatus: http.StatusUnprocessableEntity,
-			Code:       "forbidden_node_type",
-			Message:    "node proxy type is not permitted",
+			Code:       "unsupported_node_type",
+			Message:    "node proxy type is not supported",
 		}
 	}
 

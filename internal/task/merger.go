@@ -18,6 +18,10 @@ type MergerOptions struct {
 
 	// Mode selects mode-specific T10 usability rules ("ping", "speed", or "custom").
 	Mode string
+
+	// RequestedMatrices lists the matrices explicitly requested on this task so completed slots
+	// that omit a requested matrix emit an explicit quality="missing" entry (R09).
+	RequestedMatrices []miaospeed.MatrixEntry
 }
 
 // MergerSnapshot captures an immutable point-in-time view of unit statistics for persistence callbacks.
@@ -180,7 +184,7 @@ func (m *Merger) ApplyFrame(frame miaospeed.ParsedFrame, now time.Time) []Event 
 
 func (m *Merger) applySlotRecord(idx int, rec miaospeed.SlaveEntrySlot, source SlotSource, now time.Time) []Event {
 	m.firstRealNodeReceived = true
-	decoded, decodeErrs := decodeSlotMatrices(rec.Matrices)
+	decoded, decodeErrs := decodeSlotMatrices(rec.Matrices, m.opts.RequestedMatrices, rec.IsBackendInitFailure())
 	slot := &m.slots[idx]
 
 	if slot.Status == SlotPending {
@@ -516,18 +520,36 @@ func (m *Merger) Finalize(finishedAt time.Time) Report {
 	}
 }
 
-func decodeSlotMatrices(raw []miaospeed.MatrixResponse) ([]miaospeed.DecodedMatrix, []string) {
-	if len(raw) == 0 {
-		return nil, nil
-	}
-	decoded := make([]miaospeed.DecodedMatrix, len(raw))
+func decodeSlotMatrices(raw []miaospeed.MatrixResponse, requested []miaospeed.MatrixEntry, initFailed bool) ([]miaospeed.DecodedMatrix, []string) {
+	decoded := make([]miaospeed.DecodedMatrix, 0, len(raw)+len(requested))
+	seen := make(map[miaospeed.MatrixType]struct{}, len(raw))
 	var errs []string
 	for i, mr := range raw {
 		dm := miaospeed.DecodeMatrix(mr)
-		decoded[i] = dm
+		decoded = append(decoded, dm)
+		seen[dm.Type] = struct{}{}
 		if dm.DecodeError != "" {
 			errs = append(errs, fmt.Sprintf("matrix[%d] (%s): %s", i, dm.Type, dm.DecodeError))
 		}
+	}
+	if !initFailed && len(requested) > 0 {
+		addedMissing := make(map[miaospeed.MatrixType]struct{}, len(requested))
+		for _, reqMat := range requested {
+			if reqMat.Type == "" {
+				continue
+			}
+			if _, ok := seen[reqMat.Type]; ok {
+				continue
+			}
+			if _, dup := addedMissing[reqMat.Type]; dup {
+				continue
+			}
+			addedMissing[reqMat.Type] = struct{}{}
+			decoded = append(decoded, miaospeed.MissingMatrix(reqMat.Type))
+		}
+	}
+	if len(decoded) == 0 {
+		return nil, errs
 	}
 	return decoded, errs
 }

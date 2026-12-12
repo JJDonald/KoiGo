@@ -164,6 +164,7 @@ func TestNodePolicyValidation(t *testing.T) {
 		{"external plugin execution", "name: x\ntype: ss\nserver: node.example.invalid\nport: 443\nplugin: obfs-local\n"},
 		{"external script option", "name: x\ntype: ss\nserver: node.example.invalid\nport: 443\nscript: evil.js\n"},
 		{"forbidden direct proxy type", "name: x\ntype: direct\nserver: node.example.invalid\nport: 443\n"},
+		{"unknown unsupported protocol type (R05)", "name: x\ntype: unsupported-test-only\nserver: node.example.invalid\nport: 443\n"},
 		{"invalid port 0", "name: x\ntype: ss\nserver: node.example.invalid\nport: 0\n"},
 		{"proxies list nested in single node", "proxies:\n  - name: a\n    type: ss\n    server: node.example.invalid\n    port: 443\n"},
 	}

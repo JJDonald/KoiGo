@@ -80,9 +80,10 @@ func (s TaskStatus) IsTerminal() bool {
 
 // PublicMetric is the strictly whitelisted JSON representation of one matrix measurement
 // stored in SQLite and exposed by HTTP/SSE APIs (docs/v0.2-api.md).
+// Value omits `omitempty` so missing/failed/no_data scalar metrics explicitly serialize `"value": null` (R09).
 type PublicMetric struct {
 	Type    string `json:"type"`
-	Value   any    `json:"value,omitempty"`
+	Value   any    `json:"value"`
 	Values  any    `json:"values,omitempty"`
 	Unit    string `json:"unit,omitempty"`
 	Quality string `json:"quality"`

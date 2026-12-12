@@ -16,6 +16,7 @@ const (
 	MatrixStatusEmptyPayload  MatrixDecodeStatus = "empty_payload"
 	MatrixStatusDecodeError   MatrixDecodeStatus = "decode_error"
 	MatrixStatusUnknownMatrix MatrixDecodeStatus = "unknown_matrix"
+	MatrixStatusMissing       MatrixDecodeStatus = "missing"
 )
 
 // MatrixQuality classifies measurement usability independently from wire decode status (T10).
@@ -48,6 +49,31 @@ const (
 	ReasonConflict          = "conflict"
 	ReasonMissing           = "missing"
 )
+
+// MissingMatrix builds an explicit missing-quality DecodedMatrix for a requested matrix that
+// the backend omitted from its slot response (R09). Values remain nil (serialized as JSON null).
+func MissingMatrix(t MatrixType) DecodedMatrix {
+	dm := DecodedMatrix{
+		Type:          t,
+		Status:        MatrixStatusMissing,
+		Quality:       MatrixQualityMissing,
+		QualityReason: ReasonMissingMatrix,
+	}
+	switch t {
+	case MatrixRTTPing, MatrixHTTPPing, MatrixMaxRTTPing, MatrixMaxHTTPPing,
+		MatrixTotalRTTPing, MatrixTotalHTTPPing, MatrixSDRTT, MatrixSDHTTP:
+		dm.Unit = "ms"
+	case MatrixPacketLoss:
+		dm.Unit = "percent"
+	case MatrixAverageSpeed, MatrixMaxSpeed, MatrixPerSecondSpeed:
+		dm.Unit = "B/s"
+		dm.Capability = "download"
+	case MatrixAverageUploadSpeed, MatrixMaxUploadSpeed, MatrixPerSecondUploadSpeed:
+		dm.Unit = "B/s"
+		dm.Capability = "upload"
+	}
+	return dm
+}
 
 // PerSecondSpeed matches Miaospeed PerSecondSpeedDS (unit: B/s).
 // All samples in Speeds are retained without truncating to 20 entries.

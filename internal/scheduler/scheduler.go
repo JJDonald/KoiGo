@@ -645,12 +645,19 @@ func (s *Scheduler) nextSchedulableLocked() (runnable *queuedUnit, unavailable *
 			}
 			if s.backendActive[u.backendID] < b.Spec.MaxConcurrency {
 				// Reserve concurrency slots atomically with dequeue decision.
+				prevPrincipals := len(s.principalOrder)
 				s.removeQueuedUnitLocked(pid, uIdx)
 				s.globalActive++
 				s.backendActive[u.backendID]++
 				s.principalActive[pid]++
 				if len(s.principalOrder) > 0 {
-					s.rrIdx = (pIdx + 1) % len(s.principalOrder)
+					if len(s.principalOrder) < prevPrincipals {
+						// R08: Current principal was removed when its queue emptied, so pIdx already
+						// points to the immediately following principal in principalOrder.
+						s.rrIdx = pIdx % len(s.principalOrder)
+					} else {
+						s.rrIdx = (pIdx + 1) % len(s.principalOrder)
+					}
 				} else {
 					s.rrIdx = 0
 				}

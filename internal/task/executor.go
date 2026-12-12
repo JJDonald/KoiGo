@@ -104,11 +104,15 @@ func (e *Executor) Execute(ctx context.Context, in ExecuteInput) Report {
 	mergerOpts := MergerOptions{
 		AllowSingleResidualBackfill: true,
 		Mode:                        mode,
+		RequestedMatrices:           append([]miaospeed.MatrixEntry(nil), req.Options.Matrices...),
 	}
 	if in.MergerOptions != nil {
 		mergerOpts = *in.MergerOptions
 		if mergerOpts.Mode == "" {
 			mergerOpts.Mode = mode
+		}
+		if len(mergerOpts.RequestedMatrices) == 0 {
+			mergerOpts.RequestedMatrices = append([]miaospeed.MatrixEntry(nil), req.Options.Matrices...)
 		}
 	}
 	merger := NewMerger(taskID, unitID, req.Nodes, &mergerOpts)

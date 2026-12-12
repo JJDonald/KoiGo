@@ -293,4 +293,22 @@ func TestRecoveryAndCancelUnitStatsAndEventConsistencyR02(t *testing.T) {
 		_ = badSt.Close()
 		t.Fatalf("expected Open under regular file parent to fail")
 	}
+
+	// Verify PublicMetric explicitly serializes `"value":null` when a requested metric is missing (R09).
+	missingSlot := task.SlotResult{
+		InputIndex: 0,
+		Status:     task.SlotCompleted,
+		Usable:     true,
+		Matrices: []miaospeed.DecodedMatrix{
+			miaospeed.MissingMatrix(miaospeed.MatrixHTTPPing),
+		},
+	}
+	pms := SanitizeSlotMetrics(missingSlot)
+	rawPM, err := json.Marshal(pms)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(rawPM, []byte(`"value":null`)) || !bytes.Contains(rawPM, []byte(`"quality":"missing"`)) {
+		t.Fatalf("expected explicit value:null and quality:missing in PublicMetric JSON, got %s", string(rawPM))
+	}
 }

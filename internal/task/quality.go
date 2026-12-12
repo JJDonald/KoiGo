@@ -230,7 +230,8 @@ func firstNonEmptyReason(a, b *miaospeed.DecodedMatrix, fallback string) string 
 }
 
 // ComputeEffectiveMetrics calculates independent positive-only effective averages and rankings
-// for RTT, HTTP, and Download speed, strictly excluding conflict, failed, missing, and non-positive slots.
+// for RTT, HTTP, and Download speed, strictly excluding unusable, conflict, failed, missing,
+// and non-positive slots (R09). Raw valid per-slot measurements remain inspectable on each slot.
 func ComputeEffectiveMetrics(slots []SlotResult) EffectiveMetricsSummary {
 	rttRank := make([]RankedLatencySlot, 0)
 	httpRank := make([]RankedLatencySlot, 0)
@@ -240,7 +241,7 @@ func ComputeEffectiveMetrics(slots []SlotResult) EffectiveMetricsSummary {
 	var dlSum uint64
 
 	for _, s := range slots {
-		if s.Status != SlotCompleted {
+		if s.Status != SlotCompleted || !s.Usable {
 			continue
 		}
 		for _, m := range s.Matrices {

@@ -404,3 +404,71 @@ func TestAuthFailureHandshakeDetectionStaleTaskGuardAndTimeoutNonAuthR07(t *test
 		}
 	})
 }
+
+// TestThreePrincipalRoundRobinDoesNotSkipNextPrincipalR08 verifies R08:
+// With global concurrency 1 and principals A (1 unit), B (1 unit), C (1 unit) waiting,
+// dispatching A (which removes A from principalOrder) MUST advance to B (not skip to C): A -> B -> C.
+// Also verifies a busy backend for one principal does not block another principal's schedulable unit.
+func TestThreePrincipalRoundRobinDoesNotSkipNextPrincipalR08(t *testing.T) {
+	st, err := store.Open(context.Background(), filepath.Join(t.TempDir(), "r08_rr.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	broker := events.NewBroker(16)
+	tracker := health.NewTracker(3, 2)
+	sched, err := New(st, broker, tracker, 1, []BackendSpec{
+		{
+			ID: "east", Name: "East", AdminEnabled: true, AllowedModes: []string{"ping"},
+			APIVersion: miaospeed.APIV1, Invoker: "1", MaxConcurrency: 1,
+			Endpoint: miaospeed.EndpointConfig{Address: "ws://127.0.0.1:1/ws", Token: "tok"},
+		},
+		{
+			ID: "west", Name: "West", AdminEnabled: true, AllowedModes: []string{"ping"},
+			APIVersion: miaospeed.APIV1, Invoker: "1", MaxConcurrency: 1,
+			Endpoint: miaospeed.EndpointConfig{Address: "ws://127.0.0.1:1/ws", Token: "tok"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Manually seed A (1 unit), B (1 unit), C (1 unit) into the queue without starting workers
+	// to test deterministic nextSchedulableLocked() order!
+	sched.mu.Lock()
+	sched.principalOrder = []string{"A", "B", "C"}
+	sched.queues["A"] = []*queuedUnit{{taskID: "tA", unitID: "uA", ownerID: "A", principalLimit: 1, backendID: "east"}}
+	sched.queues["B"] = []*queuedUnit{{taskID: "tB", unitID: "uB", ownerID: "B", principalLimit: 1, backendID: "east"}}
+	sched.queues["C"] = []*queuedUnit{{taskID: "tC", unitID: "uC", ownerID: "C", principalLimit: 1, backendID: "east"}}
+	sched.mu.Unlock()
+
+	var order []string
+	for i := 0; i < 3; i++ {
+		u, unavail := sched.nextSchedulableLocked()
+		if unavail != nil || u == nil {
+			t.Fatalf("step %d: expected runnable unit, got u=%v unavail=%v", i, u, unavail)
+		}
+		order = append(order, u.ownerID)
+		sched.releaseSlots(u.ownerID, u.backendID)
+	}
+	if strings.Join(order, "->") != "A->B->C" {
+		t.Fatalf("R08 3-principal RR skipped a principal: got %v, want [A B C]", order)
+	}
+
+	// Verify busy backend on A does NOT block B's unit on west when globalMax=2.
+	sched.globalMax = 2
+	sched.mu.Lock()
+	sched.principalOrder = []string{"A", "B"}
+	sched.backendActive["east"] = 1 // east is busy!
+	sched.globalActive = 1
+	sched.queues["A"] = []*queuedUnit{{taskID: "tA2", unitID: "uA2", ownerID: "A", principalLimit: 1, backendID: "east"}}
+	sched.queues["B"] = []*queuedUnit{{taskID: "tB2", unitID: "uB2", ownerID: "B", principalLimit: 1, backendID: "west"}}
+	sched.mu.Unlock()
+
+	u, _ := sched.nextSchedulableLocked()
+	if u == nil || u.ownerID != "B" || u.backendID != "west" {
+		t.Fatalf("busy east blocked schedulable west unit for B: got %+v", u)
+	}
+	sched.releaseSlots(u.ownerID, u.backendID)
+}
