@@ -1,6 +1,10 @@
-# 开发交接：v0.2 多后端任务服务
+# 开发交接：v0.3.1 · Koipy 配置只读预检
 
-**Neon 从 [T10 结果语义](v0.2-spec.md#t10) 开始。** [v0.1 验收记录](v0.1-acceptance.md) 已核实协议主链路，但 `completed` 不是可用性证明。保留独立 CLI，不把生产迁移、Web UI 或 Telegram 提前纳入本期。
+**Neon 先读 [v0.3.1 开发规范](v0.3.1-spec.md)，只做 M01–M05。** M01 → M02/M03/M04 → M05。按 [GitHub Issues](https://github.com/JJDonald/KoiGo/issues?q=is%3Aissue+v0.3.1) 分项提交，完成后停下等待独立验收。只用合成数据，不改旧文件、不开 Bot、不写数据库、不接入生产。
+
+v0.2 基线 `242b5bd` 已通过独立离线验收及限定范围双后端延迟联调。Sub-Store 经过筛选转接，未验生产直连；运行取消不代表远端确认。此前开发说明保留作历史参考。
+
+## v0.2 历史交接
 
 - [分阶段任务与验收标准](v0.2-spec.md)：T10 → T03/T09 → T01 → T02 → T04 → T05/T06 → T07 → T08。按 T 编号和依赖推进，非 GitHub issue 序号。
 - [HTTP 与 SSE](v0.2-api.md) · [SQLite 与恢复](v0.2-storage.md) · [GitHub 任务](https://github.com/JJDonald/KoiGo/issues)。先交付本地输入闭环，阶段提交附回归证据。v0.2 文档是开发要求，不表示服务已实现。
@@ -22,9 +26,9 @@
 |[#2 执行器](https://github.com/JJDonald/KoiGo/issues/2)|`internal/miaospeed/client.go`、`redact.go`；`internal/task`（`types.go`、`merger.go`、`executor.go`）|离线与 Mock WS 完成：支持正向 WS/WSS（默认校验证书、支持自定义 CA/mTLS/HTTP 代理）、排队不计数、同名不合并、重复去重与冲突标记、终帧乱序不按索引/重名猜测回填、全槽位缺终帧单独标记、Error 不被吞掉、取消即释放连接并标 `remote_cancel_confirmed=false`。|
 |[#3 CLI](https://github.com/JJDonald/KoiGo/issues/3)|`internal/config`、`cmd/koigo`、`examples/*.synthetic.yaml`|离线与 Mock WS 完成：接受本地私有配置与已解析节点，拒绝远程订阅 URL；`stdout` 纯 JSON、`stderr` 实时进度（text/jsonl）；凭据与代理口令脱敏、默认脱敏 IP。真实延迟与下载范围见验收记录。|
 
-## v0.2 开发进度（待 Astra 独立验收）
+## v0.2 开发进度（基线 242b5bd）
 
-> 离线单测、竞态检查与本机回环 Mock 验证已完成，详见 [v0.2 使用与迁移说明](v0.2-usage.md)；真实后端联调与生产接入未执行且需另行授权。
+> 离线单测、竞态检查与本机回环 Mock 验证已完成，详见 [v0.2 使用与迁移说明](v0.2-usage.md)。限定联调范围见页首，不代表生产上线批准。
 
 |任务|已交付模块|状态与判据|
 |---|---|---|
