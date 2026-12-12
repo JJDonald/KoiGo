@@ -157,26 +157,67 @@ func HMACHash(secret []byte, parts ...string) string {
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
-// LookupIdempotency checks (owner_id, idem_hash) before network import.
-// Returns (brief, true, nil) on exact match, ErrIdempotencyConflict on request_hash mismatch,
-// or (zero, false, nil) if not found.
-func (s *Store) LookupIdempotency(ctx context.Context, ownerID, idemHash, requestHash string) (TaskBrief, bool, error) {
+// HMACHashLegacyV1 reproduces the pre-R10 (commit 937d122) NUL-separated HMAC-SHA256 digest
+// strictly for read-only backward-compatible idempotency lookup on upgraded databases (R10).
+// New writes MUST always use HMACHash (koigo-hmac-v2 length-prefixed framing).
+func HMACHashLegacyV1(secret []byte, parts ...string) string {
+	mac := hmac.New(sha256.New, secret)
+	for i, p := range parts {
+		if i > 0 {
+			_, _ = mac.Write([]byte{0})
+		}
+		_, _ = mac.Write([]byte(p))
+	}
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+type rowQuerier interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+func lookupIdempotencyRow(ctx context.Context, q rowQuerier, ownerID, idemHash, requestHash, legacyIdemHash, legacyRequestHash string) (TaskBrief, bool, error) {
 	var id, reqHash, status string
 	var seq int64
-	err := s.db.QueryRowContext(ctx,
+	err := q.QueryRowContext(ctx,
 		`SELECT id, request_hash, status, seq FROM tasks WHERE owner_id = ? AND idem_hash = ?`,
 		ownerID, idemHash,
 	).Scan(&id, &reqHash, &status, &seq)
-	if errors.Is(err, sql.ErrNoRows) {
-		return TaskBrief{}, false, nil
+	if err == nil {
+		if reqHash != requestHash {
+			return TaskBrief{}, false, ErrIdempotencyConflict
+		}
+		return TaskBrief{ID: id, Status: TaskStatus(status), Seq: seq}, true, nil
 	}
-	if err != nil {
+	if !errors.Is(err, sql.ErrNoRows) {
 		return TaskBrief{}, false, err
 	}
-	if reqHash != requestHash {
-		return TaskBrief{}, false, ErrIdempotencyConflict
+
+	// Backward-compatible lookup for rows written by pre-R10 versions (937d122) using legacy v1 idem_hash:
+	// - If legacyRequestHash is non-empty (no delimiter ambiguity) AND matches stored request_hash -> safe 200 replay.
+	// - Otherwise (different request body or ambiguous delimiter content) -> conservative 409 conflict.
+	if legacyIdemHash != "" && legacyIdemHash != idemHash {
+		err = q.QueryRowContext(ctx,
+			`SELECT id, request_hash, status, seq FROM tasks WHERE owner_id = ? AND idem_hash = ?`,
+			ownerID, legacyIdemHash,
+		).Scan(&id, &reqHash, &status, &seq)
+		if err == nil {
+			if legacyRequestHash != "" && reqHash == legacyRequestHash {
+				return TaskBrief{ID: id, Status: TaskStatus(status), Seq: seq}, true, nil
+			}
+			return TaskBrief{}, false, ErrIdempotencyConflict
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return TaskBrief{}, false, err
+		}
 	}
-	return TaskBrief{ID: id, Status: TaskStatus(status), Seq: seq}, true, nil
+	return TaskBrief{}, false, nil
+}
+
+// LookupIdempotency checks (owner_id, idem_hash) — including backward-compatible legacy v1 hashes —
+// BEFORE network import. Returns (brief, true, nil) on exact match, ErrIdempotencyConflict on mismatch
+// or ambiguous legacy match, or (zero, false, nil) if not found (R10).
+func (s *Store) LookupIdempotency(ctx context.Context, ownerID, idemHash, requestHash, legacyIdemHash, legacyRequestHash string) (TaskBrief, bool, error) {
+	return lookupIdempotencyRow(ctx, s.db, ownerID, idemHash, requestHash, legacyIdemHash, legacyRequestHash)
 }
 
 // AdmitTask atomically checks idempotency, principal queue depth, and UTC daily quota,
@@ -234,27 +275,21 @@ func (s *Store) AdmitTask(ctx context.Context, in AdmitInput) (AdmitResult, erro
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return AdmitResult{}, err
+		return AdmitResult{}, wrapTxErr(ctx, "admit_task", err)
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	// 1. Re-check idempotency inside write transaction.
-	var existID, existReqHash, existStatus string
-	var existSeq int64
-	err = tx.QueryRowContext(ctx,
-		`SELECT id, request_hash, status, seq FROM tasks WHERE owner_id = ? AND idem_hash = ?`,
-		in.OwnerID, in.IdemHash,
-	).Scan(&existID, &existReqHash, &existStatus, &existSeq)
-	if err == nil {
-		if existReqHash != in.RequestHash {
+	// 1. Re-check idempotency (both v2 and legacy v1 keys) atomically inside write transaction (R10).
+	if brief, found, err := lookupIdempotencyRow(ctx, tx, in.OwnerID, in.IdemHash, in.RequestHash, in.LegacyIdemHash, in.LegacyRequestHash); err != nil {
+		if errors.Is(err, ErrIdempotencyConflict) {
 			return AdmitResult{}, ErrIdempotencyConflict
 		}
+		return AdmitResult{}, wrapTxErr(ctx, "admit_task", err)
+	} else if found {
 		return AdmitResult{
 			Replayed: true,
-			Task:     TaskBrief{ID: existID, Status: TaskStatus(existStatus), Seq: existSeq},
+			Task:     brief,
 		}, nil
-	} else if !errors.Is(err, sql.ErrNoRows) {
-		return AdmitResult{}, err
 	}
 
 	// 2. Enforce principal active queue depth (queued + running tasks).
@@ -264,7 +299,7 @@ func (s *Store) AdmitTask(ctx context.Context, in AdmitInput) (AdmitResult, erro
 			`SELECT COUNT(*) FROM tasks WHERE owner_id = ? AND status IN ('queued','running')`,
 			in.OwnerID,
 		).Scan(&activeTasks); err != nil {
-			return AdmitResult{}, err
+			return AdmitResult{}, wrapTxErr(ctx, "admit_task", err)
 		}
 		if activeTasks >= in.Limits.MaxQueueDepth {
 			return AdmitResult{}, ErrQueueFull
@@ -276,14 +311,14 @@ func (s *Store) AdmitTask(ctx context.Context, in AdmitInput) (AdmitResult, erro
 		`INSERT OR IGNORE INTO quota_daily(owner_id, utc_day, nodes_reserved, nodes_used, work_reserved, work_used) VALUES(?, ?, 0, 0, 0, 0)`,
 		in.OwnerID, utcDay,
 	); err != nil {
-		return AdmitResult{}, err
+		return AdmitResult{}, wrapTxErr(ctx, "admit_task", err)
 	}
 	var q QuotaDaily
 	if err := tx.QueryRowContext(ctx,
 		`SELECT nodes_reserved, nodes_used, work_reserved, work_used FROM quota_daily WHERE owner_id = ? AND utc_day = ?`,
 		in.OwnerID, utcDay,
 	).Scan(&q.NodesReserved, &q.NodesUsed, &q.WorkReserved, &q.WorkUsed); err != nil {
-		return AdmitResult{}, err
+		return AdmitResult{}, wrapTxErr(ctx, "admit_task", err)
 	}
 	if in.Limits.DailyNodeUnitLimit > 0 && q.NodesUsed+q.NodesReserved+totalNodeCost > in.Limits.DailyNodeUnitLimit {
 		return AdmitResult{}, ErrQuotaExceeded
@@ -296,7 +331,7 @@ func (s *Store) AdmitTask(ctx context.Context, in AdmitInput) (AdmitResult, erro
 		`UPDATE quota_daily SET nodes_reserved = nodes_reserved + ?, work_reserved = work_reserved + ? WHERE owner_id = ? AND utc_day = ?`,
 		totalNodeCost, totalWorkCost, in.OwnerID, utcDay,
 	); err != nil {
-		return AdmitResult{}, err
+		return AdmitResult{}, wrapTxErr(ctx, "admit_task", err)
 	}
 
 	// 4. Insert task row with seq=1.
@@ -305,7 +340,7 @@ func (s *Store) AdmitTask(ctx context.Context, in AdmitInput) (AdmitResult, erro
 		 VALUES(?, ?, ?, ?, ?, ?, 'queued', 0, 1, ?, ?, '')`,
 		taskID, in.OwnerID, in.IdemHash, in.RequestHash, in.Mode, string(pubOptJSON), string(summaryJSON), nowMs,
 	); err != nil {
-		return AdmitResult{}, err
+		return AdmitResult{}, wrapTxErr(ctx, "admit_task", err)
 	}
 
 	// 5. Insert units, initial pending slots, and quota_units rows.
@@ -316,13 +351,13 @@ func (s *Store) AdmitTask(ctx context.Context, in AdmitInput) (AdmitResult, erro
 			 VALUES(?, ?, ?, ?, 'queued', 0, 0, 0, ?, '')`,
 			uid, taskID, ord, backendID, string(initUnitStatsJSON),
 		); err != nil {
-			return AdmitResult{}, err
+			return AdmitResult{}, wrapTxErr(ctx, "admit_task", err)
 		}
 		if _, err := tx.ExecContext(ctx,
 			`INSERT INTO quota_units(unit_id, owner_id, utc_day, node_cost, work_cost, state) VALUES(?, ?, ?, ?, ?, 'reserved')`,
 			uid, in.OwnerID, utcDay, perUnitNodeCost, perUnitWorkCost,
 		); err != nil {
-			return AdmitResult{}, err
+			return AdmitResult{}, wrapTxErr(ctx, "admit_task", err)
 		}
 		for idx, alias := range in.DisplayAliases {
 			safeAlias := SanitizeDisplayAlias(alias, idx)
@@ -331,7 +366,7 @@ func (s *Store) AdmitTask(ctx context.Context, in AdmitInput) (AdmitResult, erro
 				 VALUES(?, ?, ?, 'pending', 0, '[]', '', ?)`,
 				uid, idx, safeAlias, nowMs,
 			); err != nil {
-				return AdmitResult{}, err
+				return AdmitResult{}, wrapTxErr(ctx, "admit_task", err)
 			}
 		}
 	}
@@ -355,11 +390,11 @@ func (s *Store) AdmitTask(ctx context.Context, in AdmitInput) (AdmitResult, erro
 		`INSERT INTO events(task_id, seq, kind, public_delta_json, created_at) VALUES(?, ?, ?, ?, ?)`,
 		ev.TaskID, ev.Seq, ev.Kind, ev.PublicDeltaJSON, ev.CreatedAtMs,
 	); err != nil {
-		return AdmitResult{}, err
+		return AdmitResult{}, wrapTxErr(ctx, "admit_task", err)
 	}
 
 	if err := tx.Commit(); err != nil {
-		return AdmitResult{}, err
+		return AdmitResult{}, wrapCommitErr("admit_task", err)
 	}
 
 	return AdmitResult{
@@ -762,7 +797,7 @@ func (s *Store) RequestCancel(ctx context.Context, ownerID, taskID string, now t
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return CancelResult{}, err
+		return CancelResult{}, wrapTxErr(ctx, "request_cancel", err)
 	}
 	defer func() { _ = tx.Rollback() }()
 
@@ -777,7 +812,7 @@ func (s *Store) RequestCancel(ctx context.Context, ownerID, taskID string, now t
 		return CancelResult{}, ErrNotFound
 	}
 	if err != nil {
-		return CancelResult{}, err
+		return CancelResult{}, wrapTxErr(ctx, "request_cancel", err)
 	}
 
 	st := TaskStatus(statusStr)
@@ -792,7 +827,7 @@ func (s *Store) RequestCancel(ctx context.Context, ownerID, taskID string, now t
 	// Collect running unit IDs so the scheduler can cancel their active contexts even on idempotent retry.
 	runningIDs, err := queryUnitIDsByStatusTx(ctx, tx, taskID, TaskRunning)
 	if err != nil {
-		return CancelResult{}, err
+		return CancelResult{}, wrapTxErr(ctx, "request_cancel", err)
 	}
 
 	if cancelReq == 1 {
@@ -804,7 +839,7 @@ func (s *Store) RequestCancel(ctx context.Context, ownerID, taskID string, now t
 	}
 
 	if _, err := tx.ExecContext(ctx, `UPDATE tasks SET cancel_requested = 1 WHERE id = ?`, taskID); err != nil {
-		return CancelResult{}, err
+		return CancelResult{}, wrapTxErr(ctx, "request_cancel", err)
 	}
 
 	var emitted []EventRecord
@@ -817,39 +852,39 @@ func (s *Store) RequestCancel(ctx context.Context, ownerID, taskID string, now t
 		}
 	})
 	if err != nil {
-		return CancelResult{}, err
+		return CancelResult{}, wrapTxErr(ctx, "request_cancel", err)
 	}
 	emitted = append(emitted, evReq)
 
 	// Immediately cancel all still-queued units and release their reserved quotas.
 	queuedIDs, err := queryUnitIDsByStatusTx(ctx, tx, taskID, TaskQueued)
 	if err != nil {
-		return CancelResult{}, err
+		return CancelResult{}, wrapTxErr(ctx, "request_cancel", err)
 	}
 	for _, uid := range queuedIDs {
 		missingEvs, err := markPendingSlotsMissingTx(ctx, tx, taskID, uid, nowMs)
 		if err != nil {
-			return CancelResult{}, err
+			return CancelResult{}, wrapTxErr(ctx, "request_cancel", err)
 		}
 		emitted = append(emitted, missingEvs...)
 
 		if err := releaseReservedUnitQuotaIfNeededTx(ctx, tx, uid); err != nil {
-			return CancelResult{}, err
+			return CancelResult{}, wrapTxErr(ctx, "request_cancel", err)
 		}
 		unitStats, err := recomputeUnitStatsTx(ctx, tx, uid, nil)
 		if err != nil {
-			return CancelResult{}, err
+			return CancelResult{}, wrapTxErr(ctx, "request_cancel", err)
 		}
 		if _, err := tx.ExecContext(ctx,
 			`UPDATE units SET status = 'cancelled', finished_at = ?, remote_cancel_confirmed = 0, stats_json = ?, reason_code = 'cancelled_while_queued'
 			 WHERE id = ? AND status = 'queued'`,
 			nowMs, mustMarshalJSON(unitStats), uid,
 		); err != nil {
-			return CancelResult{}, err
+			return CancelResult{}, wrapTxErr(ctx, "request_cancel", err)
 		}
 		summary, err := recomputeTaskSummaryTx(ctx, tx, taskID)
 		if err != nil {
-			return CancelResult{}, err
+			return CancelResult{}, wrapTxErr(ctx, "request_cancel", err)
 		}
 		evUnit, err := appendEventTx(ctx, tx, taskID, "unit.finished", nowMs, func(s int64) map[string]any {
 			return map[string]any{
@@ -866,18 +901,18 @@ func (s *Store) RequestCancel(ctx context.Context, ownerID, taskID string, now t
 			}
 		})
 		if err != nil {
-			return CancelResult{}, err
+			return CancelResult{}, wrapTxErr(ctx, "request_cancel", err)
 		}
 		emitted = append(emitted, evUnit)
 	}
 
 	summary, err := recomputeTaskSummaryTx(ctx, tx, taskID)
 	if err != nil {
-		return CancelResult{}, err
+		return CancelResult{}, wrapTxErr(ctx, "request_cancel", err)
 	}
 	taskTerminal, evTask, err := maybeFinalizeTaskTx(ctx, tx, taskID, nowMs, summary)
 	if err != nil {
-		return CancelResult{}, err
+		return CancelResult{}, wrapTxErr(ctx, "request_cancel", err)
 	}
 	if evTask != nil {
 		emitted = append(emitted, *evTask)
@@ -887,11 +922,11 @@ func (s *Store) RequestCancel(ctx context.Context, ownerID, taskID string, now t
 	var finalStatus string
 	var finalSeq int64
 	if err := tx.QueryRowContext(ctx, `SELECT status, seq FROM tasks WHERE id = ?`, taskID).Scan(&finalStatus, &finalSeq); err != nil {
-		return CancelResult{}, err
+		return CancelResult{}, wrapTxErr(ctx, "request_cancel", err)
 	}
 
 	if err := tx.Commit(); err != nil {
-		return CancelResult{}, err
+		return CancelResult{}, wrapCommitErr("request_cancel", err)
 	}
 	return CancelResult{
 		AlreadyTerminal: false,

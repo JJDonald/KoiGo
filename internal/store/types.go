@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"regexp"
@@ -46,6 +47,23 @@ func wrapRollbackErr(op string, err error) error {
 		return nil
 	}
 	return &WriteError{Op: op, CommitUnknown: false, Err: err}
+}
+
+func wrapTxErr(ctx context.Context, op string, err error) error {
+	if err == nil {
+		return nil
+	}
+	// Do not classify caller-initiated request cancellation/deadline as a database storage fault (R06).
+	if ctx != nil && ctx.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+		return err
+	}
+	return &WriteError{Op: op, CommitUnknown: false, Err: err}
+}
+
+// IsWriteError reports whether err is a genuine SQLite write/commit storage fault (*WriteError).
+func IsWriteError(err error) bool {
+	var we *WriteError
+	return errors.As(err, &we)
 }
 
 func wrapCommitErr(op string, err error) error {
@@ -214,17 +232,19 @@ type PublicTaskOptions struct {
 
 // AdmitInput carries all validated parameters for atomic task admission.
 type AdmitInput struct {
-	OwnerID          string
-	IdemHash         string
-	RequestHash      string
-	Mode             string
-	BackendIDs       []string
-	DisplayAliases   []string
-	PublicOptions    PublicTaskOptions
-	DownloadDuration int64
-	DownloadThreads  uint
-	Limits           QuotaLimits
-	Now              time.Time
+	OwnerID           string
+	IdemHash          string
+	RequestHash       string
+	LegacyIdemHash    string
+	LegacyRequestHash string
+	Mode              string
+	BackendIDs        []string
+	DisplayAliases    []string
+	PublicOptions     PublicTaskOptions
+	DownloadDuration  int64
+	DownloadThreads   uint
+	Limits            QuotaLimits
+	Now               time.Time
 }
 
 // AdmitResult is returned after AdmitTask commits (either new creation or idempotent replay).

@@ -380,12 +380,15 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Compute keyed idempotency and normalized request digests (preserving input order!).
+	// Also compute pre-R10 (937d122) legacy v1 hashes strictly for read-only lookup on upgraded DBs (R10).
 	idemHash := store.HMACHash(s.hmacSecret, "idem", p.ID, idemKey)
 	requestHash := computeCanonicalRequestHash(s.hmacSecret, p.ID, mode, normBackends, dlDuration, dlThreads, req.Source)
+	legacyIdemHash := store.HMACHashLegacyV1(s.hmacSecret, "idem", p.ID, idemKey)
+	legacyRequestHash := computeLegacyV1RequestHashIfUnambiguous(s.hmacSecret, p.ID, mode, normBackends, dlDuration, dlThreads, req.Source)
 
 	// Pre-import & pre-health idempotency check (docs/v0.2-storage.md §1 & docs/v0.2-api.md):
 	// replay BEFORE any dynamic backend health rejection or network import!
-	if brief, found, err := s.store.LookupIdempotency(r.Context(), p.ID, idemHash, requestHash); err != nil {
+	if brief, found, err := s.store.LookupIdempotency(r.Context(), p.ID, idemHash, requestHash, legacyIdemHash, legacyRequestHash); err != nil {
 		if errors.Is(err, store.ErrIdempotencyConflict) {
 			writeError(w, http.StatusConflict, "idempotency_conflict", "Idempotency-Key reused with different request parameters", reqID)
 			return
@@ -466,15 +469,17 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 	}
 
 	admitRes, err := s.scheduler.SubmitTask(r.Context(), scheduler.SubmitRequest{
-		Principal:        p,
-		IdemHash:         idemHash,
-		RequestHash:      requestHash,
-		Mode:             mode,
-		BackendIDs:       normBackends,
-		Nodes:            nodes,
-		SourceKind:       srcKind,
-		DownloadDuration: dlDuration,
-		DownloadThreads:  dlThreads,
+		Principal:         p,
+		IdemHash:          idemHash,
+		RequestHash:       requestHash,
+		LegacyIdemHash:    legacyIdemHash,
+		LegacyRequestHash: legacyRequestHash,
+		Mode:              mode,
+		BackendIDs:        normBackends,
+		Nodes:             nodes,
+		SourceKind:        srcKind,
+		DownloadDuration:  dlDuration,
+		DownloadThreads:   dlThreads,
 	})
 	if err != nil {
 		switch {
@@ -695,6 +700,53 @@ func computeCanonicalRequestHash(secret []byte, ownerID, mode string, backendIDs
 		parts = append(parts, strings.TrimSpace(src.ResourceID))
 	}
 	return store.HMACHash(secret, parts...)
+}
+
+// computeLegacyV1RequestHashIfUnambiguous reproduces the pre-R10 (commit 937d122) request_hash
+// ONLY when the request contains no legacy delimiter ambiguity (no commas in backend_ids and no
+// NUL bytes in any string field). Returns "" if ambiguous so upgraded DBs conservatively return 409 (R10).
+func computeLegacyV1RequestHashIfUnambiguous(secret []byte, ownerID, mode string, backendIDs []string, dlDur int64, dlThreads uint, src *taskSource) string {
+	if strings.ContainsRune(ownerID, 0) || strings.ContainsRune(mode, 0) {
+		return ""
+	}
+	for _, bid := range backendIDs {
+		if strings.ContainsAny(bid, ",\x00") {
+			return ""
+		}
+	}
+	kind := strings.ToLower(strings.TrimSpace(src.Kind))
+	parts := []string{
+		"req",
+		ownerID,
+		mode,
+		strings.Join(backendIDs, ","),
+		strconv.FormatInt(dlDur, 10),
+		strconv.FormatUint(uint64(dlThreads), 10),
+		kind,
+	}
+	switch kind {
+	case "inline":
+		parts = append(parts, strconv.Itoa(len(src.Nodes)))
+		for _, n := range src.Nodes {
+			if strings.ContainsRune(n.Name, 0) || strings.ContainsRune(n.Payload, 0) {
+				return ""
+			}
+			parts = append(parts, n.Name, n.Payload)
+		}
+	case "subscription":
+		u := strings.TrimSpace(src.URL)
+		if strings.ContainsRune(u, 0) {
+			return ""
+		}
+		parts = append(parts, u)
+	case "substore":
+		rid := strings.TrimSpace(src.ResourceID)
+		if strings.ContainsRune(rid, 0) {
+			return ""
+		}
+		parts = append(parts, rid)
+	}
+	return store.HMACHashLegacyV1(secret, parts...)
 }
 
 func validateSingleInlineClashYAML(payload string) error {

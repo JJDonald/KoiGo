@@ -67,15 +67,17 @@ type PublicBackendInfo struct {
 
 // SubmitRequest carries a validated, authenticated task submission for atomic admission and scheduling.
 type SubmitRequest struct {
-	Principal        *access.Principal
-	IdemHash         string
-	RequestHash      string
-	Mode             string
-	BackendIDs       []string
-	Nodes            []miaospeed.RequestNode
-	SourceKind       string
-	DownloadDuration int64
-	DownloadThreads  uint
+	Principal         *access.Principal
+	IdemHash          string
+	RequestHash       string
+	LegacyIdemHash    string
+	LegacyRequestHash string
+	Mode              string
+	BackendIDs        []string
+	Nodes             []miaospeed.RequestNode
+	SourceKind        string
+	DownloadDuration  int64
+	DownloadThreads   uint
 }
 
 type taskPayload struct {
@@ -386,19 +388,26 @@ func (s *Scheduler) SubmitTask(ctx context.Context, req SubmitRequest) (store.Ad
 	}
 
 	admitRes, err := s.store.AdmitTask(ctx, store.AdmitInput{
-		OwnerID:          req.Principal.ID,
-		IdemHash:         req.IdemHash,
-		RequestHash:      req.RequestHash,
-		Mode:             req.Mode,
-		BackendIDs:       req.BackendIDs,
-		DisplayAliases:   aliases,
-		PublicOptions:    pubOpts,
-		DownloadDuration: req.DownloadDuration,
-		DownloadThreads:  req.DownloadThreads,
-		Limits:           req.Principal.QuotaLimits(),
-		Now:              time.Now().UTC(),
+		OwnerID:           req.Principal.ID,
+		IdemHash:          req.IdemHash,
+		RequestHash:       req.RequestHash,
+		LegacyIdemHash:    req.LegacyIdemHash,
+		LegacyRequestHash: req.LegacyRequestHash,
+		Mode:              req.Mode,
+		BackendIDs:        req.BackendIDs,
+		DisplayAliases:    aliases,
+		PublicOptions:     pubOpts,
+		DownloadDuration:  req.DownloadDuration,
+		DownloadThreads:   req.DownloadThreads,
+		Limits:            req.Principal.QuotaLimits(),
+		Now:               time.Now().UTC(),
 	})
 	if err != nil {
+		// R06: Genuine SQLite write/commit faults halt dispatching; business errors (409/429) and
+		// caller request cancellation do NOT trip global degradation.
+		if store.IsWriteError(err) {
+			s.tripStorageFault("admit_task", err)
+		}
 		return store.AdmitResult{}, err
 	}
 	if admitRes.Replayed {
@@ -453,6 +462,12 @@ func (s *Scheduler) SubmitTask(ctx context.Context, req SubmitRequest) (store.Ad
 func (s *Scheduler) CancelTask(ctx context.Context, ownerID, taskID string) (store.CancelResult, error) {
 	res, err := s.store.RequestCancel(ctx, ownerID, taskID, time.Now().UTC())
 	if err != nil {
+		// R06: Genuine SQLite write/commit failures during cancel MUST halt further dispatching
+		// and surface service degradation, while keeping the cancel failure error intact (never faking cancelled).
+		// Ordinary ErrNotFound (404) and caller request cancellation do NOT trip degradation.
+		if store.IsWriteError(err) {
+			s.tripStorageFault("request_cancel", err)
+		}
 		return store.CancelResult{}, err
 	}
 	s.broker.Publish(res.Events...)
