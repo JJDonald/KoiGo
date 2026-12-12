@@ -2,7 +2,7 @@
 
 KoiGo 是一个计划用 Go 编写的测速控制中心。目标是让 Telegram 机器人和 Web 工作台共用同一套任务队列、权限和结果，实际测速由已有的 Miaospeed 后端执行。
 
-**项目处于设计阶段，暂无可运行版本。** 本项目独立开发，不是 Koipy 官方版本或分支。兼容范围以逐项验证结果为准。
+**当前进度：v0.1 单后端正向 CLI、Miaospeed SDK（API v1/v2）与任务执行器已完成独立 Go 实现及离线/模拟测试，待在获授权的隔离后端完成实测联调。** 本项目独立开发，不是 Koipy 官方版本或分支。兼容范围以逐项验证结果为准。
 
 ## 第一版要做什么？
 
@@ -14,6 +14,14 @@ CLI → Go 任务执行器 → Miaospeed（正向 WebSocket）
       进度事件与 JSON 结果
 ```
 
+### 快速开始（离线自检）
+
+```bash
+go test -race ./...
+go build -o bin/koigo ./cmd/koigo
+```
+
+- **[v0.1 CLI 使用与验收状态](docs/v0.1-cli.md)**
 - **[开发交接与首轮任务](docs/handoff.md)**
 - [Koipy 功能兼容清单](docs/koipy-inventory.md)
 - [Miaospeed 协议分析与离线签名样例](docs/miaospeed-protocol.md)

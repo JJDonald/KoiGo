@@ -1,0 +1,15 @@
+# 纯合成节点示例（RFC 5737 保留地址，不可用于实际连接）
+# 故意包含两个同名节点，用于验证槽位按输入序号隔离而不合并。
+proxies:
+  - name: 示例节点-同名
+    type: trojan
+    server: 192.0.2.10
+    port: 443
+    password: synthetic-only-password-1
+    sni: node1.example.invalid
+  - name: 示例节点-同名
+    type: ss
+    server: 192.0.2.11
+    port: 8388
+    cipher: aes-128-gcm
+    password: synthetic-only-password-2
