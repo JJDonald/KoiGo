@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/JJDonald/KoiGo/internal/access"
@@ -18,6 +20,7 @@ import (
 
 var (
 	ErrServiceStopping    = errors.New("scheduler: service is shutting down")
+	ErrStorageDegraded    = errors.New("scheduler: storage write failure detected; dispatch halted")
 	ErrBackendUnavailable = errors.New("scheduler: backend is unavailable")
 	ErrBackendUnknown     = errors.New("scheduler: unknown backend")
 )
@@ -114,6 +117,9 @@ type Scheduler struct {
 	cancellingTasks map[string]bool
 	runningCancels  map[string]context.CancelFunc
 	shuttingDown    bool
+	storageFault    bool
+	storageFaultErr error
+	degradedFlag    atomic.Bool
 
 	runCtx     context.Context
 	runCancel  context.CancelFunc
@@ -274,16 +280,56 @@ func (s *Scheduler) Backend(id string) (*BackendRuntime, bool) {
 	return b, ok
 }
 
+// IsStorageDegraded reports whether a critical SQLite write error has halted new dispatching (R06).
+func (s *Scheduler) IsStorageDegraded() bool {
+	return s.degradedFlag.Load()
+}
+
+// StorageFault returns the first storage write error that tripped degradation, or nil if healthy.
+func (s *Scheduler) StorageFault() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.storageFaultErr
+}
+
+func (s *Scheduler) tripStorageFault(op string, err error) {
+	if err == nil {
+		return
+	}
+	s.degradedFlag.Store(true)
+	s.mu.Lock()
+	if !s.storageFault {
+		s.storageFault = true
+		s.storageFaultErr = fmt.Errorf("storage fault during %s: %w", op, err)
+	}
+	// Stop all further queued dispatches immediately; leave DB state cleanly recoverable on restart.
+	s.queues = make(map[string][]*queuedUnit)
+	s.principalOrder = nil
+	s.rrIdx = 0
+	s.mu.Unlock()
+	s.wake()
+}
+
+func (s *Scheduler) isDispatchHalted() bool {
+	s.mu.Lock()
+	halted := s.shuttingDown || s.storageFault
+	s.mu.Unlock()
+	return halted
+}
+
 // ListVisibleBackends returns only backends that are both schedulable (admin-enabled & healthy/unknown)
-// and authorized for principal p.
+// and authorized for principal p, using a single consistent health snapshot per backend (R07).
 func (s *Scheduler) ListVisibleBackends(p *access.Principal) []PublicBackendInfo {
 	items := make([]PublicBackendInfo, 0, len(s.backendOrder))
 	for _, id := range s.backendOrder {
-		if !p.CanAccessBackend(id) || !s.health.IsSchedulable(id) {
+		if !p.CanAccessBackend(id) {
+			continue
+		}
+		st, ok := s.health.Snapshot(id)
+		if !ok || !st.IsSchedulable() {
 			continue
 		}
 		b := s.backends[id]
-		st, _ := s.health.Snapshot(id)
 		allowedModes := make([]string, 0, len(b.Spec.AllowedModes))
 		for _, m := range b.Spec.AllowedModes {
 			if p.CanUseMode(m) {
@@ -310,6 +356,10 @@ func (s *Scheduler) SubmitTask(ctx context.Context, req SubmitRequest) (store.Ad
 	if s.shuttingDown {
 		s.mu.Unlock()
 		return store.AdmitResult{}, ErrServiceStopping
+	}
+	if s.storageFault {
+		s.mu.Unlock()
+		return store.AdmitResult{}, ErrStorageDegraded
 	}
 	s.mu.Unlock()
 
@@ -365,9 +415,9 @@ func (s *Scheduler) SubmitTask(ctx context.Context, req SubmitRequest) (store.Ad
 	}
 
 	s.mu.Lock()
-	if s.shuttingDown {
+	if s.shuttingDown || s.storageFault {
 		s.mu.Unlock()
-		// Shutdown raced right after commit: leave cleanup to Shutdown/RecoverOnStartup; never start dispatching.
+		// Shutdown or storage fault raced right after commit: never start dispatching.
 		s.broker.Publish(admitRes.Events...)
 		return admitRes, nil
 	}
@@ -554,7 +604,7 @@ func (s *Scheduler) nextSchedulableLocked() (runnable *queuedUnit, unavailable *
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s.shuttingDown || len(s.principalOrder) == 0 {
+	if s.shuttingDown || s.storageFault || len(s.principalOrder) == 0 {
 		return nil, nil
 	}
 
@@ -662,9 +712,11 @@ func (s *Scheduler) failUnavailableQueuedUnit(u *queuedUnit) {
 		ReasonCode: "backend_unavailable",
 		Now:        time.Now().UTC(),
 	})
-	if err == nil {
-		s.broker.Publish(evs...)
+	if err != nil {
+		s.tripStorageFault("fail_unavailable_unit", err)
+		return
 	}
+	s.broker.Publish(evs...)
 	if taskTerminal {
 		s.mu.Lock()
 		delete(s.payloads, u.taskID)
@@ -681,20 +733,38 @@ func (s *Scheduler) claimAndLaunch(u *queuedUnit) {
 		})
 	}
 
-	// Re-check shutdown right before claiming in SQLite so a unit dequeued just as BeginShutdown()
-	// ran can NEVER transition to running or dial the backend (R01).
-	s.mu.Lock()
-	if s.shuttingDown {
-		s.mu.Unlock()
+	if s.isDispatchHalted() {
 		release()
 		return
 	}
-	s.mu.Unlock()
 
+	var startGen uint64
 	claimCtx, cancelClaim := context.WithTimeout(context.Background(), 5*time.Second)
-	claimRes, err := s.store.ClaimUnit(claimCtx, u.unitID, time.Now().UTC())
+	// R07: Atomically re-check dispatch halt and backend health INSIDE the SQLite claim transaction
+	// before transitioning unit status to running or converting quota from reserved to used.
+	claimRes, err := s.store.ClaimUnitIf(claimCtx, u.unitID, time.Now().UTC(), func(backendID string) bool {
+		if s.isDispatchHalted() {
+			return false
+		}
+		st, ok := s.health.Snapshot(backendID)
+		if !ok || !st.IsSchedulable() {
+			return false
+		}
+		startGen = st.Generation
+		return true
+	})
 	cancelClaim()
-	if err != nil || !claimRes.Claimed {
+	if err != nil {
+		// R06: Storage error during claim halts new dispatch, releases local slot, and NEVER dials.
+		s.tripStorageFault("claim_unit", err)
+		release()
+		return
+	}
+	if !claimRes.Claimed {
+		if claimRes.RejectedUnavailable && !s.isDispatchHalted() {
+			// Backend became unavailable after dequeue and before claim: fail queued unit, release reserved quota, zero dials, never reroute.
+			s.failUnavailableQueuedUnit(u)
+		}
 		release()
 		return
 	}
@@ -720,11 +790,11 @@ func (s *Scheduler) claimAndLaunch(u *queuedUnit) {
 			delete(s.runningCancels, u.unitID)
 			s.mu.Unlock()
 		}()
-		s.executeUnit(unitCtx, u, payload)
+		s.executeUnit(unitCtx, u, payload, startGen)
 	}()
 }
 
-func (s *Scheduler) executeUnit(unitCtx context.Context, u *queuedUnit, payload *taskPayload) {
+func (s *Scheduler) executeUnit(unitCtx context.Context, u *queuedUnit, payload *taskPayload, startGen uint64) {
 	b := s.backends[u.backendID]
 	if b == nil || payload == nil {
 		s.finishUnitSafe(store.FinishUnitInput{
@@ -793,6 +863,7 @@ func (s *Scheduler) executeUnit(unitCtx context.Context, u *queuedUnit, payload 
 		RandomSequence: randSeq,
 	}
 
+	var progressStoreErr atomic.Value
 	exec := task.NewExecutor(task.MiaospeedClientAdapter{Client: b.Client})
 	rep := exec.Execute(unitCtx, task.ExecuteInput{
 		TaskID:      u.taskID,
@@ -808,6 +879,8 @@ func (s *Scheduler) executeUnit(unitCtx context.Context, u *queuedUnit, payload 
 			defer cancel()
 			ev, err := s.store.RecordQueueUpdate(dbCtx, u.taskID, u.unitID, queuing, time.Now().UTC())
 			if err != nil {
+				progressStoreErr.Store(err)
+				s.tripStorageFault("record_queue_update", err)
 				return err
 			}
 			s.broker.Publish(ev)
@@ -818,6 +891,8 @@ func (s *Scheduler) executeUnit(unitCtx context.Context, u *queuedUnit, payload 
 			defer cancel()
 			ev, err := s.store.RecordSlotUpdate(dbCtx, u.taskID, u.unitID, slot, snap.Stats, time.Now().UTC())
 			if err != nil {
+				progressStoreErr.Store(err)
+				s.tripStorageFault("record_slot_update", err)
 				return err
 			}
 			s.broker.Publish(ev)
@@ -825,7 +900,8 @@ func (s *Scheduler) executeUnit(unitCtx context.Context, u *queuedUnit, payload 
 		},
 	})
 
-	if isAuthBackendError(rep.BackendError) {
+	authFailed := isAuthFailure(rep)
+	if authFailed {
 		s.health.RecordAuthFailure(u.backendID)
 	}
 
@@ -834,10 +910,18 @@ func (s *Scheduler) executeUnit(unitCtx context.Context, u *queuedUnit, payload 
 	shuttingDown := s.shuttingDown
 	s.mu.Unlock()
 
-	interrupted := shuttingDown && !userCancelling && (!rep.FinalFrameReceived || rep.Status == task.StatusCancelled)
-	unitStatus, reason := store.ComputeUnitBusinessStatus(rep, userCancelling, interrupted)
-	if !isAuthBackendError(rep.BackendError) {
-		s.health.RecordTaskStatus(u.backendID, string(unitStatus))
+	var unitStatus store.TaskStatus
+	var reason string
+	if progressStoreErr.Load() != nil {
+		// R06: Progress persistence failed -> never report success; finalize as failed(storage_write_failed) if possible.
+		unitStatus = store.TaskFailed
+		reason = "storage_write_failed"
+	} else {
+		interrupted := shuttingDown && !userCancelling && (!rep.FinalFrameReceived || rep.Status == task.StatusCancelled)
+		unitStatus, reason = store.ComputeUnitBusinessStatus(rep, userCancelling, interrupted)
+	}
+	if !authFailed {
+		s.health.RecordTaskStatusWithGen(u.backendID, startGen, string(unitStatus))
 	}
 
 	protoSt := string(rep.Status)
@@ -861,9 +945,12 @@ func (s *Scheduler) finishUnitSafe(in store.FinishUnitInput) {
 	finishCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	evs, taskTerminal, err := s.store.FinishUnit(finishCtx, in)
-	if err == nil {
-		s.broker.Publish(evs...)
+	if err != nil {
+		// R06: FinishUnit failure halts new dispatching and never publishes uncommitted events.
+		s.tripStorageFault("finish_unit", err)
+		return
 	}
+	s.broker.Publish(evs...)
 	if taskTerminal {
 		s.mu.Lock()
 		delete(s.payloads, in.TaskID)
@@ -872,13 +959,37 @@ func (s *Scheduler) finishUnitSafe(in store.FinishUnitInput) {
 	}
 }
 
-func isAuthBackendError(errMsg string) bool {
-	if errMsg == "" {
-		return false
+// isAuthFailure identifies explicit backend or WebSocket-handshake authentication rejections (R07).
+// Plain network timeouts, EOFs, DNS errors, and 5xx responses are NEVER classified as auth failures.
+func isAuthFailure(rep task.Report) bool {
+	if rep.TransportHTTPStatus == http.StatusUnauthorized || rep.TransportHTTPStatus == http.StatusForbidden {
+		return true
 	}
-	lower := strings.ToLower(errMsg)
+	if rep.BackendError != "" {
+		lower := strings.ToLower(rep.BackendError)
+		if isAuthErrorMessage(lower) {
+			return true
+		}
+	}
+	if rep.TransportError != "" {
+		lower := strings.ToLower(rep.TransportError)
+		// Never treat timeouts as authentication errors.
+		if strings.Contains(lower, "timeout") || strings.Contains(lower, "deadline exceeded") {
+			return false
+		}
+		if strings.Contains(lower, "401 unauthorized") || strings.Contains(lower, "403 forbidden") || isAuthErrorMessage(lower) {
+			return true
+		}
+	}
+	return false
+}
+
+func isAuthErrorMessage(lower string) bool {
 	return strings.Contains(lower, "cannot verify") ||
 		strings.Contains(lower, "check your token") ||
 		strings.Contains(lower, "not in the whitelist") ||
+		strings.Contains(lower, "invalid token") ||
+		strings.Contains(lower, "invalid signature") ||
+		strings.Contains(lower, "authentication failed") ||
 		strings.Contains(lower, "invalid websocket path")
 }

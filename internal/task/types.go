@@ -250,6 +250,7 @@ type Report struct {
 	DialDurationMs        int64                     `json:"dial_duration_ms,omitempty"`
 	BackendError          string                    `json:"backend_error,omitempty"`
 	TransportError        string                    `json:"transport_error,omitempty"`
+	TransportHTTPStatus   int                       `json:"transport_http_status,omitempty"`
 	Warnings              []string                  `json:"warnings,omitempty"`
 	ConfigAudit           ConfigAudit               `json:"config_audit"`
 	ResultSummary         *miaospeed.RequestSummary `json:"result_summary,omitempty"`

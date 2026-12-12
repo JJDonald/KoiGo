@@ -38,6 +38,13 @@ type BackendStatus struct {
 	ConsecutiveFailures  int
 	ConsecutiveSuccesses int
 	LastProbeAt          *time.Time
+	Generation           uint64
+	AuthErrorGen         uint64
+}
+
+// IsSchedulable reports whether this snapshot is both admin-enabled and in a schedulable state.
+func (s BackendStatus) IsSchedulable() bool {
+	return s.AdminEnabled && (s.Health == StateUnknown || s.Health == StateHealthy)
 }
 
 // Tracker maintains independent admin/health/task state per backend with hysteresis thresholds.
@@ -88,10 +95,20 @@ func (t *Tracker) IsSchedulable(backendID string) bool {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 	st, ok := t.states[backendID]
-	if !ok || !st.AdminEnabled {
+	if !ok {
 		return false
 	}
-	return st.Health == StateUnknown || st.Health == StateHealthy
+	return st.IsSchedulable()
+}
+
+// Generation returns the current monotonic state generation for backendID (0 if unknown).
+func (t *Tracker) Generation(backendID string) uint64 {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	if st, ok := t.states[backendID]; ok {
+		return st.Generation
+	}
+	return 0
 }
 
 // Snapshot returns a copy of BackendStatus for backendID.
@@ -165,27 +182,55 @@ func (t *Tracker) RecordProbeFailure(backendID string, now time.Time) {
 }
 
 // RecordAuthFailure marks a backend as needing config inspection after a real task authentication error.
+// Increments the backend's state generation so older in-flight tasks cannot clear or overwrite it (R07).
 // Never triggers automatic credential retry.
 func (t *Tracker) RecordAuthFailure(backendID string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if st, ok := t.states[backendID]; ok {
+		st.Generation++
+		st.AuthErrorGen = st.Generation
 		st.Health = StateAuthError
 		st.LastTaskStatus = "auth_error"
 		st.ConsecutiveSuccesses = 0
 	}
 }
 
-// RecordTaskStatus records the outcome of a real task execution on backendID.
-func (t *Tracker) RecordTaskStatus(backendID, status string) {
+// ResetAuthError clears auth_error after explicit administrative verification/reconfiguration.
+func (t *Tracker) ResetAuthError(backendID string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if st, ok := t.states[backendID]; ok {
-		st.LastTaskStatus = status
-		if status == "succeeded" && st.Health == StateAuthError {
-			st.Health = StateHealthy
-		}
+	if st, ok := t.states[backendID]; ok && st.Health == StateAuthError {
+		st.Generation++
+		st.Health = StateUnknown
+		st.ConsecutiveFailures = 0
+		st.ConsecutiveSuccesses = 0
 	}
+}
+
+// RecordTaskStatus records the outcome of a real task execution without clearing an active auth_error.
+func (t *Tracker) RecordTaskStatus(backendID, status string) {
+	t.RecordTaskStatusWithGen(backendID, 0, status)
+}
+
+// RecordTaskStatusWithGen records a real task outcome guarded by the task's claim-time generation (R07).
+// Stale tasks started before a newer auth_error NEVER clear auth_error or overwrite LastTaskStatus.
+func (t *Tracker) RecordTaskStatusWithGen(backendID string, startGen uint64, status string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	st, ok := t.states[backendID]
+	if !ok {
+		return
+	}
+	if st.Health == StateAuthError {
+		// Auth errors require config inspection / explicit reset; neither connectivity probes nor
+		// stale in-flight tasks may silently erase StateAuthError.
+		if startGen > st.AuthErrorGen {
+			st.LastTaskStatus = status
+		}
+		return
+	}
+	st.LastTaskStatus = status
 }
 
 // ProbeTarget defines one admin-authorized backend endpoint for limited handshake probing.

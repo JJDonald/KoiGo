@@ -21,6 +21,40 @@ var (
 	ErrDatabaseLocked      = errors.New("store: database is already locked by another instance")
 )
 
+// WriteError classifies SQLite write failures into explicit rollbacks (CommitUnknown=false)
+// versus commit-outcome-unknown failures (CommitUnknown=true) so callers never misclassify
+// storage failures as condition-not-met or silently retry traffic-consuming work (R06).
+type WriteError struct {
+	Op            string
+	CommitUnknown bool
+	Err           error
+}
+
+func (e *WriteError) Error() string {
+	if e.CommitUnknown {
+		return fmt.Sprintf("store: %s commit outcome unknown: %v", e.Op, e.Err)
+	}
+	return fmt.Sprintf("store: %s rolled back: %v", e.Op, e.Err)
+}
+
+func (e *WriteError) Unwrap() error {
+	return e.Err
+}
+
+func wrapRollbackErr(op string, err error) error {
+	if err == nil {
+		return nil
+	}
+	return &WriteError{Op: op, CommitUnknown: false, Err: err}
+}
+
+func wrapCommitErr(op string, err error) error {
+	if err == nil {
+		return nil
+	}
+	return &WriteError{Op: op, CommitUnknown: true, Err: err}
+}
+
 // TaskStatus is the external service lifecycle status (T02).
 type TaskStatus string
 
@@ -200,12 +234,13 @@ type AdmitResult struct {
 	Events   []EventRecord
 }
 
-// ClaimResult is returned by ClaimUnit.
+// ClaimResult is returned by ClaimUnit / ClaimUnitIf.
 type ClaimResult struct {
-	Claimed bool
-	TaskID  string
-	UnitID  string
-	Events  []EventRecord
+	Claimed             bool
+	RejectedUnavailable bool
+	TaskID              string
+	UnitID              string
+	Events              []EventRecord
 }
 
 // FinishUnitInput carries the sanitized outcome of one finished execution unit.

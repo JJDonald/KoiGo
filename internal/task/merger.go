@@ -46,6 +46,7 @@ type Merger struct {
 	resultSummary         *miaospeed.RequestSummary
 	backendError          string
 	transportError        string
+	transportHTTPStatus   int
 	cancelled             bool
 	warnings              []string
 	stats                 Stats
@@ -395,6 +396,16 @@ func (m *Merger) SetTransportError(errMsg string) {
 	}
 }
 
+// SetTransportErrorStatus records a redacted transport error along with any observed HTTP upgrade status code.
+func (m *Merger) SetTransportErrorStatus(errMsg string, httpStatus int) {
+	if errMsg != "" {
+		m.transportError = errMsg
+	}
+	if httpStatus > 0 {
+		m.transportHTTPStatus = httpStatus
+	}
+}
+
 // SlotCopy returns an immutable deep copy of slot idx, or false if idx is out of range.
 func (m *Merger) SlotCopy(idx int) (SlotResult, bool) {
 	if idx < 0 || idx >= len(m.slots) {
@@ -493,6 +504,7 @@ func (m *Merger) Finalize(finishedAt time.Time) Report {
 		FirstRealNodeReceived: m.firstRealNodeReceived,
 		BackendError:          m.backendError,
 		TransportError:        m.transportError,
+		TransportHTTPStatus:   m.transportHTTPStatus,
 		Warnings:              warnings,
 		ResultSummary:         m.resultSummary,
 		Stats:                 stats,

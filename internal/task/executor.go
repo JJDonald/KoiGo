@@ -237,7 +237,12 @@ func (e *Executor) Execute(ctx context.Context, in ExecuteInput) Report {
 			})
 			return finalizeWithMeta(0)
 		}
-		merger.SetTransportError(redactIfPossible(e.client, err.Error()))
+		var te *miaospeed.TransportError
+		if errors.As(err, &te) && te.HTTPStatus > 0 {
+			merger.SetTransportErrorStatus(redactIfPossible(e.client, err.Error()), te.HTTPStatus)
+		} else {
+			merger.SetTransportError(redactIfPossible(e.client, err.Error()))
+		}
 		return finalizeWithMeta(0)
 	}
 	defer func() { _ = sess.Close() }()

@@ -366,6 +366,13 @@ func (s *Store) AdmitTask(ctx context.Context, in AdmitInput) (AdmitResult, erro
 // ClaimUnit conditionally transitions one queued unit to running if its task is neither cancelled nor terminal,
 // atomically converting its quota from reserved to used and emitting unit.started.
 func (s *Store) ClaimUnit(ctx context.Context, unitID string, now time.Time) (ClaimResult, error) {
+	return s.ClaimUnitIf(ctx, unitID, now, nil)
+}
+
+// ClaimUnitIf performs ClaimUnit with an additional eligibility check evaluated atomically inside
+// the SQLite write transaction BEFORE transitioning the unit to running or converting quota to used (R07).
+// Storage failures are wrapped in *WriteError distinguishing explicit rollbacks from commit-unknown (R06).
+func (s *Store) ClaimUnitIf(ctx context.Context, unitID string, now time.Time, eligible func(backendID string) bool) (ClaimResult, error) {
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
@@ -376,7 +383,7 @@ func (s *Store) ClaimUnit(ctx context.Context, unitID string, now time.Time) (Cl
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return ClaimResult{}, err
+		return ClaimResult{}, wrapRollbackErr("claim_unit", err)
 	}
 	defer func() { _ = tx.Rollback() }()
 
@@ -392,10 +399,13 @@ func (s *Store) ClaimUnit(ctx context.Context, unitID string, now time.Time) (Cl
 		return ClaimResult{Claimed: false}, nil
 	}
 	if err != nil {
-		return ClaimResult{}, err
+		return ClaimResult{}, wrapRollbackErr("claim_unit", err)
 	}
 	if cancelReq != 0 || TaskStatus(taskStatus).IsTerminal() || TaskStatus(unitStatus) != TaskQueued {
 		return ClaimResult{Claimed: false, TaskID: taskID, UnitID: unitID}, nil
+	}
+	if eligible != nil && !eligible(backendID) {
+		return ClaimResult{Claimed: false, RejectedUnavailable: true, TaskID: taskID, UnitID: unitID}, nil
 	}
 
 	res, err := tx.ExecContext(ctx,
@@ -403,16 +413,19 @@ func (s *Store) ClaimUnit(ctx context.Context, unitID string, now time.Time) (Cl
 		nowMs, unitID,
 	)
 	if err != nil {
-		return ClaimResult{}, err
+		return ClaimResult{}, wrapRollbackErr("claim_unit", err)
 	}
 	affected, err := res.RowsAffected()
-	if err != nil || affected != 1 {
-		return ClaimResult{Claimed: false, TaskID: taskID, UnitID: unitID}, err
+	if err != nil {
+		return ClaimResult{}, wrapRollbackErr("claim_unit", err)
+	}
+	if affected != 1 {
+		return ClaimResult{Claimed: false, TaskID: taskID, UnitID: unitID}, nil
 	}
 
 	// Atomically transition reserved -> used for this unit's quota.
 	if err := transitionUnitQuotaLocked(ctx, tx, unitID, "used"); err != nil {
-		return ClaimResult{}, err
+		return ClaimResult{}, wrapRollbackErr("claim_unit", err)
 	}
 
 	if TaskStatus(taskStatus) == TaskQueued {
@@ -420,7 +433,7 @@ func (s *Store) ClaimUnit(ctx context.Context, unitID string, now time.Time) (Cl
 			`UPDATE tasks SET status = 'running', started_at = COALESCE(started_at, ?) WHERE id = ? AND status = 'queued'`,
 			nowMs, taskID,
 		); err != nil {
-			return ClaimResult{}, err
+			return ClaimResult{}, wrapRollbackErr("claim_unit", err)
 		}
 	}
 
@@ -434,11 +447,11 @@ func (s *Store) ClaimUnit(ctx context.Context, unitID string, now time.Time) (Cl
 		}
 	})
 	if err != nil {
-		return ClaimResult{}, err
+		return ClaimResult{}, wrapRollbackErr("claim_unit", err)
 	}
 
 	if err := tx.Commit(); err != nil {
-		return ClaimResult{}, err
+		return ClaimResult{}, wrapCommitErr("claim_unit", err)
 	}
 	return ClaimResult{
 		Claimed: true,
@@ -460,7 +473,7 @@ func (s *Store) RecordQueueUpdate(ctx context.Context, taskID, unitID string, qu
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return EventRecord{}, err
+		return EventRecord{}, wrapRollbackErr("record_queue_update", err)
 	}
 	defer func() { _ = tx.Rollback() }()
 
@@ -473,10 +486,10 @@ func (s *Store) RecordQueueUpdate(ctx context.Context, taskID, unitID string, qu
 		}
 	})
 	if err != nil {
-		return EventRecord{}, err
+		return EventRecord{}, wrapRollbackErr("record_queue_update", err)
 	}
 	if err := tx.Commit(); err != nil {
-		return EventRecord{}, err
+		return EventRecord{}, wrapCommitErr("record_queue_update", err)
 	}
 	return ev, nil
 }
@@ -503,7 +516,7 @@ func (s *Store) RecordSlotUpdate(ctx context.Context, taskID, unitID string, slo
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return EventRecord{}, err
+		return EventRecord{}, wrapRollbackErr("record_slot_update", err)
 	}
 	defer func() { _ = tx.Rollback() }()
 
@@ -512,20 +525,20 @@ func (s *Store) RecordSlotUpdate(ctx context.Context, taskID, unitID string, slo
 		 WHERE unit_id = ? AND input_index = ?`,
 		string(slot.Status), usableInt, string(metricsJSON), slot.ReasonCode, nowMs, unitID, slot.InputIndex,
 	); err != nil {
-		return EventRecord{}, err
+		return EventRecord{}, wrapRollbackErr("record_slot_update", err)
 	}
 	baseStats := StatsToPublic(stats)
 	unitStats, err := recomputeUnitStatsTx(ctx, tx, unitID, &baseStats)
 	if err != nil {
-		return EventRecord{}, err
+		return EventRecord{}, wrapRollbackErr("record_slot_update", err)
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE units SET stats_json = ? WHERE id = ?`, mustMarshalJSON(unitStats), unitID); err != nil {
-		return EventRecord{}, err
+		return EventRecord{}, wrapRollbackErr("record_slot_update", err)
 	}
 
 	summary, err := recomputeTaskSummaryTx(ctx, tx, taskID)
 	if err != nil {
-		return EventRecord{}, err
+		return EventRecord{}, wrapRollbackErr("record_slot_update", err)
 	}
 
 	ev, err := appendEventTx(ctx, tx, taskID, "slot.updated", nowMs, func(seq int64) map[string]any {
@@ -545,11 +558,11 @@ func (s *Store) RecordSlotUpdate(ctx context.Context, taskID, unitID string, slo
 		return delta
 	})
 	if err != nil {
-		return EventRecord{}, err
+		return EventRecord{}, wrapRollbackErr("record_slot_update", err)
 	}
 
 	if err := tx.Commit(); err != nil {
-		return EventRecord{}, err
+		return EventRecord{}, wrapCommitErr("record_slot_update", err)
 	}
 	return ev, nil
 }
@@ -568,7 +581,7 @@ func (s *Store) FinishUnit(ctx context.Context, in FinishUnitInput) ([]EventReco
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return nil, false, err
+		return nil, false, wrapRollbackErr("finish_unit", err)
 	}
 	defer func() { _ = tx.Rollback() }()
 
@@ -578,7 +591,7 @@ func (s *Store) FinishUnit(ctx context.Context, in FinishUnitInput) ([]EventReco
 		`SELECT u.status, t.status, t.cancel_requested FROM units u JOIN tasks t ON u.task_id = t.id WHERE u.id = ?`,
 		in.UnitID,
 	).Scan(&curUnitStatus, &curTaskStatus, &cancelReq); err != nil {
-		return nil, false, err
+		return nil, false, wrapRollbackErr("finish_unit", err)
 	}
 	if TaskStatus(curUnitStatus).IsTerminal() {
 		return nil, TaskStatus(curTaskStatus).IsTerminal(), nil
@@ -593,7 +606,7 @@ func (s *Store) FinishUnit(ctx context.Context, in FinishUnitInput) ([]EventReco
 		metrics := SanitizeSlotMetrics(slot)
 		metricsJSON, err := json.Marshal(metrics)
 		if err != nil {
-			return nil, false, err
+			return nil, false, wrapRollbackErr("finish_unit", err)
 		}
 		usableInt := 0
 		if slot.Usable {
@@ -605,12 +618,14 @@ func (s *Store) FinishUnit(ctx context.Context, in FinishUnitInput) ([]EventReco
 			string(slot.Status), usableInt, string(metricsJSON), slot.ReasonCode, nowMs, in.UnitID, slot.InputIndex,
 		)
 		if err != nil {
-			return nil, false, err
+			return nil, false, wrapRollbackErr("finish_unit", err)
 		}
-		if affected, _ := res.RowsAffected(); affected == 1 {
+		if affected, affErr := res.RowsAffected(); affErr != nil {
+			return nil, false, wrapRollbackErr("finish_unit", affErr)
+		} else if affected == 1 {
 			curSum, err := recomputeTaskSummaryTx(ctx, tx, in.TaskID)
 			if err != nil {
-				return nil, false, err
+				return nil, false, wrapRollbackErr("finish_unit", err)
 			}
 			evSlot, err := appendEventTx(ctx, tx, in.TaskID, "slot.updated", nowMs, func(seq int64) map[string]any {
 				delta := map[string]any{
@@ -629,7 +644,7 @@ func (s *Store) FinishUnit(ctx context.Context, in FinishUnitInput) ([]EventReco
 				return delta
 			})
 			if err != nil {
-				return nil, false, err
+				return nil, false, wrapRollbackErr("finish_unit", err)
 			}
 			emitted = append(emitted, evSlot)
 		}
@@ -638,7 +653,7 @@ func (s *Store) FinishUnit(ctx context.Context, in FinishUnitInput) ([]EventReco
 	// Any remaining pending slots become missing and emit slot.updated for SSE consistency (R02).
 	missingEvs, err := markPendingSlotsMissingTx(ctx, tx, in.TaskID, in.UnitID, nowMs)
 	if err != nil {
-		return nil, false, err
+		return nil, false, wrapRollbackErr("finish_unit", err)
 	}
 	emitted = append(emitted, missingEvs...)
 
@@ -652,17 +667,17 @@ func (s *Store) FinishUnit(ctx context.Context, in FinishUnitInput) ([]EventReco
 
 	// Release quota ONLY if unit was never claimed (still reserved). Used quota is never refunded.
 	if err := releaseReservedUnitQuotaIfNeededTx(ctx, tx, in.UnitID); err != nil {
-		return nil, false, err
+		return nil, false, wrapRollbackErr("finish_unit", err)
 	}
 
 	// Recompute unit stats directly from the final committed slots in the same transaction (R02).
 	unitStats, err := recomputeUnitStatsTx(ctx, tx, in.UnitID, &in.Stats)
 	if err != nil {
-		return nil, false, err
+		return nil, false, wrapRollbackErr("finish_unit", err)
 	}
 	unitStatsJSON, err := json.Marshal(unitStats)
 	if err != nil {
-		return nil, false, err
+		return nil, false, wrapRollbackErr("finish_unit", err)
 	}
 	ffRecv := boolToInt(in.FinalFrameReceived)
 	ffInc := boolToInt(in.FinalFrameIncomplete)
@@ -680,12 +695,12 @@ func (s *Store) FinishUnit(ctx context.Context, in FinishUnitInput) ([]EventReco
 		 WHERE id = ?`,
 		string(unitStatus), protoVal, nowMs, ffRecv, ffInc, remCancel, string(unitStatsJSON), reasonCode, in.UnitID,
 	); err != nil {
-		return nil, false, err
+		return nil, false, wrapRollbackErr("finish_unit", err)
 	}
 
 	summary, err := recomputeTaskSummaryTx(ctx, tx, in.TaskID)
 	if err != nil {
-		return nil, false, err
+		return nil, false, wrapRollbackErr("finish_unit", err)
 	}
 
 	evUnit, err := appendEventTx(ctx, tx, in.TaskID, "unit.finished", nowMs, func(seq int64) map[string]any {
@@ -709,20 +724,20 @@ func (s *Store) FinishUnit(ctx context.Context, in FinishUnitInput) ([]EventReco
 		return d
 	})
 	if err != nil {
-		return nil, false, err
+		return nil, false, wrapRollbackErr("finish_unit", err)
 	}
 	emitted = append(emitted, evUnit)
 
 	taskTerminal, evTask, err := maybeFinalizeTaskTx(ctx, tx, in.TaskID, nowMs, summary)
 	if err != nil {
-		return nil, false, err
+		return nil, false, wrapRollbackErr("finish_unit", err)
 	}
 	if evTask != nil {
 		emitted = append(emitted, *evTask)
 	}
 
 	if err := tx.Commit(); err != nil {
-		return nil, false, err
+		return nil, false, wrapCommitErr("finish_unit", err)
 	}
 	return emitted, taskTerminal, nil
 }
@@ -1609,7 +1624,10 @@ func transitionUnitQuotaLocked(ctx context.Context, tx *sql.Tx, unitID, targetSt
 	if err != nil {
 		return err
 	}
-	n, _ := res.RowsAffected()
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
 	if n != 1 {
 		return nil
 	}
@@ -1645,11 +1663,15 @@ func releaseReservedUnitQuotaCheckTx(ctx context.Context, tx *sql.Tx, unitID str
 		`SELECT owner_id, utc_day, node_cost, work_cost, state FROM quota_units WHERE unit_id = ?`,
 		unitID,
 	).Scan(&ownerID, &utcDay, &nodeCost, &workCost, &curState)
-	if errors.Is(err, sql.ErrNoRows) || curState != "reserved" {
+	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
 	if err != nil {
+		// R06: Never swallow general database read errors as "no release needed"; force transaction rollback.
 		return false, err
+	}
+	if curState != "reserved" {
+		return false, nil
 	}
 	res, err := tx.ExecContext(ctx,
 		`UPDATE quota_units SET state = 'released' WHERE unit_id = ? AND state = 'reserved'`,
@@ -1658,7 +1680,10 @@ func releaseReservedUnitQuotaCheckTx(ctx context.Context, tx *sql.Tx, unitID str
 	if err != nil {
 		return false, err
 	}
-	n, _ := res.RowsAffected()
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
 	if n != 1 {
 		return false, nil
 	}

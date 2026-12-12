@@ -159,8 +159,13 @@ func (s *Server) authenticate(w http.ResponseWriter, r *http.Request, reqID stri
 	return p, true
 }
 
-// GET /healthz — liveness only: no auth, no version/backend info, no network probes.
+// GET /healthz — liveness/service-readiness only: no auth, no version/backend info, no network probes.
+// Returns 503 {"ok":false} if a critical storage write fault has halted scheduling (R06).
 func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
+	if s.scheduler != nil && s.scheduler.IsStorageDegraded() {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false})
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -208,6 +213,10 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.shuttingDown.Load() {
 		writeError(w, http.StatusServiceUnavailable, "service_stopping", "service is shutting down", reqID)
+		return
+	}
+	if s.scheduler != nil && s.scheduler.IsStorageDegraded() {
+		writeError(w, http.StatusServiceUnavailable, "storage_degraded", "service storage fault halted task admission", reqID)
 		return
 	}
 
@@ -470,7 +479,7 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, store.ErrQuotaExceeded):
 			w.Header().Set("Retry-After", "60")
 			writeError(w, http.StatusTooManyRequests, "quota_exceeded", "daily quota exceeded", reqID)
-		case errors.Is(err, scheduler.ErrServiceStopping), errors.Is(err, scheduler.ErrBackendUnavailable):
+		case errors.Is(err, scheduler.ErrServiceStopping), errors.Is(err, scheduler.ErrStorageDegraded), errors.Is(err, scheduler.ErrBackendUnavailable):
 			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "backend or service unavailable", reqID)
 		default:
 			writeError(w, http.StatusInternalServerError, "submit_failed", "failed to admit task", reqID)
