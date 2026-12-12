@@ -1,8 +1,23 @@
-# 开发交接：v0.3.3 · 指令、订阅与多后端任务构建
+# 开发交接：v0.3.4 · Telegram 测试机器人
 
-**M09（Issue #22）已于提交 `d513463` 通过 Astra 第三轮中期独立验收（A07–A08 正式通过）；第三轮综合独立验收已正式关闭 R01、R02 与 R04，现已完成唯一剩余的 R03 同键双快照一致性判断与 `SubmitTask` 事务内重放统一修复及双 umask 全量回归，停止开发，等待 Astra v0.3.3 第四轮综合独立验收（未提前进入 v0.3.4）。**
+**Neon 当前只开发 M12（A15–A17）。** 从最新 `main` 拉取本规范，已验收代码基线为 [`760050e`](https://github.com/JJDonald/KoiGo/commit/760050e)。交付 M12 后暂停，等待 Astra 中期独立验收，不提前实施 M13/M14。
 
-先读 [v0.3.3 开发与验收规范](v0.3.3-spec.md)、[v0.3.3 完整使用与演示说明（M09–M11）](v0.3.3-usage.md) 和 [M09 专项说明](v0.3.3-m09-usage.md)，结合 [Koipy 指令与规则](koipy-inventory.md)、[预检说明](v0.3.1-usage.md) 和 [M07 权限接口](v0.3.2-management-api.md) 核对。已验收代码基线为 `dcfa15a`（规范提交 `8fd7c9f`），M09 验收通过提交为 `d513463`。
+先读 [v0.3.4 开发与验收规范](v0.3.4-spec.md) 第 0–2、5–6 节，结合 [Koipy 指令与交互](koipy-inventory.md)、[身份权限](v0.3.2-spec.md)、[M09 指令接口](v0.3.3-m09-usage.md)、[任务计划与调度](v0.3.3-usage.md) 和 [HTTP/SSE 契约](v0.2-api.md)。
+
+|任务|交付与验收|开工条件|
+|---|---|---|
+|M12 · A15–A17|`serve` 可选 Bot 入口、可信身份、基本命令、安全确认更新、本人按钮与会话。用本机 Bot API 替身演示，测速指令止于 M09 候选预览。|**当前唯一开工项**|
+|M13 · A18–A21|补齐选择、同一计划确认与准入、共享事件流和队列、取消、撤权及恢复。先交付文字闭环。|M12 中期验收通过后|
+|M14 · A22–A24|延迟与下载基础 PNG、媒体投递及端到端回环演示。|M13 完成并单独提交后|
+
+- M12 不读取订阅、不测速、不计费、不绘图。不接触真实 Token、Webhook、菜单、生产库或真实网络资源。测试仅用合成配置、隔离库和本机回环。独立实网联调、真实下载及部署均需另行授权。
+- 各任务分别提交 SHA、演示命令、结果、未覆盖项及规范 §5.1 的构建、静态检查和 Linux 双 umask Race 回归。M14 完成后停下等待综合独立验收。
+
+## v0.3.3 历史交接（M09–M11 已通过综合独立验收）
+
+**`760050e` 已通过 Astra 第四轮综合独立验收，A07–A14 全部通过，R01–R04 全部关闭。** 保留准入与认领实时验权、后端端点指纹、单快照 DNS、请求幂等和历史重放契约。只有实际执行的快照标识相符才复用完整预览；其他情况从持久化成本恢复摘要，不带入未执行快照的节点和 DNS。
+
+[v0.3.3 规范](v0.3.3-spec.md) · [使用与演示](v0.3.3-usage.md) · [M09 专项说明](v0.3.3-m09-usage.md)。本阶段起始代码基线 `dcfa15a`，规范提交 `8fd7c9f`，M09 中期验收提交 `d513463`。
 
 1. **M09（Issue #22，已于 `d513463` 通过 Astra 第三轮中期独立验收，A07–A08 PASS）**：
    - `internal/migrate/static_catalog.go` 与 `internal/command`（`types.go`、`sort.go`、`parser.go`、`resolver.go`、`m09_a07_a08_test.go`）：完成配置驱动命令注册、静态模板与本人加密私人规则双路径大小写隔离、M07 零时间实时鉴权、严格显式来源选择校验与回复候选为空阻断（R01）、`PlanPreview` 与 `TextReplyContent()` 业务正文分离及 `output`/`SourceKind` 白名单先行防原文泄露（R02）、`/speed` 矩阵继承优先级（R03）、单次解码与 9 种排序别名及离线合成演示 [examples/m09-resolve-demo/main.go](../examples/m09-resolve-demo/main.go)。
@@ -16,7 +31,7 @@
    - `internal/scheduler/scheduler.go`：修正基线三处限制（每单元独立时长/线程、直接投影可执行矩阵含 `UDP_TYPE`、逐后端独立 `DNSServers`）；实现事件驱动 `sequential`、`pipeline`（仅在 SQLite 提交首个真实节点槽位后单次放行，排队帧/重复帧/终帧/取消/鉴权中止/停机/存储故障绝不误放行；`waiting_predecessor`/`waiting_capacity` 零占槽）与 `concurrent` 三种调度模式；认领阶段实时验权失败零拨号、一次释放预留配额并保留已完成单元；100% 兼容 v0.2 Bearer HTTP v1 路径。
    - `internal/command/admit.go`、`internal/command/resolver.go`、`internal/command/m11_a11_a14_test.go`：实现 `BuildUnitPlans` 与 `Admit`（混合 API v1/v2 签名收包、固定下载 URL 覆盖 `speedFiles`、API v2 禁用 `DYNAMIC:ALL`、显式空 `dnsServer: []` 与缺失分离及订阅 DNS 注入/非法回退诊断、精确 6/54 计额、主体隔离幂等与写锁跨自然到期首次拒绝回归）。
    - 端到端交付：[examples/v033-e2e-demo/main.go](../examples/v033-e2e-demo/main.go) 与 [docs/v0.3.3-usage.md](v0.3.3-usage.md)，干净临时目录覆盖试迁移、选择补全、过滤、预览、提交、真实回环 API v1/v2 签名收包、`ping`/`speed` 双模式与配额回读、跨用户拒绝、同主体重放、SQLite/WAL/stdout 零明文审计与三档能力表。
-4. 仅使用合成配置、临时隔离库与本机回环，未启用真实 Bot，未接入生产或真实订阅。停止开发等待 Astra 综合独立验收，不提前进入 v0.3.4。
+4. 验收仅使用合成配置、临时隔离库与本机回环，未启用真实 Bot，未接入生产或真实订阅。
 
 ## v0.3.2 历史交接（M06–M08 已通过综合独立验收）
 
