@@ -2,11 +2,13 @@ package command
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1121,4 +1123,381 @@ proxies:
 		admitPartReplay.UnitPlans[0].QuotaState != "used" || admitPartReplay.UnitPlans[1].QuotaState != "released" {
 		t.Fatalf("partial settlement replay MUST distinguish planned 6/54 vs settled 3/24 vs replay_added 0/0: %+v", admitPartReplay)
 	}
+}
+
+// TestV033_R3_R03DualPreparedSnapshotsAndSubmitTaskTxReplay reproduces Astra Round-3 R03 residual:
+//  1. Two plans P1 (3 nodes [0,2,4], 6/54, A DNS=2) and P2 (2 nodes [0,2], 4/36, A DNS=1) prepared
+//     under the same key before first commit -> Admit(P1) then Admit(P2) MUST return P1's exact 6/54
+//     in BOTH top-level and Preview, with zero P2 indices/DNS bleeding through.
+//  2. Same node count & 6/54 cost, ONLY subscription DNS changed (A DNS=2 vs A DNS=1) -> Admit(P2)
+//     MUST NOT misidentify P2 as P1 (SnapshotRef proof fails -> honest HistoricalUnavailable summary).
+//  3. Concurrent Admit(P1) and Admit(P2) serialized on SQLite write lock so the loser hits
+//     SubmitTask inside-transaction replay (`admitRes.Replayed == true`) -> loser's response unifies
+//     through buildReplayedAdmitResult matching winner's exact persisted cost & SnapshotRef with zero loser data!
+func TestV033_R3_R03DualPreparedSnapshotsAndSubmitTaskTxReplay(t *testing.T) {
+	ctx := context.Background()
+	h := newM11Harness(t, "pipeline", 3, 3, standardSuccessBehavior, standardSuccessBehavior, standardSuccessBehavior, func(pol *access.TelegramPolicy) {
+		pol.AllowSubscriptionImport = true
+	})
+	actorA := dmActor(m09UserAUID)
+
+	// Enable global DNS injection on SpeedAB via a dedicated harness rule? Even simpler:
+	// use /speed_ab?d=8&t=1? Wait: let's test BOTH /speed_ab (6/54 vs 4/36) AND /ping_dns_inj (same node count, DNS 2 vs 1)!
+	// Even better: embed a custom YAML with enableDNSInject: true on SpeedAB OR test both in one clean server!
+	yamlP1ThreeNodesDNS2 := []byte(`dns:
+  nameserver:
+    - "9.9.9.9"
+proxies:
+  - name: "HK Alpha"
+    type: ss
+    server: 1.1.1.1
+    port: 443
+    cipher: aes-128-gcm
+    password: "SYNTH_R3_P1_1"
+  - name: "HK Relay"
+    type: ss
+    server: 1.0.0.1
+    port: 443
+    cipher: aes-128-gcm
+    password: "SYNTH_R3_P1_2"
+  - name: "HK Alpha"
+    type: ss
+    server: 8.8.8.8
+    port: 443
+    cipher: aes-128-gcm
+    password: "SYNTH_R3_P1_3"
+  - name: "JP Direct"
+    type: ss
+    server: 8.8.4.4
+    port: 443
+    cipher: aes-128-gcm
+    password: "SYNTH_R3_P1_4"
+  - name: "HK Beta"
+    type: ss
+    server: 9.9.9.9
+    port: 443
+    cipher: aes-128-gcm
+    password: "SYNTH_R3_P1_5"
+`)
+
+	// Updated upstream: HK Beta -> JP Beta (only 2 HK nodes [0,2], 4/36) + DNS duplicates beA (1.1.1.1:53 -> A DNS=1).
+	yamlP2TwoNodesDNS1 := []byte(`dns:
+  nameserver:
+    - "1.1.1.1:53"
+proxies:
+  - name: "HK Alpha"
+    type: ss
+    server: 1.1.1.1
+    port: 443
+    cipher: aes-128-gcm
+    password: "SYNTH_R3_P2_1"
+  - name: "HK Relay"
+    type: ss
+    server: 1.0.0.1
+    port: 443
+    cipher: aes-128-gcm
+    password: "SYNTH_R3_P2_2"
+  - name: "HK Alpha"
+    type: ss
+    server: 8.8.8.8
+    port: 443
+    cipher: aes-128-gcm
+    password: "SYNTH_R3_P2_3"
+  - name: "JP Direct"
+    type: ss
+    server: 8.8.4.4
+    port: 443
+    cipher: aes-128-gcm
+    password: "SYNTH_R3_P2_4"
+  - name: "JP Beta"
+    type: ss
+    server: 9.9.9.9
+    port: 443
+    cipher: aes-128-gcm
+    password: "SYNTH_R3_P2_5"
+`)
+
+	// Same 3 HK nodes ([0,2,4], same 6/54 cost), ONLY DNS changed from 9.9.9.9 -> 1.1.1.1:53 (A DNS=1 instead of 2)!
+	yamlP2SameNodesDNS1 := []byte(`dns:
+  nameserver:
+    - "1.1.1.1:53"
+proxies:
+  - name: "HK Alpha"
+    type: ss
+    server: 1.1.1.1
+    port: 443
+    cipher: aes-128-gcm
+    password: "SYNTH_R3_SAME_1"
+  - name: "HK Relay"
+    type: ss
+    server: 1.0.0.1
+    port: 443
+    cipher: aes-128-gcm
+    password: "SYNTH_R3_SAME_2"
+  - name: "HK Alpha"
+    type: ss
+    server: 8.8.8.8
+    port: 443
+    cipher: aes-128-gcm
+    password: "SYNTH_R3_SAME_3"
+  - name: "JP Direct"
+    type: ss
+    server: 8.8.4.4
+    port: 443
+    cipher: aes-128-gcm
+    password: "SYNTH_R3_SAME_4"
+  - name: "HK Beta"
+    type: ss
+    server: 9.9.9.9
+    port: 443
+    cipher: aes-128-gcm
+    password: "SYNTH_R3_SAME_5"
+`)
+
+	var mu sync.Mutex
+	var currentBody []byte
+	setBody := func(b []byte) {
+		mu.Lock()
+		currentBody = b
+		mu.Unlock()
+	}
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		b := currentBody
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(b)
+	}))
+	defer srv.Close()
+
+	impSvc, err := importer.New(importer.Options{
+		Subscription: config.SubscriptionImportConfig{
+			AllowedNodeDomainSuffixes: []string{"example.invalid"},
+			MaxNodes:                  100,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader := &countableLoopbackReader{
+		svc:             impSvc,
+		httpClient:      srv.Client(),
+		routeHostToBase: map[string]string{"sub.example.invalid": srv.URL},
+	}
+
+	// --- Scenario 1: P1 (3 nodes [0,2,4], 6/54) & P2 (2 nodes [0,2], 4/36) both prepared before first Admit ---
+	t.Run("dual_prepared_different_nodes_and_cost", func(t *testing.T) {
+		const key = "r3-dual-snap-diff-01"
+		const cmd = "/speed_ab probe HK Relay"
+
+		setBody(yamlP1ThreeNodesDNS2)
+		rp1 := h.resolver.Resolve(ctx, ResolveInput{Actor: actorA, RawText: cmd})
+		p1 := h.admitter.Prepare(ctx, h.resolver, PrepareInput{Plan: rp1, Actor: actorA, Reader: reader, IdempotencyKey: key})
+		if p1.Status() != StatusReady || *p1.Preview().Quota.WorkUnits != 54 {
+			t.Fatalf("P1 prepare mismatch: %+v", p1.Preview())
+		}
+		p1SnapID := p1.SnapshotID()
+
+		// Prepare P2 BEFORE admitting P1, after upstream content changed!
+		setBody(yamlP2TwoNodesDNS1)
+		rp2 := h.resolver.Resolve(ctx, ResolveInput{Actor: actorA, RawText: cmd})
+		p2 := h.admitter.Prepare(ctx, h.resolver, PrepareInput{Plan: rp2, Actor: actorA, Reader: reader, IdempotencyKey: key})
+		if p2.Status() != StatusReady || *p2.Preview().Quota.WorkUnits != 36 {
+			t.Fatalf("P2 prepare mismatch: %+v", p2.Preview())
+		}
+
+		dialsABefore, dialsBBefore := h.beA.dialCount(), h.beB.dialCount()
+		res1, err := h.admitter.Admit(ctx, AdmitPlanInput{Prepared: p1, Actor: actorA, IdempotencyKey: key})
+		if err != nil || res1.Replayed || res1.TotalNodeUnits != 6 || res1.TotalWorkUnits != 54 {
+			t.Fatalf("Admit(P1) failed: res=%+v err=%v", res1, err)
+		}
+		snap1 := waitForTaskTerminal(t, h.st, p1.Preview().OwnerID, res1.Task.ID, 5*time.Second)
+		if snap1.Status != store.TaskSucceeded {
+			t.Fatalf("P1 task failed: %+v", snap1)
+		}
+		p1.ClearSensitive()
+
+		// Now Admit(P2) under the SAME key!
+		res2, err := h.admitter.Admit(ctx, AdmitPlanInput{Prepared: p2, Actor: actorA, IdempotencyKey: key})
+		if err != nil || !res2.Replayed || res2.Task.ID != res1.Task.ID {
+			t.Fatalf("Admit(P2) must replay P1's task: res=%+v err=%v", res2, err)
+		}
+		// Top-level AND Preview MUST BOTH report P1's exact 6/54 & 24+30, NEVER P2's 4/36, [0,2], or DNS!
+		if res2.TotalNodeUnits != 6 || res2.TotalWorkUnits != 54 ||
+			*res2.SettledNodeUnits != 6 || *res2.SettledWorkUnits != 54 ||
+			*res2.ReplayAddedNodeUnits != 0 || *res2.ReplayAddedWorkUnits != 0 {
+			t.Fatalf("R03: top-level replay cost mismatch: %+v", res2)
+		}
+		pv2 := res2.Preview
+		if pv2.Quota.Status != "replayed_committed" ||
+			pv2.Quota.NodeCount == nil || *pv2.Quota.NodeCount != 3 ||
+			pv2.Quota.NodeUnits == nil || *pv2.Quota.NodeUnits != 6 ||
+			pv2.Quota.WorkUnits == nil || *pv2.Quota.WorkUnits != 54 ||
+			pv2.Quota.SettledNodeUnits == nil || *pv2.Quota.SettledNodeUnits != 6 ||
+			pv2.Quota.SettledWorkUnits == nil || *pv2.Quota.SettledWorkUnits != 54 ||
+			pv2.Quota.ReplayAddedNodeUnits == nil || *pv2.Quota.ReplayAddedNodeUnits != 0 ||
+			pv2.Quota.ReplayAddedWorkUnits == nil || *pv2.Quota.ReplayAddedWorkUnits != 0 {
+			t.Fatalf("R03: Preview.Quota MUST match P1's 6/54 (NOT P2's 4/36!): %+v", pv2.Quota)
+		}
+		if pv2.PreparedNodes != nil {
+			t.Fatalf("R03: Preview.PreparedNodes MUST NOT carry P2's [0,2] indices: %+v", pv2.PreparedNodes)
+		}
+		if pv2.SnapshotRef != p1SnapID {
+			t.Fatalf("R03: Preview.SnapshotRef must reference P1 (%q), not P2 (%q): got %q", p1SnapID, p2.SnapshotID(), pv2.SnapshotRef)
+		}
+		if len(res2.UnitPlans) != 2 || len(pv2.UnitPlans) != 2 ||
+			res2.UnitPlans[0].WorkCost != 24 || res2.UnitPlans[1].WorkCost != 30 ||
+			pv2.UnitPlans[0].WorkCost != 24 || pv2.UnitPlans[1].WorkCost != 30 ||
+			!res2.UnitPlans[0].HistoricalSummaryOnly || !pv2.UnitPlans[0].HistoricalSummaryOnly {
+			t.Fatalf("R03: both top-level & Preview UnitPlans must report P1's 24+30 historical summary: top=%+v pv=%+v", res2.UnitPlans, pv2.UnitPlans)
+		}
+		if pv2.Backends.Selected[0].DownloadTargetKind != HistoricalUnavailable || pv2.Backends.Selected[0].DNSSource != HistoricalUnavailable || pv2.Backends.Selected[0].DNSCount != 0 {
+			t.Fatalf("R03: unpersisted P1 download/DNS must be marked unavailable (never P2 values): %+v", pv2.Backends.Selected[0])
+		}
+		if h.beA.dialCount() != dialsABefore+1 || h.beB.dialCount() != dialsBBefore+1 {
+			t.Fatalf("R03: P2 replay must NOT dial A or B again: A=%d B=%d", h.beA.dialCount()-dialsABefore, h.beB.dialCount()-dialsBBefore)
+		}
+	})
+
+	// --- Scenario 2: Same 3 nodes & same 6/0 cost, ONLY subscription DNS changed (A DNS=2 vs A DNS=1) ---
+	t.Run("dual_prepared_same_node_count_only_dns_changed", func(t *testing.T) {
+		const key = "r3-dual-snap-same-nodes-dns-01"
+		const cmd = "/ping_dns_inj probe HK Relay"
+
+		setBody(yamlP1ThreeNodesDNS2)
+		rp1 := h.resolver.Resolve(ctx, ResolveInput{Actor: actorA, RawText: cmd})
+		p1 := h.admitter.Prepare(ctx, h.resolver, PrepareInput{Plan: rp1, Actor: actorA, Reader: reader, IdempotencyKey: key})
+		if p1.Status() != StatusReady || p1.Preview().Backends.Selected[0].DNSCount != 2 {
+			t.Fatalf("P1 ping_dns_inj expected A DNS=2: %+v", p1.Preview().Backends.Selected)
+		}
+
+		setBody(yamlP2SameNodesDNS1)
+		rp2 := h.resolver.Resolve(ctx, ResolveInput{Actor: actorA, RawText: cmd})
+		p2 := h.admitter.Prepare(ctx, h.resolver, PrepareInput{Plan: rp2, Actor: actorA, Reader: reader, IdempotencyKey: key})
+		if p2.Status() != StatusReady || p2.Preview().Backends.Selected[0].DNSCount != 1 {
+			t.Fatalf("P2 ping_dns_inj expected A DNS=1: %+v", p2.Preview().Backends.Selected)
+		}
+
+		res1, err := h.admitter.Admit(ctx, AdmitPlanInput{Prepared: p1, Actor: actorA, IdempotencyKey: key})
+		if err != nil || res1.Replayed {
+			t.Fatalf("Admit(P1) failed: %v", err)
+		}
+		_ = waitForTaskTerminal(t, h.st, p1.Preview().OwnerID, res1.Task.ID, 5*time.Second)
+
+		// Replay using P2 (SAME 3 nodes, SAME 2 units, SAME 6/0 cost, DIFFERENT DNS=1!) -> MUST NOT misidentify P2 as P1!
+		res2, err := h.admitter.Admit(ctx, AdmitPlanInput{Prepared: p2, Actor: actorA, IdempotencyKey: key})
+		if err != nil || !res2.Replayed || res2.Task.ID != res1.Task.ID {
+			t.Fatalf("Admit(P2) replay failed: res=%+v err=%v", res2, err)
+		}
+		if !res2.UnitPlans[0].HistoricalSummaryOnly || res2.Preview.Backends.Selected[0].DNSSource != HistoricalUnavailable || res2.Preview.Backends.Selected[0].DNSCount != 0 {
+			t.Fatalf("R03: same node count + different DNS MUST NOT reuse P2's DNS=1 as P1's result: unit=%+v sel=%+v",
+				res2.UnitPlans[0], res2.Preview.Backends.Selected[0])
+		}
+		if res2.Preview.SnapshotRef != p1.SnapshotID() {
+			t.Fatalf("expected SnapshotRef=%q (P1), got %q", p1.SnapshotID(), res2.Preview.SnapshotRef)
+		}
+
+		// Control: replaying using P1 itself (proven SnapshotRef match!) STILL retains P1's verified DNS=2!
+		res1Again, err := h.admitter.Admit(ctx, AdmitPlanInput{Prepared: p1, Actor: actorA, IdempotencyKey: key})
+		if err != nil || !res1Again.Replayed || res1Again.Task.ID != res1.Task.ID {
+			t.Fatalf("Admit(P1) in-place replay failed: res=%+v err=%v", res1Again, err)
+		}
+		if res1Again.UnitPlans[0].HistoricalSummaryOnly || res1Again.Preview.Backends.Selected[0].DNSCount != 2 {
+			t.Fatalf("in-place P1 replay should preserve verified P1 DNS=2: unit=%+v sel=%+v",
+				res1Again.UnitPlans[0], res1Again.Preview.Backends.Selected[0])
+		}
+	})
+
+	// --- Scenario 3: Concurrent SubmitTask inside-tx replay race (both P1 & P2 pass early LookupIdempotency!) ---
+	t.Run("concurrent_submit_task_tx_replay_unifies_summary", func(t *testing.T) {
+		const key = "r3-dual-snap-tx-race-01"
+		const cmd = "/speed_ab probe HK Relay"
+
+		setBody(yamlP1ThreeNodesDNS2)
+		rp1 := h.resolver.Resolve(ctx, ResolveInput{Actor: actorA, RawText: cmd})
+		p1 := h.admitter.Prepare(ctx, h.resolver, PrepareInput{Plan: rp1, Actor: actorA, Reader: reader, IdempotencyKey: key})
+		if p1.Status() != StatusReady || *p1.Preview().Quota.WorkUnits != 54 {
+			t.Fatalf("P1 prepare failed: %+v", p1.Preview())
+		}
+
+		setBody(yamlP2TwoNodesDNS1)
+		rp2 := h.resolver.Resolve(ctx, ResolveInput{Actor: actorA, RawText: cmd})
+		p2 := h.admitter.Prepare(ctx, h.resolver, PrepareInput{Plan: rp2, Actor: actorA, Reader: reader, IdempotencyKey: key})
+		if p2.Status() != StatusReady || *p2.Preview().Quota.WorkUnits != 36 {
+			t.Fatalf("P2 prepare failed: %+v", p2.Preview())
+		}
+
+		// Hold SQLite Store write lock so BOTH Admit(P1) and Admit(P2) pass their read-only pre-check
+		// LookupIdempotency (both see found==false) and serialize strictly inside SubmitTask/AdmitTask!
+		lockHeld := make(chan struct{})
+		releaseLock := make(chan struct{})
+		blockerDone := make(chan error, 1)
+		go func() {
+			_, bErr := h.st.ChangeTelegramGrant(context.Background(), h.keys, store.GrantChangeInput{
+				CallerID: "r3-tx-race-holder", IdempotencyKey: "r3-tx-race-blocker",
+				TelegramUID: 999888779, Permission: store.PermissionUse, Enabled: true,
+				ExpectedRevision: 0,
+				CommitHook: func(tx *sql.Tx) error {
+					close(lockHeld)
+					<-releaseLock
+					return tx.Commit()
+				},
+			})
+			blockerDone <- bErr
+		}()
+		<-lockHeld
+
+		type admitOut struct {
+			res AdmitPlanResult
+			err error
+		}
+		ch1 := make(chan admitOut, 1)
+		ch2 := make(chan admitOut, 1)
+		go func() {
+			r, e := h.admitter.Admit(ctx, AdmitPlanInput{Prepared: p1, Actor: actorA, IdempotencyKey: key})
+			ch1 <- admitOut{r, e}
+		}()
+		go func() {
+			r, e := h.admitter.Admit(ctx, AdmitPlanInput{Prepared: p2, Actor: actorA, IdempotencyKey: key})
+			ch2 <- admitOut{r, e}
+		}()
+		// Give both goroutines a moment to pass read-only LookupIdempotency and queue on Store.mu inside AdmitTask.
+		time.Sleep(100 * time.Millisecond)
+		close(releaseLock)
+		if bErr := <-blockerDone; bErr != nil {
+			t.Fatalf("blocker tx failed: %v", bErr)
+		}
+
+		o1, o2 := <-ch1, <-ch2
+		if o1.err != nil || o2.err != nil {
+			t.Fatalf("concurrent dual-snapshot Admit errors: o1=%v o2=%v", o1.err, o2.err)
+		}
+		if o1.res.Task.ID != o2.res.Task.ID {
+			t.Fatalf("concurrent submits created 2 tasks: %s vs %s", o1.res.Task.ID, o2.res.Task.ID)
+		}
+		if o1.res.Replayed == o2.res.Replayed {
+			t.Fatalf("expected exactly 1 winner (Replayed=false) and 1 tx-replay loser (Replayed=true): o1=%v o2=%v", o1.res.Replayed, o2.res.Replayed)
+		}
+
+		winner, loser := o1.res, o2.res
+		winSnapID := p1.SnapshotID()
+		if o2.res.Replayed == false {
+			winner, loser = o2.res, o1.res
+			winSnapID = p2.SnapshotID()
+		}
+		_ = waitForTaskTerminal(t, h.st, p1.Preview().OwnerID, winner.Task.ID, 5*time.Second)
+
+		// Loser's response (returned via SubmitTask tx-replay!) MUST match winner's exact cost & SnapshotRef
+		// and NEVER mix loser's PreparedNodes or Preview cost!
+		if loser.TotalNodeUnits != winner.TotalNodeUnits || loser.TotalWorkUnits != winner.TotalWorkUnits ||
+			loser.Preview.Quota.NodeUnits == nil || *loser.Preview.Quota.NodeUnits != winner.TotalNodeUnits ||
+			loser.Preview.Quota.WorkUnits == nil || *loser.Preview.Quota.WorkUnits != int64(winner.TotalWorkUnits) ||
+			loser.Preview.PreparedNodes != nil ||
+			loser.Preview.SnapshotRef != winSnapID ||
+			loser.ReplayAddedNodeUnits == nil || *loser.ReplayAddedNodeUnits != 0 ||
+			loser.ReplayAddedWorkUnits == nil || *loser.ReplayAddedWorkUnits != 0 ||
+			!loser.UnitPlans[0].HistoricalSummaryOnly {
+			t.Fatalf("SubmitTask tx-replay loser mixed loser preview with winner task!\nwinner=%+v\nloser=%+v", winner, loser)
+		}
+	})
 }

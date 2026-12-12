@@ -685,6 +685,7 @@ func (a *Admitter) Admit(ctx context.Context, in AdmitPlanInput) (AdmitPlanResul
 		},
 		Nodes:            in.Prepared.private.nodes,
 		SourceKind:       in.Prepared.private.sourceCategory,
+		SnapshotRef:      in.Prepared.private.snapshotID,
 		DownloadDuration: execSpecs[0].DownloadDuration,
 		DownloadThreads:  execSpecs[0].DownloadThreads,
 	})
@@ -695,9 +696,16 @@ func (a *Admitter) Admit(ctx context.Context, in AdmitPlanInput) (AdmitPlanResul
 		return AdmitPlanResult{Diagnostics: diags}, err
 	}
 
+	// R03: If SubmitTask resolved an idempotent replay inside the SQLite write transaction
+	// (e.g. concurrent race between two prepared snapshots under the same key), unify through
+	// buildReplayedAdmitResult so the response NEVER mixes the loser's snapshot preview with the winner's task.
+	if admitRes.Replayed {
+		return a.buildReplayedAdmitResult(ctx, ownerID, admitRes.Task, in.Prepared)
+	}
+
 	totalNodes, totalWork := sumUnitCosts(unitSummaries)
 	return AdmitPlanResult{
-		Replayed:       admitRes.Replayed,
+		Replayed:       false,
 		Task:           admitRes.Task,
 		UnitIDs:        admitRes.UnitIDs,
 		DispatchMode:   in.Prepared.private.dispatchMode,
@@ -731,8 +739,17 @@ func (a *Admitter) buildReplayedAdmitResult(ctx context.Context, ownerID string,
 		preview      PlanPreview
 	)
 
-	if prepared.private.compiled && len(prepared.private.compiledSummaries) == len(costSum.Units) {
-		// Snapshot still in memory: retain full verified compiled UnitPlans & enrich with persisted settlement!
+	// R03: Only reuse the in-memory compiled preview/UnitPlans when we can PROVE that `prepared`
+	// is the EXACT executed snapshot persisted on the historical task (opaque SnapshotRef match).
+	// Unit count, node count, or cost equality alone NEVER proves snapshot identity!
+	sameExecutedSnapshot := prepared.private.compiled &&
+		prepared.private.snapshotID != "" &&
+		costSum.SnapshotRef != "" &&
+		prepared.private.snapshotID == costSum.SnapshotRef &&
+		len(prepared.private.compiledSummaries) == len(costSum.Units)
+
+	if sameExecutedSnapshot {
+		// Proven identical executed snapshot still in memory: retain full verified compiled UnitPlans & enrich with persisted settlement!
 		summaries = cloneUnitSummaries(prepared.private.compiledSummaries)
 		for i, u := range costSum.Units {
 			summaries[i].NodeCost = u.NodeCost
@@ -748,11 +765,12 @@ func (a *Admitter) buildReplayedAdmitResult(ctx context.Context, ownerID string,
 		preview.Quota.ReplayAddedNodeUnits = &zeroNodes
 		preview.Quota.ReplayAddedWorkUnits = &zw64
 	} else {
-		// Cross-snapshot replay (snapshot cleared): recover real planned/settled costs from SQLite quota_units
-		// and explicitly mark unpersisted historical execution details unavailable (never masquerading current candidates!).
+		// Unproven/different/cleared snapshot: recover real planned/settled costs strictly from SQLite
+		// quota_units and explicitly mark unpersisted historical execution details unavailable
+		// (NEVER leaking an unexecuted snapshot's nodes, indices, DNS, or preview into the response!).
 		summaries = buildHistoricalReplayUnitSummaries(a.catalog, costSum)
 		dispatchMode = HistoricalUnavailable
-		preview = buildHistoricalReplayPreview(prepared.Preview(), a.catalog, costSum)
+		preview = buildHistoricalReplayPreview(prepared.Preview(), a.catalog, costSum, prepared.private.replayedTask != nil)
 	}
 
 	return AdmitPlanResult{
@@ -809,7 +827,7 @@ func buildHistoricalReplayUnitSummaries(catalog *migrate.StaticCatalog, costSum 
 	return out
 }
 
-func buildHistoricalReplayPreview(base PlanPreview, catalog *migrate.StaticCatalog, costSum *store.TaskCostSummary) PlanPreview {
+func buildHistoricalReplayPreview(base PlanPreview, catalog *migrate.StaticCatalog, costSum *store.TaskCostSummary, beforeFetch bool) PlanPreview {
 	unitSummaries := buildHistoricalReplayUnitSummaries(catalog, costSum)
 	selected := make([]PreviewBackend, 0, len(unitSummaries))
 	isSpeed := costSum.Mode == task.ModeSpeed
@@ -850,6 +868,21 @@ func buildHistoricalReplayPreview(base PlanPreview, catalog *migrate.StaticCatal
 	src.Status = "replayed_committed"
 	src.Resolved = true
 
+	replayDiag := Diagnostic{
+		Code:     "idempotency_replay_historical_summary",
+		Severity: "info",
+		Scope:    "idempotency",
+		Message:  "命中本人已提交的同语义幂等请求；当前快照并非原任务实际执行快照，已从持久化记录恢复原任务成本与摘要",
+	}
+	if beforeFetch {
+		replayDiag = Diagnostic{
+			Code:     "idempotency_replay_before_fetch",
+			Severity: "info",
+			Scope:    "idempotency",
+			Message:  "命中本人已提交的同语义幂等请求，直接复用原任务且未发起外部读取",
+		}
+	}
+
 	return PlanPreview{
 		SchemaVersion: PreviewSchemaVersion,
 		Status:        StatusReady,
@@ -859,7 +892,9 @@ func buildHistoricalReplayPreview(base PlanPreview, catalog *migrate.StaticCatal
 		CommandKind:   base.CommandKind,
 		CommandRef:    base.CommandRef,
 		TemplateRef:   base.TemplateRef,
+		SnapshotRef:   costSum.SnapshotRef,
 		Source:        src,
+		PreparedNodes: nil, // NEVER carry an unexecuted snapshot's indices/aliases into a historical replay preview!
 		Backends: PreviewBackends{
 			Status:       "replayed_committed",
 			Source:       "persisted_task",
@@ -913,17 +948,12 @@ func buildHistoricalReplayPreview(base PlanPreview, catalog *migrate.StaticCatal
 		},
 		Capabilities: base.Capabilities,
 		Diagnostics: []Diagnostic{
-			{
-				Code:     "idempotency_replay_before_fetch",
-				Severity: "info",
-				Scope:    "idempotency",
-				Message:  "命中本人已提交的同语义幂等请求，直接复用原任务且未发起外部读取",
-			},
+			replayDiag,
 			{
 				Code:     "historical_effective_config_unavailable",
 				Severity: "info",
 				Scope:    "idempotency",
-				Message:  "原快照已释放，已从持久化记录恢复原任务计划成本与结算摘要；未持久化的历史下载目标、DNS 与运行参数已标为不可用",
+				Message:  "已从持久化记录恢复原任务计划成本与结算摘要；未持久化的历史下载目标、DNS 与运行参数已标为不可用",
 			},
 		},
 	}

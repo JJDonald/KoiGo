@@ -244,6 +244,7 @@ type TaskCostSummary struct {
 	Status            TaskStatus
 	NodeCount         int
 	SourceKind        string
+	SnapshotRef       string // opaque "snap_..." recorded atomically when the task was created
 	PlannedNodeUnits  int
 	PlannedWorkUnits  int
 	SettledNodeUnits  int
@@ -260,6 +261,7 @@ type PublicTaskOptions struct {
 	BackendIDs       []string `json:"backend_ids"`
 	NodeCount        int      `json:"node_count"`
 	SourceKind       string   `json:"source_kind"`
+	SnapshotRef      string   `json:"snapshot_ref,omitempty"` // opaque internal "snap_..." of executed snapshot (never a credential or secret)
 	DownloadDuration int64    `json:"download_duration_s,omitempty"`
 	DownloadThreads  uint     `json:"download_threads,omitempty"`
 }

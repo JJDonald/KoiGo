@@ -610,7 +610,7 @@ func (r *Resolver) checkPreFetchIdempotency(
 			"已命中历史幂等记录但无法读取持久化成本摘要，已拒绝且未发起外部读取")
 	}
 
-	pv := buildHistoricalReplayPreview(plan.preview, r.catalog, costSum)
+	pv := buildHistoricalReplayPreview(plan.preview, r.catalog, costSum, true)
 	var privRuleID, privRuleName, privRuleURL string
 	if liveRule != nil {
 		privRuleID = liveRule.ID

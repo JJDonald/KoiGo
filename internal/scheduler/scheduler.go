@@ -126,6 +126,7 @@ type SubmitRequest struct {
 	TelegramAuth     *store.TelegramAuthCheck // optional M11 live in-tx auth check for Admit & Claim
 	Nodes            []miaospeed.RequestNode
 	SourceKind       string
+	SnapshotRef      string // optional opaque "snap_..." persisted on tasks.public_options_json (M11)
 	DownloadDuration int64
 	DownloadThreads  uint
 }
@@ -539,6 +540,7 @@ func (s *Scheduler) SubmitTask(ctx context.Context, req SubmitRequest) (store.Ad
 		BackendIDs:       append([]string(nil), req.BackendIDs...),
 		NodeCount:        len(req.Nodes),
 		SourceKind:       req.SourceKind,
+		SnapshotRef:      req.SnapshotRef,
 		DownloadDuration: req.DownloadDuration,
 		DownloadThreads:  req.DownloadThreads,
 	}

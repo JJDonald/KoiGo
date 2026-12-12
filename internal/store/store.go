@@ -1502,6 +1502,7 @@ func (s *Store) GetTaskCostSummary(ctx context.Context, ownerID, taskID string) 
 	}
 	sum.NodeCount = pubOpts.NodeCount
 	sum.SourceKind = pubOpts.SourceKind
+	sum.SnapshotRef = pubOpts.SnapshotRef
 
 	rows, err := tx.QueryContext(ctx,
 		`SELECT u.id, u.backend_id, u.ordinal, u.status, q.node_cost, q.work_cost, q.state
