@@ -1,0 +1,9 @@
+/data/
+/config.yaml
+/config.local.*
+.env
+.env.*
+*.db
+*.db-*
+*.session
+/bin/
