@@ -2,8 +2,12 @@ package access
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -188,6 +192,7 @@ type TelegramAuthorizer struct {
 	allowedSubStoreRes map[string]struct{}
 	policy             TelegramPolicy
 	execPolicyReady    bool
+	policyFingerprint  string
 }
 
 // NewTelegramAuthorizer constructs an in-process Telegram authorization engine bound to an
@@ -254,6 +259,8 @@ func NewTelegramAuthorizer(st *store.Store, keys *store.CryptoKeyRing, policy Te
 		}
 	}
 
+	fp := computeTelegramPolicyFingerprint(backends, modes, fullIPCmds, subSources, subStoreRes, policy, ready)
+
 	return &TelegramAuthorizer{
 		store:              st,
 		keys:               keys,
@@ -264,7 +271,76 @@ func NewTelegramAuthorizer(st *store.Store, keys *store.CryptoKeyRing, policy Te
 		allowedSubStoreRes: subStoreRes,
 		policy:             policy,
 		execPolicyReady:    ready,
+		policyFingerprint:  fp,
 	}, nil
+}
+
+// PolicyFingerprint returns a deterministic, non-secret SHA-256 hex digest of the active
+// TelegramPolicy so plans compiled under an older policy instance cannot silently bypass
+// tightened backend, mode, or limit policies at Admit time (R01).
+func (a *TelegramAuthorizer) PolicyFingerprint() string {
+	if a == nil {
+		return ""
+	}
+	return a.policyFingerprint
+}
+
+func computeTelegramPolicyFingerprint(
+	backends map[string]struct{},
+	modes map[string]struct{},
+	fullIPCmds map[string]struct{},
+	subSources []string,
+	subStoreRes map[string]struct{},
+	policy TelegramPolicy,
+	ready bool,
+) string {
+	sortedKeys := func(m map[string]struct{}) []string {
+		out := make([]string, 0, len(m))
+		for k := range m {
+			out = append(out, k)
+		}
+		sort.Strings(out)
+		return out
+	}
+	sources := append([]string(nil), subSources...)
+	sort.Strings(sources)
+
+	payload := struct {
+		Backends          []string `json:"backends"`
+		Modes             []string `json:"modes"`
+		MaxConcurrency    int      `json:"max_concurrency"`
+		MaxQueueDepth     int      `json:"max_queue_depth"`
+		MaxNodesPerTask   int      `json:"max_nodes_per_task"`
+		DailyNodeLimit    int      `json:"daily_node_limit"`
+		DailyWorkLimit    int      `json:"daily_work_limit"`
+		MaxDownloadDurS   int64    `json:"max_download_dur_s"`
+		MaxDownloadThr    uint     `json:"max_download_thr"`
+		AdminFullIPExempt bool     `json:"admin_full_ip_exempt"`
+		FullIPCmds        []string `json:"full_ip_cmds"`
+		AllowSubImport    bool     `json:"allow_sub_import"`
+		SubSources        []string `json:"sub_sources"`
+		SubStoreRes       []string `json:"substore_res"`
+		ExecReady         bool     `json:"exec_ready"`
+	}{
+		Backends:          sortedKeys(backends),
+		Modes:             sortedKeys(modes),
+		MaxConcurrency:    policy.MaxConcurrency,
+		MaxQueueDepth:     policy.MaxQueueDepth,
+		MaxNodesPerTask:   policy.MaxNodesPerTask,
+		DailyNodeLimit:    policy.DailyNodeUnitLimit,
+		DailyWorkLimit:    policy.DailyWorkLimit,
+		MaxDownloadDurS:   policy.MaxDownloadDurationS,
+		MaxDownloadThr:    policy.MaxDownloadThreads,
+		AdminFullIPExempt: policy.AdminFullIPExempt,
+		FullIPCmds:        sortedKeys(fullIPCmds),
+		AllowSubImport:    policy.AllowSubscriptionImport,
+		SubSources:        sources,
+		SubStoreRes:       sortedKeys(subStoreRes),
+		ExecReady:         ready,
+	}
+	b, _ := json.Marshal(payload)
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
 }
 
 func normalizeEvalTime(now time.Time) time.Time {

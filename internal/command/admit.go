@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -26,6 +27,13 @@ var (
 	ErrUnitPlanRejected  = errors.New("command: one or more target backends cannot host the plan")
 )
 
+// BackendRegistry provides read-only lookup of live registered scheduler backends so Prepare
+// can compile the final execution plan before returning StatusReady (R02).
+// *scheduler.Scheduler implements BackendRegistry directly.
+type BackendRegistry interface {
+	Backend(id string) (*scheduler.BackendRuntime, bool)
+}
+
 // AdmitPolicy holds server-approved candidate allowlists for Ping URLs, STUN URLs, and Download
 // targets so rules/templates can only select from admin-approved endpoints (Spec §5.1).
 type AdmitPolicy struct {
@@ -35,6 +43,14 @@ type AdmitPolicy struct {
 	AllowDynamicAll      bool // only permitted on API v1 when candidates exist; ALWAYS forbidden on API v2
 	DefaultPingURL       string
 	DefaultDownloadURL   string
+}
+
+func cloneAdmitPolicy(p AdmitPolicy) AdmitPolicy {
+	cp := p
+	cp.ApprovedPingURLs = append([]string(nil), p.ApprovedPingURLs...)
+	cp.ApprovedSTUNURLs = append([]string(nil), p.ApprovedSTUNURLs...)
+	cp.ApprovedDownloadURLs = append([]string(nil), p.ApprovedDownloadURLs...)
+	return cp
 }
 
 // UnitPlanSummary is the strictly sanitized per-backend execution plan summary safe for Preview/audit.
@@ -60,7 +76,8 @@ type UnitPlanSummary struct {
 	TaskRetrySource     string   `json:"task_retry_source"`
 	TaskTimeoutMs       uint     `json:"task_timeout_ms"`
 	TaskTimeoutSource   string   `json:"task_timeout_source"`
-	DNSCount            int      `json:"dns_count"`
+	ConfiguredDNSCount  int      `json:"configured_dns_count"` // baseline backend/config DNS count before injection
+	DNSCount            int      `json:"dns_count"`            // effective wire DNS count
 	DNSSource           string   `json:"dns_source"`
 	DNSExplicitEmpty    bool     `json:"dns_explicit_empty"`
 	DNSInjectionApplied bool     `json:"dns_injection_applied"`
@@ -93,9 +110,8 @@ type AdmitPlanResult struct {
 	Preview        PlanPreview       `json:"preview"`
 }
 
-// Admitter builds deterministic per-backend UnitPlans from an M10 PreparedPlan and atomically
-// admits them into the shared v0.2 Scheduler & SQLite Store with live M07 auth, owner-scoped
-// idempotency, exact per-unit quota reservation, and sequential/pipeline/concurrent dispatch (M11).
+// Admitter verifies compiled M10 PreparedPlans against live M07 policy/auth and live backend configs,
+// enforces owner-isolated idempotency, and atomically admits them into the shared v0.2 Scheduler & Store (M11).
 type Admitter struct {
 	catalog    *migrate.StaticCatalog
 	tgAuth     *access.TelegramAuthorizer
@@ -137,19 +153,113 @@ func NewAdmitter(
 		sched:      sched,
 		store:      st,
 		idemSecret: secCopy,
-		policy:     policy,
+		policy:     cloneAdmitPolicy(policy),
 	}, nil
 }
 
-// BuildUnitPlans resolves exact per-backend protocol execution specs and sanitized UnitPlan summaries
-// strictly from an M10 PreparedPlan (never re-parsing the command or re-fetching the subscription).
+// Prepare executes M10 Prepare with this Admitter's live Scheduler BackendRegistry, AdmitPolicy,
+// SQLite Store, and HMAC secret automatically wired in so:
+//   - Already-committed idempotent requests replay BEFORE external network I/O (R03), and
+//   - Final per-backend UnitPlans are compiled BEFORE StatusReady so Preview == Execution (R02).
+func (a *Admitter) Prepare(ctx context.Context, resolver *Resolver, in PrepareInput) *PreparedPlan {
+	if resolver == nil {
+		return (&Resolver{}).rejectPrepared(in.Plan, StatusBlocked, "resolver_missing", "blocker", "command", "缺少 Resolver 实例")
+	}
+	if in.Backends == nil {
+		in.Backends = a.sched
+	}
+	if in.AdmitPolicy == nil {
+		p := cloneAdmitPolicy(a.policy)
+		in.AdmitPolicy = &p
+	}
+	if in.Store == nil {
+		in.Store = a.store
+	}
+	if len(in.IdemSecret) == 0 {
+		in.IdemSecret = a.idemSecret
+	}
+	return resolver.Prepare(ctx, in)
+}
+
+// PrepareWithLocalNodes executes local-node Prepare with this Admitter's runtime context automatically wired in.
+func (a *Admitter) PrepareWithLocalNodes(ctx context.Context, resolver *Resolver, in PrepareLocalInput) *PreparedPlan {
+	if resolver == nil {
+		return (&Resolver{}).rejectPrepared(in.Plan, StatusBlocked, "resolver_missing", "blocker", "command", "缺少 Resolver 实例")
+	}
+	if in.Backends == nil {
+		in.Backends = a.sched
+	}
+	if in.AdmitPolicy == nil {
+		p := cloneAdmitPolicy(a.policy)
+		in.AdmitPolicy = &p
+	}
+	if in.Store == nil {
+		in.Store = a.store
+	}
+	if len(in.IdemSecret) == 0 {
+		in.IdemSecret = a.idemSecret
+	}
+	return resolver.PrepareWithLocalNodes(ctx, in)
+}
+
+// BuildUnitPlans returns the compiled per-backend UnitPlans for a ready PreparedPlan.
+// When prepared was already compiled before StatusReady (R02), BuildUnitPlans verifies that live
+// backend & AdmitPolicy configuration has not drifted and returns the exact compiled units without
+// silent re-interpretation.
 func (a *Admitter) BuildUnitPlans(prepared *PreparedPlan) ([]UnitPlanSummary, []scheduler.UnitExecutionSpec, []Diagnostic, error) {
 	if prepared == nil || prepared.IsCleared() || prepared.Status() != StatusReady {
 		return nil, nil, nil, ErrPlanNotReady
 	}
-	priv := prepared.private
-	if len(priv.nodes) == 0 || len(priv.selectedBackends) == 0 || len(priv.resolvedChecks) == 0 {
-		return nil, nil, nil, ErrPlanNotReady
+	priv := &prepared.private
+	if priv.compiled {
+		if diags, err := a.verifyCompiledPlanFreshness(priv); err != nil {
+			return nil, nil, diags, err
+		}
+		return cloneUnitSummaries(priv.compiledSummaries), cloneUnitExecSpecs(priv.compiledSpecs), nil, nil
+	}
+	pv := prepared.preview
+	summaries, specs, _, diags, err := compilePlanUnits(a.catalog, a.sched, a.policy, priv.principal, priv, &pv)
+	return summaries, specs, diags, err
+}
+
+func (a *Admitter) verifyCompiledPlanFreshness(priv *preparedPrivateData) ([]Diagnostic, error) {
+	if len(priv.compiledSpecs) != len(priv.selectedBackends) || len(priv.compiledBackendFPs) != len(priv.selectedBackends) {
+		return nil, ErrPlanStale
+	}
+	for idx, sb := range priv.selectedBackends {
+		br, ok := a.sched.Backend(sb.ID)
+		if !ok {
+			return []Diagnostic{{
+				Code:     "plan_stale_backend_removed",
+				Severity: "blocker",
+				Scope:    "backend",
+				Message:  fmt.Sprintf("后端 %s 已从调度器注销，旧计划失效，请重新预览", sb.Ref),
+			}}, ErrPlanStale
+		}
+		if backendConfigFingerprint(br.Spec, a.policy) != priv.compiledBackendFPs[idx] {
+			return []Diagnostic{{
+				Code:     "plan_stale_backend_config_changed",
+				Severity: "blocker",
+				Scope:    "backend",
+				Message:  fmt.Sprintf("后端 %s 运行配置或服务端许可清单在准备后已变更，旧计划失效，拒绝静默改写", sb.Ref),
+			}}, ErrPlanStale
+		}
+	}
+	return nil, nil
+}
+
+// compilePlanUnits is the SINGLE source of truth compiling per-backend UnitExecutionSpec and
+// UnitPlanSummary from a resolved+filtered snapshot against live BackendRegistry & AdmitPolicy (R02).
+func compilePlanUnits(
+	catalog *migrate.StaticCatalog,
+	backends BackendRegistry,
+	policy AdmitPolicy,
+	principal *access.Principal,
+	priv *preparedPrivateData,
+	preview *PlanPreview,
+) ([]UnitPlanSummary, []scheduler.UnitExecutionSpec, []string, []Diagnostic, error) {
+	if priv == nil || len(priv.nodes) == 0 || len(priv.selectedBackends) == 0 || len(priv.resolvedChecks) == 0 {
+		return nil, nil, nil, nil, ErrPlanNotReady
 	}
 
 	var diags []Diagnostic
@@ -161,7 +271,7 @@ func (a *Admitter) BuildUnitPlans(prepared *PreparedPlan) ([]UnitPlanSummary, []
 	matrices, hasDownload, hasUDP, err := compileExecutableMatrices(priv.resolvedChecks)
 	if err != nil {
 		addDiag("unit_matrix_not_executable", "blocker", "checks", "计划包含当前阶段不可执行的检测项，拒绝删项冒充成功")
-		return nil, nil, diags, fmt.Errorf("%w: %v", ErrUnitPlanRejected, err)
+		return nil, nil, nil, diags, fmt.Errorf("%w: %v", ErrUnitPlanRejected, err)
 	}
 	unitMode := task.ModePing
 	if hasDownload {
@@ -179,54 +289,54 @@ func (a *Admitter) BuildUnitPlans(prepared *PreparedPlan) ([]UnitPlanSummary, []
 	if priv.ownedRule != nil {
 		ruleRT = priv.ownedRule.Payload.Runtime
 	}
-	globalRT = a.catalog.GlobalRuntime
+	globalRT = catalog.GlobalRuntime
 
 	summaries := make([]UnitPlanSummary, 0, len(priv.selectedBackends))
 	execSpecs := make([]scheduler.UnitExecutionSpec, 0, len(priv.selectedBackends))
+	backendFPs := make([]string, 0, len(priv.selectedBackends))
 	nodeCount := len(priv.nodes)
-	isAdmin := priv.principal != nil && priv.principal.Role == "admin"
+	isAdmin := principal != nil && principal.Role == "admin"
 
 	for idx, sb := range priv.selectedBackends {
-		br, ok := a.sched.Backend(sb.ID)
+		br, ok := backends.Backend(sb.ID)
 		if !ok {
 			addDiag("backend_not_registered", "blocker", "backend", fmt.Sprintf("后端 %s 未在调度器注册表中启用，不静默执行子集", sb.Ref))
-			return nil, nil, diags, fmt.Errorf("%w: backend %s not registered", ErrUnitPlanRejected, sb.Ref)
+			return nil, nil, nil, diags, fmt.Errorf("%w: backend %s not registered", ErrUnitPlanRejected, sb.Ref)
 		}
 		if int(br.Spec.APIVersion) != sb.APIVersion {
 			addDiag("plan_stale_backend_config", "blocker", "backend", fmt.Sprintf("后端 %s 协议版本配置已变更，旧计划失效", sb.Ref))
-			return nil, nil, diags, ErrPlanStale
+			return nil, nil, nil, diags, ErrPlanStale
 		}
 		if _, modeOK := br.Modes[unitMode]; !modeOK {
 			addDiag("backend_mode_unsupported", "blocker", "backend", fmt.Sprintf("后端 %s 未授权或不支持 %s 模式，不静默改投", sb.Ref, unitMode))
-			return nil, nil, diags, fmt.Errorf("%w: backend %s does not support mode %s", ErrUnitPlanRejected, sb.Ref, unitMode)
+			return nil, nil, nil, diags, fmt.Errorf("%w: backend %s does not support mode %s", ErrUnitPlanRejected, sb.Ref, unitMode)
 		}
 		if hasUDP && !br.Spec.SupportsUDP {
 			addDiag("backend_udp_unsupported", "blocker", "backend", fmt.Sprintf("后端 %s 未声明 UDP_TYPE 能力，拒绝悄悄移除 UDP 项或运行子集", sb.Ref))
-			return nil, nil, diags, fmt.Errorf("%w: backend %s lacks UDP support", ErrUnitPlanRejected, sb.Ref)
+			return nil, nil, nil, diags, fmt.Errorf("%w: backend %s lacks UDP support", ErrUnitPlanRejected, sb.Ref)
 		}
 
-		// 1. Duration & Threads (per-backend from Preview + tightest upper bound verification against backend Spec!).
+		// 1. Duration & Threads (per-backend + tightest upper bound verification against current principal & backend Spec!).
 		var effDur int64
 		var durSrc string
 		var effThr uint
 		var thrSrc string
 		if unitMode == task.ModeSpeed {
-			if idx >= len(prepared.preview.Backends.Selected) ||
-				prepared.preview.Backends.Selected[idx].Duration == nil ||
-				prepared.preview.Backends.Selected[idx].Duration.Effective == nil ||
-				prepared.preview.Backends.Selected[idx].Threads == nil ||
-				prepared.preview.Backends.Selected[idx].Threads.Effective == nil {
-				return nil, nil, diags, ErrPlanNotReady
+			if idx >= len(preview.Backends.Selected) ||
+				preview.Backends.Selected[idx].Duration == nil ||
+				preview.Backends.Selected[idx].Duration.Effective == nil ||
+				preview.Backends.Selected[idx].Threads == nil ||
+				preview.Backends.Selected[idx].Threads.Effective == nil {
+				return nil, nil, nil, diags, ErrPlanNotReady
 			}
-			effDur = *prepared.preview.Backends.Selected[idx].Duration.Effective
-			durSrc = prepared.preview.Backends.Selected[idx].Duration.Source
-			effThr = uint(*prepared.preview.Backends.Selected[idx].Threads.Effective)
-			thrSrc = prepared.preview.Backends.Selected[idx].Threads.Source
+			effDur = *preview.Backends.Selected[idx].Duration.Effective
+			durSrc = preview.Backends.Selected[idx].Duration.Source
+			effThr = uint(*preview.Backends.Selected[idx].Threads.Effective)
+			thrSrc = preview.Backends.Selected[idx].Threads.Source
 
-			// Re-verify tightest caps including backend runtime spec caps (NEVER silently truncate!).
 			maxDur := ProtocolMaxDurationS
-			if priv.principal != nil && priv.principal.MaxDownloadDurationS > 0 && priv.principal.MaxDownloadDurationS < maxDur {
-				maxDur = priv.principal.MaxDownloadDurationS
+			if principal != nil && principal.MaxDownloadDurationS > 0 && principal.MaxDownloadDurationS < maxDur {
+				maxDur = principal.MaxDownloadDurationS
 			}
 			if br.Spec.MaxDownloadDurationS > 0 && br.Spec.MaxDownloadDurationS < maxDur {
 				maxDur = br.Spec.MaxDownloadDurationS
@@ -237,12 +347,12 @@ func (a *Admitter) BuildUnitPlans(prepared *PreparedPlan) ([]UnitPlanSummary, []
 			maxDur, _ = tightenDurationCap(maxDur, nil, isAdmin, globalRT, "global")
 			if effDur <= 0 || effDur > maxDur {
 				addDiag("duration_exceeds_policy_limit", "blocker", "runtime", fmt.Sprintf("后端 %s 时长 %ds 超出允许上限 %ds，拒绝静默截断", sb.Ref, effDur, maxDur))
-				return nil, nil, diags, fmt.Errorf("%w: duration exceeds limit", ErrUnitPlanRejected)
+				return nil, nil, nil, diags, fmt.Errorf("%w: duration exceeds limit", ErrUnitPlanRejected)
 			}
 
 			maxThr := ProtocolMaxThreads
-			if priv.principal != nil && priv.principal.MaxDownloadThreads > 0 && int64(priv.principal.MaxDownloadThreads) < maxThr {
-				maxThr = int64(priv.principal.MaxDownloadThreads)
+			if principal != nil && principal.MaxDownloadThreads > 0 && int64(principal.MaxDownloadThreads) < maxThr {
+				maxThr = int64(principal.MaxDownloadThreads)
 			}
 			if br.Spec.MaxDownloadThreads > 0 && int64(br.Spec.MaxDownloadThreads) < maxThr {
 				maxThr = int64(br.Spec.MaxDownloadThreads)
@@ -253,30 +363,30 @@ func (a *Admitter) BuildUnitPlans(prepared *PreparedPlan) ([]UnitPlanSummary, []
 			maxThr, _ = tightenThreadsCap(maxThr, nil, isAdmin, globalRT, "global")
 			if effThr == 0 || int64(effThr) > maxThr {
 				addDiag("threads_exceeds_policy_limit", "blocker", "runtime", fmt.Sprintf("后端 %s 线程 %d 超出允许上限 %d，拒绝静默截断", sb.Ref, effThr, maxThr))
-				return nil, nil, diags, fmt.Errorf("%w: threads exceeds limit", ErrUnitPlanRejected)
+				return nil, nil, nil, diags, fmt.Errorf("%w: threads exceeds limit", ErrUnitPlanRejected)
 			}
 		} else {
 			durSrc = "not_applicable"
 			thrSrc = "not_applicable"
 		}
 
-		// 2. Ping URL / PingAverageOver / STUN URL / TaskRetry / TaskTimeout (template > personal_rule > backend.option > global > backend_spec > default).
-		pingURL, pingSrc, err := a.resolveApprovedURL(
+		// 2. Ping URL / PingAverageOver / STUN URL / TaskRetry / TaskTimeout.
+		pingURL, pingSrc, err := resolveApprovedURLWithPolicy(
 			"ping",
 			strVal(tplRT, func(rt *store.PrivateRuleRuntime) *string { return rt.PingURL }),
 			strVal(ruleRT, func(rt *store.PrivateRuleRuntime) *string { return rt.PingURL }),
 			strVal(sb.Option, func(rt *store.PrivateRuleRuntime) *string { return rt.PingURL }),
 			strVal(globalRT, func(rt *store.PrivateRuleRuntime) *string { return rt.PingURL }),
 			br.Spec.PingAddress,
-			a.policy.DefaultPingURL,
-			a.policy.ApprovedPingURLs,
+			policy.DefaultPingURL,
+			policy.ApprovedPingURLs,
 		)
 		if err != nil {
 			addDiag("ping_url_unapproved", "blocker", "runtime", fmt.Sprintf("后端 %s 解析得到的 Ping 目标未在服务端许可清单中", sb.Ref))
-			return nil, nil, diags, fmt.Errorf("%w: %v", ErrUnitPlanRejected, err)
+			return nil, nil, nil, diags, fmt.Errorf("%w: %v", ErrUnitPlanRejected, err)
 		}
 
-		stunURL, stunSrc, err := a.resolveApprovedURL(
+		stunURL, stunSrc, err := resolveApprovedURLWithPolicy(
 			"stun",
 			strVal(tplRT, func(rt *store.PrivateRuleRuntime) *string { return rt.STUNURL }),
 			strVal(ruleRT, func(rt *store.PrivateRuleRuntime) *string { return rt.STUNURL }),
@@ -284,11 +394,11 @@ func (a *Admitter) BuildUnitPlans(prepared *PreparedPlan) ([]UnitPlanSummary, []
 			strVal(globalRT, func(rt *store.PrivateRuleRuntime) *string { return rt.STUNURL }),
 			br.Spec.STUNURL,
 			"",
-			a.policy.ApprovedSTUNURLs,
+			policy.ApprovedSTUNURLs,
 		)
 		if err != nil {
 			addDiag("stun_url_unapproved", "blocker", "runtime", fmt.Sprintf("后端 %s 解析得到的 STUN 目标未在服务端许可清单中", sb.Ref))
-			return nil, nil, diags, fmt.Errorf("%w: %v", ErrUnitPlanRejected, err)
+			return nil, nil, nil, diags, fmt.Errorf("%w: %v", ErrUnitPlanRejected, err)
 		}
 
 		pingAvg, pingAvgSrc := resolveUint16Chain(
@@ -301,7 +411,7 @@ func (a *Admitter) BuildUnitPlans(prepared *PreparedPlan) ([]UnitPlanSummary, []
 		)
 		if pingAvg < miaospeed.MinPingAverageOver || pingAvg > miaospeed.MaxPingAverageOver {
 			addDiag("ping_average_over_out_of_bounds", "blocker", "runtime", fmt.Sprintf("后端 %s 采样次数 %d 超出协议允许范围 1–16", sb.Ref, pingAvg))
-			return nil, nil, diags, fmt.Errorf("%w: pingAverageOver out of range", ErrUnitPlanRejected)
+			return nil, nil, nil, diags, fmt.Errorf("%w: pingAverageOver out of range", ErrUnitPlanRejected)
 		}
 
 		taskRetry, retrySrc := resolveUintChain(
@@ -314,7 +424,7 @@ func (a *Admitter) BuildUnitPlans(prepared *PreparedPlan) ([]UnitPlanSummary, []
 		)
 		if taskRetry < miaospeed.MinTaskRetry || taskRetry > miaospeed.MaxTaskRetry {
 			addDiag("task_retry_out_of_bounds", "blocker", "runtime", fmt.Sprintf("后端 %s taskRetry=%d 超出范围 1–10", sb.Ref, taskRetry))
-			return nil, nil, diags, fmt.Errorf("%w: taskRetry out of range", ErrUnitPlanRejected)
+			return nil, nil, nil, diags, fmt.Errorf("%w: taskRetry out of range", ErrUnitPlanRejected)
 		}
 
 		taskTimeout, timeoutSrc := resolveUintChain(
@@ -327,15 +437,15 @@ func (a *Admitter) BuildUnitPlans(prepared *PreparedPlan) ([]UnitPlanSummary, []
 		)
 		if taskTimeout < miaospeed.MinTaskTimeoutMs || taskTimeout > miaospeed.MaxTaskTimeoutMs {
 			addDiag("task_timeout_out_of_bounds", "blocker", "runtime", fmt.Sprintf("后端 %s taskTimeout=%dms 超出范围 10–10000ms", sb.Ref, taskTimeout))
-			return nil, nil, diags, fmt.Errorf("%w: taskTimeout out of range", ErrUnitPlanRejected)
+			return nil, nil, nil, diags, fmt.Errorf("%w: taskTimeout out of range", ErrUnitPlanRejected)
 		}
 
 		// 3. Download Target (for speed mode ONLY; backend fixed URL ALWAYS wins over speedFiles!).
 		var dlURL, dlKind, dlSrc string
 		if unitMode == task.ModeSpeed {
-			dlURL, dlKind, dlSrc, err = a.resolveDownloadTarget(sb, br.Spec, tplRT, ruleRT, globalRT, addDiag)
+			dlURL, dlKind, dlSrc, err = resolveDownloadTargetWithPolicy(catalog, policy, sb, br.Spec, tplRT, ruleRT, globalRT, addDiag)
 			if err != nil {
-				return nil, nil, diags, fmt.Errorf("%w: %v", ErrUnitPlanRejected, err)
+				return nil, nil, nil, diags, fmt.Errorf("%w: %v", ErrUnitPlanRejected, err)
 			}
 		} else {
 			dlKind = "not_applicable"
@@ -343,7 +453,7 @@ func (a *Admitter) BuildUnitPlans(prepared *PreparedPlan) ([]UnitPlanSummary, []
 		}
 
 		// 4. DNS (independent per backend; explicit empty [] != absent nil; optional validated subscription DNS injection).
-		dnsServers, dnsSrc, dnsExplicitEmpty, dnsInjected := resolveUnitDNS(
+		dnsServers, cfgDNSCount, dnsSrc, dnsExplicitEmpty, dnsInjected := resolveUnitDNS(
 			sb, br.Spec, tplRT, ruleRT, globalRT,
 			priv.dnsInject, priv.subDNSServers, priv.subDNSStatus, priv.subDNSReason,
 			addDiag,
@@ -378,7 +488,7 @@ func (a *Admitter) BuildUnitPlans(prepared *PreparedPlan) ([]UnitPlanSummary, []
 			BackendRef:          sb.Ref,
 			APIVersion:          sb.APIVersion,
 			Mode:                unitMode,
-			Matrices:            matrixNames,
+			Matrices:            append([]string(nil), matrixNames...),
 			DurationS:           effDur,
 			DurationSource:      durSrc,
 			Threads:             effThr,
@@ -394,28 +504,42 @@ func (a *Admitter) BuildUnitPlans(prepared *PreparedPlan) ([]UnitPlanSummary, []
 			TaskRetrySource:     retrySrc,
 			TaskTimeoutMs:       taskTimeout,
 			TaskTimeoutSource:   timeoutSrc,
+			ConfiguredDNSCount:  cfgDNSCount,
 			DNSCount:            len(dnsServers),
 			DNSSource:           dnsSrc,
 			DNSExplicitEmpty:    dnsExplicitEmpty,
 			DNSInjectionApplied: dnsInjected,
 			NodeCost:            nodeCost,
 			WorkCost:            workCost,
-			SortMode:            prepared.preview.Sort.Effective,
-			SortSource:          prepared.preview.Sort.Source,
+			SortMode:            preview.Sort.Effective,
+			SortSource:          preview.Sort.Source,
 			DispatchMode:        priv.dispatchMode,
 		})
+		backendFPs = append(backendFPs, backendConfigFingerprint(br.Spec, policy))
 	}
 
-	return summaries, execSpecs, diags, nil
+	return summaries, execSpecs, backendFPs, diags, nil
 }
 
-// Admit verifies live M07 authorization & plan freshness, enforces owner-isolated idempotency,
-// projects exact per-backend UnitPlans, and submits atomically into the shared Scheduler & Store.
+// Admit enforces owner-isolated idempotency (replaying already-committed requests BEFORE backend
+// health or mutable-rule checks, R03), re-verifies FULL current authorization policy across all
+// backends/modes/limits (R01), verifies compiled plan freshness with zero silent re-interpretation
+// (R02), and submits atomically into the shared Scheduler & Store.
 func (a *Admitter) Admit(ctx context.Context, in AdmitPlanInput) (AdmitPlanResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if in.Prepared == nil || in.Prepared.IsCleared() || in.Prepared.Status() != StatusReady {
+	if in.Prepared == nil {
+		return AdmitPlanResult{}, ErrPlanNotReady
+	}
+	// If Prepare already detected an idempotency conflict before fetching, surface ErrIdempotencyConflict directly.
+	if in.Prepared.private.conflictErr != nil {
+		if !in.Actor.IsVerifiedPersonal() || in.Actor.UserID != in.Prepared.private.actor.UserID {
+			return AdmitPlanResult{}, ErrPlanOwnerMismatch
+		}
+		return AdmitPlanResult{Preview: in.Prepared.Preview()}, in.Prepared.private.conflictErr
+	}
+	if in.Prepared.IsCleared() || in.Prepared.Status() != StatusReady {
 		return AdmitPlanResult{}, ErrPlanNotReady
 	}
 	if !in.Actor.IsVerifiedPersonal() || in.Actor.UserID != in.Prepared.private.actor.UserID {
@@ -426,13 +550,7 @@ func (a *Admitter) Admit(ctx context.Context, in AdmitPlanInput) (AdmitPlanResul
 		return AdmitPlanResult{}, ErrIdempotencyEmpty
 	}
 
-	// Build exact per-backend UnitPlans before admission (fails fast if any backend/cap/target is invalid).
-	unitSummaries, execSpecs, diags, err := a.BuildUnitPlans(in.Prepared)
-	if err != nil {
-		return AdmitPlanResult{Diagnostics: diags}, err
-	}
-
-	// Live M07 pre-admit check (zero `in.Now` -> live in-tx UTC clock inside store!).
+	// Step 1: Verify live caller identity & active result visibility FIRST (zero `in.Now` -> live in-tx UTC!).
 	subj, authErr := a.tgAuth.ResolveSubject(ctx, in.Actor, in.Now)
 	if authErr != nil {
 		return AdmitPlanResult{}, authErr
@@ -446,43 +564,82 @@ func (a *Admitter) Admit(ctx context.Context, in AdmitPlanInput) (AdmitPlanResul
 		}
 		return AdmitPlanResult{}, store.ErrAuthDenied
 	}
+
+	// Step 2 (R03): Check already-committed idempotent replay/conflict for ALL source categories
+	// BEFORE checking backend health, mutable private rule state, or new-submission policy tightening!
+	ownerID := subj.OwnerID
+	idemHash := store.HMACHash(a.idemSecret, "v033-m11-idem", ownerID, idemKey)
+	requestHash := computePlanIntentHash(a.idemSecret, ownerID, in.Prepared.private.intentSpec)
+
+	if brief, found, lErr := a.store.LookupIdempotency(ctx, ownerID, idemHash, requestHash, nil); lErr != nil {
+		return AdmitPlanResult{}, lErr
+	} else if found {
+		return a.buildReplayedAdmitResult(ctx, ownerID, brief, in.Prepared), nil
+	}
+
+	// If Prepare returned a pre-fetch replayed placeholder (zero fetched nodes) and the caller supplied
+	// a different IdempotencyKey that missed LookupIdempotency, refuse to admit an unfetched plan.
+	if in.Prepared.private.replayedTask != nil || len(in.Prepared.private.nodes) == 0 {
+		return AdmitPlanResult{}, ErrPlanNotReady
+	}
+
+	// Step 3 (R01): For NEW task admission, verify live current policy across EVERY backend, mode,
+	// remote source permission, numeric limits, and policy fingerprint (NEVER trusting stale Prepare principal!).
 	if !subj.ExecutionPolicyReady || subj.Principal == nil {
 		return AdmitPlanResult{}, store.ErrAuthDenied
 	}
 
-	// Compute owner-isolated idempotency digest and canonical semantic request hash.
-	ownerID := subj.OwnerID
-	idemHash := store.HMACHash(a.idemSecret, "v033-m11-idem", ownerID, idemKey)
-	requestHash := computeAdmitRequestHash(ownerID, in.Prepared, execSpecs)
+	var diags []Diagnostic
+	addDiag := func(code, sev, scope, msg string) {
+		diags = append(diags, Diagnostic{Code: code, Severity: sev, Scope: scope, Message: msg})
+	}
 
-	// Re-verify private rule live before creating a new task (replay of already-committed identical key is handled inside AdmitTask).
-	if in.Prepared.private.sourceCategory == "private_rule" {
-		// Check if already committed first so an identical idempotent replay succeeds cleanly without re-checking mutable rule state.
-		if brief, found, lErr := a.store.LookupIdempotency(ctx, ownerID, idemHash, requestHash, nil); lErr != nil {
-			return AdmitPlanResult{}, lErr
-		} else if found {
-			totalNodes, totalWork := sumUnitCosts(unitSummaries)
-			return AdmitPlanResult{
-				Replayed:       true,
-				Task:           brief,
-				DispatchMode:   in.Prepared.private.dispatchMode,
-				TotalNodeUnits: totalNodes,
-				TotalWorkUnits: totalWork,
-				UnitPlans:      unitSummaries,
-				Diagnostics:    diags,
-				Preview:        in.Prepared.Preview(),
-			}, nil
+	// Step 4 (R02): Verify compiled plan freshness OR strictly confirm consistency against preview.
+	var (
+		unitSummaries []UnitPlanSummary
+		execSpecs     []scheduler.UnitExecutionSpec
+	)
+	if in.Prepared.private.compiled {
+		freshDiags, fErr := a.verifyCompiledPlanFreshness(&in.Prepared.private)
+		diags = append(diags, freshDiags...)
+		if fErr != nil {
+			return AdmitPlanResult{Diagnostics: diags, Preview: in.Prepared.Preview()}, fErr
 		}
+		unitSummaries = cloneUnitSummaries(in.Prepared.private.compiledSummaries)
+		execSpecs = cloneUnitExecSpecs(in.Prepared.private.compiledSpecs)
+	} else {
+		// Uncompiled plan (Prepare ran without BindExecutionRuntime): compile against live principal & backend specs,
+		// then strictly refuse if ANY effective value diverges from what PreparedPlan.Preview() promised (R02)!
+		pv := in.Prepared.preview
+		s, e, _, compDiags, cErr := compilePlanUnits(a.catalog, a.sched, a.policy, subj.Principal, &in.Prepared.private, &pv)
+		diags = append(diags, compDiags...)
+		if cErr != nil {
+			return AdmitPlanResult{Diagnostics: diags, Preview: in.Prepared.Preview()}, cErr
+		}
+		if mismatchDiag, ok := checkPreviewMatchesCompiled(in.Prepared.preview, s); !ok {
+			diags = append(diags, mismatchDiag)
+			return AdmitPlanResult{Diagnostics: diags, Preview: in.Prepared.Preview()}, ErrPlanStale
+		}
+		unitSummaries = s
+		execSpecs = e
+	}
 
+	// Enforce R01 live current policy checks against subj.Principal (not priv.principal!).
+	if polErr := a.validateCurrentPolicyForAdmit(subj, in.Prepared, unitSummaries, execSpecs, addDiag); polErr != nil {
+		return AdmitPlanResult{Diagnostics: diags, Preview: in.Prepared.Preview()}, polErr
+	}
+
+	// Step 5: Re-verify private rule live before creating a new task.
+	if in.Prepared.private.sourceCategory == "private_rule" {
 		lr, rErr := a.tgAuth.GetOwnedPrivateRule(ctx, in.Actor, in.Prepared.private.privateRuleName, in.Now)
 		if rErr != nil {
 			if errors.Is(rErr, store.ErrNotFound) {
-				return AdmitPlanResult{}, ErrPlanStale
+				return AdmitPlanResult{Diagnostics: diags}, ErrPlanStale
 			}
-			return AdmitPlanResult{}, rErr
+			return AdmitPlanResult{Diagnostics: diags}, rErr
 		}
 		if lr.ID != in.Prepared.private.privateRuleID || lr.Payload.URL != in.Prepared.private.privateRuleURL {
-			return AdmitPlanResult{}, ErrPlanStale
+			return AdmitPlanResult{Diagnostics: diags}, ErrPlanStale
 		}
 	}
 
@@ -540,6 +697,250 @@ func (a *Admitter) Admit(ctx context.Context, in AdmitPlanInput) (AdmitPlanResul
 	}, nil
 }
 
+func (a *Admitter) buildReplayedAdmitResult(ctx context.Context, ownerID string, brief store.TaskBrief, prepared *PreparedPlan) AdmitPlanResult {
+	var summaries []UnitPlanSummary
+	var totalNodes, totalWork int
+	if prepared.private.compiled && len(prepared.private.compiledSummaries) > 0 {
+		summaries = cloneUnitSummaries(prepared.private.compiledSummaries)
+		totalNodes, totalWork = sumUnitCosts(summaries)
+	}
+	var unitIDs []string
+	if snap, err := a.store.GetTaskSnapshot(ctx, ownerID, brief.ID); err == nil && snap != nil {
+		unitIDs = make([]string, len(snap.Units))
+		for i, u := range snap.Units {
+			unitIDs[i] = u.ID
+		}
+		if totalNodes == 0 {
+			totalNodes = snap.Summary.Total
+		}
+	}
+	return AdmitPlanResult{
+		Replayed:       true,
+		Task:           brief,
+		UnitIDs:        unitIDs,
+		DispatchMode:   prepared.private.dispatchMode,
+		TotalNodeUnits: totalNodes,
+		TotalWorkUnits: totalWork,
+		UnitPlans:      summaries,
+		Preview:        prepared.Preview(),
+	}
+}
+
+func (a *Admitter) validateCurrentPolicyForAdmit(
+	subj access.ResolvedTelegramSubject,
+	prepared *PreparedPlan,
+	summaries []UnitPlanSummary,
+	execSpecs []scheduler.UnitExecutionSpec,
+	addDiag func(code, sev, scope, msg string),
+) error {
+	p := subj.Principal
+	priv := &prepared.private
+	if p == nil {
+		return store.ErrAuthDenied
+	}
+
+	// 1. Check EVERY backend and mode against CURRENT live principal policy (never allow subset execution!).
+	for i, us := range execSpecs {
+		ref := us.BackendID
+		if i < len(summaries) {
+			ref = summaries[i].BackendRef
+		}
+		if !p.CanAccessBackend(us.BackendID) {
+			addDiag("backend_unauthorized_by_current_policy", "blocker", "auth",
+				fmt.Sprintf("当前策略已收回后端 %s 的访问许可，已整单拒绝且未执行任何子集", ref))
+			return store.ErrAuthDenied
+		}
+		if !p.CanUseMode(us.Mode) {
+			addDiag("mode_unauthorized_by_current_policy", "blocker", "auth",
+				fmt.Sprintf("当前策略不允许执行 %s 模式，已整单拒绝", us.Mode))
+			return store.ErrAuthDenied
+		}
+	}
+
+	// 2. Re-verify source access permissions against CURRENT live policy.
+	switch priv.sourceCategory {
+	case "https_url", "reply_https_url", "private_rule":
+		if !p.AllowSubscriptionImport {
+			addDiag("subscription_import_forbidden_by_current_policy", "blocker", "auth",
+				"当前策略已禁止受控订阅导入，旧计划不可提交")
+			return store.ErrAuthDenied
+		}
+	case "substore_alias":
+		if !p.CanUseSubStoreResource(priv.subStoreAlias) {
+			addDiag("substore_resource_unauthorized_by_current_policy", "blocker", "auth",
+				"当前策略已收回该 Sub-Store 资源别名许可，旧计划不可提交")
+			return store.ErrAuthDenied
+		}
+	}
+
+	// 3. Re-verify node count, duration, and thread caps against CURRENT live principal limits (never silently truncate!).
+	if p.MaxNodesPerTask > 0 && len(priv.nodes) > p.MaxNodesPerTask {
+		addDiag("filtered_node_limit_exceeded", "blocker", "auth",
+			fmt.Sprintf("节点数 %d 超出当前策略允许上限 %d，旧计划失效", len(priv.nodes), p.MaxNodesPerTask))
+		return ErrPlanStale
+	}
+	for i, us := range execSpecs {
+		if us.Mode != task.ModeSpeed {
+			continue
+		}
+		ref := us.BackendID
+		if i < len(summaries) {
+			ref = summaries[i].BackendRef
+		}
+		if p.MaxDownloadDurationS > 0 && us.DownloadDuration > p.MaxDownloadDurationS {
+			addDiag("duration_exceeds_current_policy_limit", "blocker", "auth",
+				fmt.Sprintf("后端 %s 时长 %ds 超出当前策略上限 %ds，已整单拒绝", ref, us.DownloadDuration, p.MaxDownloadDurationS))
+			return store.ErrAuthDenied
+		}
+		if p.MaxDownloadThreads > 0 && us.DownloadThreads > p.MaxDownloadThreads {
+			addDiag("threads_exceeds_current_policy_limit", "blocker", "auth",
+				fmt.Sprintf("后端 %s 线程 %d 超出当前策略上限 %d，已整单拒绝", ref, us.DownloadThreads, p.MaxDownloadThreads))
+			return store.ErrAuthDenied
+		}
+	}
+
+	// 4. Policy fingerprint binding: ANY policy mutation between Prepare and Admit invalidates the stale plan (R01).
+	if priv.policyFingerprint != "" && a.tgAuth.PolicyFingerprint() != priv.policyFingerprint {
+		addDiag("policy_changed_plan_stale", "blocker", "auth",
+			"当前执行策略已变更，旧计划已失效，请按新策略重新准备与预览")
+		return ErrPlanStale
+	}
+	return nil
+}
+
+func checkPreviewMatchesCompiled(preview PlanPreview, compiled []UnitPlanSummary) (Diagnostic, bool) {
+	if len(preview.Backends.Selected) != len(compiled) {
+		return Diagnostic{
+			Code:     "plan_preview_execution_mismatch",
+			Severity: "blocker",
+			Scope:    "runtime",
+			Message:  "预览后端数量与编译后的实际执行计划不一致，拒绝提交，请在绑定运行时后重新准备",
+		}, false
+	}
+	totalNodes, totalWork := sumUnitCosts(compiled)
+	if preview.Quota.NodeUnits == nil || *preview.Quota.NodeUnits != totalNodes ||
+		preview.Quota.WorkUnits == nil || *preview.Quota.WorkUnits != int64(totalWork) {
+		return Diagnostic{
+			Code:     "plan_preview_quota_mismatch",
+			Severity: "blocker",
+			Scope:    "runtime",
+			Message:  "预览配额与编译后的实际执行配额不一致，拒绝提交，请重新准备预览",
+		}, false
+	}
+	for i, sum := range compiled {
+		pb := preview.Backends.Selected[i]
+		if pb.Alias != sum.BackendAlias || pb.Mode != sum.Mode ||
+			pb.DownloadTargetKind != sum.DownloadTargetKind ||
+			pb.DNSCount != sum.DNSCount {
+			return Diagnostic{
+				Code:     "plan_preview_execution_mismatch",
+				Severity: "blocker",
+				Scope:    "runtime",
+				Message:  fmt.Sprintf("后端 %s 的预览参数与实际执行计划不一致（下载目标或有效 DNS 数量不同），请在 Prepare 前绑定运行时配置重新准备", sum.BackendRef),
+			}, false
+		}
+		if sum.Mode == task.ModeSpeed {
+			if pb.Duration == nil || pb.Duration.Effective == nil || *pb.Duration.Effective != sum.DurationS ||
+				pb.Threads == nil || pb.Threads.Effective == nil || uint(*pb.Threads.Effective) != sum.Threads {
+				return Diagnostic{
+					Code:     "plan_preview_execution_mismatch",
+					Severity: "blocker",
+					Scope:    "runtime",
+					Message:  fmt.Sprintf("后端 %s 的预览时长/线程与实际执行计划不一致，拒绝提交，请重新准备", sum.BackendRef),
+				}, false
+			}
+		}
+	}
+	return Diagnostic{}, true
+}
+
+func backendConfigFingerprint(spec scheduler.BackendSpec, policy AdmitPolicy) string {
+	modes := append([]string(nil), spec.AllowedModes...)
+	sort.Strings(modes)
+	pingList := append([]string(nil), policy.ApprovedPingURLs...)
+	sort.Strings(pingList)
+	stunList := append([]string(nil), policy.ApprovedSTUNURLs...)
+	sort.Strings(stunList)
+	dlList := append([]string(nil), policy.ApprovedDownloadURLs...)
+	sort.Strings(dlList)
+
+	payload := struct {
+		ID                   string   `json:"id"`
+		APIVersion           int      `json:"api_version"`
+		Modes                []string `json:"modes"`
+		SupportsUDP          bool     `json:"supports_udp"`
+		PingAddress          string   `json:"ping_address"`
+		PingAverageOver      uint16   `json:"ping_average_over"`
+		STUNURL              string   `json:"stun_url"`
+		DownloadURL          string   `json:"download_url"`
+		HasFixedDownloadURL  bool     `json:"has_fixed_download_url"`
+		DNSServers           []string `json:"dns_servers"`
+		HasExplicitDNS       bool     `json:"has_explicit_dns"`
+		MaxDownloadDurationS int64    `json:"max_download_duration_s"`
+		MaxDownloadThreads   uint     `json:"max_download_threads"`
+		TaskRetry            uint     `json:"task_retry"`
+		TaskTimeoutMs        uint     `json:"task_timeout_ms"`
+		ApprovedPing         []string `json:"approved_ping"`
+		ApprovedSTUN         []string `json:"approved_stun"`
+		ApprovedDL           []string `json:"approved_dl"`
+		AllowDynamicAll      bool     `json:"allow_dynamic_all"`
+		DefaultPing          string   `json:"default_ping"`
+		DefaultDL            string   `json:"default_dl"`
+	}{
+		ID:                   spec.ID,
+		APIVersion:           int(spec.APIVersion),
+		Modes:                modes,
+		SupportsUDP:          spec.SupportsUDP,
+		PingAddress:          strings.TrimSpace(spec.PingAddress),
+		PingAverageOver:      spec.PingAverageOver,
+		STUNURL:              strings.TrimSpace(spec.STUNURL),
+		DownloadURL:          strings.TrimSpace(spec.DownloadURL),
+		HasFixedDownloadURL:  spec.HasFixedDownloadURL,
+		DNSServers:           cleanDNSList(spec.DNSServers),
+		HasExplicitDNS:       spec.HasExplicitDNS,
+		MaxDownloadDurationS: spec.MaxDownloadDurationS,
+		MaxDownloadThreads:   spec.MaxDownloadThreads,
+		TaskRetry:            spec.TaskRetry,
+		TaskTimeoutMs:        spec.TaskTimeoutMs,
+		ApprovedPing:         pingList,
+		ApprovedSTUN:         stunList,
+		ApprovedDL:           dlList,
+		AllowDynamicAll:      policy.AllowDynamicAll,
+		DefaultPing:          strings.TrimSpace(policy.DefaultPingURL),
+		DefaultDL:            strings.TrimSpace(policy.DefaultDownloadURL),
+	}
+	b, _ := json.Marshal(payload)
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+func cloneUnitSummaries(in []UnitPlanSummary) []UnitPlanSummary {
+	out := make([]UnitPlanSummary, len(in))
+	for i, s := range in {
+		cp := s
+		if s.Matrices != nil {
+			cp.Matrices = append([]string(nil), s.Matrices...)
+		}
+		out[i] = cp
+	}
+	return out
+}
+
+func cloneUnitExecSpecs(in []scheduler.UnitExecutionSpec) []scheduler.UnitExecutionSpec {
+	out := make([]scheduler.UnitExecutionSpec, len(in))
+	for i, s := range in {
+		cp := s
+		if s.Matrices != nil {
+			cp.Matrices = append([]miaospeed.MatrixEntry(nil), s.Matrices...)
+		}
+		if s.DNSServers != nil {
+			cp.DNSServers = append([]string(nil), s.DNSServers...)
+		}
+		out[i] = cp
+	}
+	return out
+}
+
 func compileExecutableMatrices(items []migrate.ResolvedCheckItem) ([]miaospeed.MatrixEntry, bool, bool, error) {
 	if len(items) == 0 {
 		return nil, false, false, errors.New("empty check list")
@@ -570,7 +971,7 @@ func compileExecutableMatrices(items []migrate.ResolvedCheckItem) ([]miaospeed.M
 	return out, hasDownload, hasUDP, nil
 }
 
-func (a *Admitter) resolveApprovedURL(
+func resolveApprovedURLWithPolicy(
 	kind string,
 	tplVal, ruleVal, optVal, globalVal string,
 	backendSpecVal, defaultVal string,
@@ -613,15 +1014,18 @@ func (a *Admitter) resolveApprovedURL(
 		}
 		return "", src, fmt.Errorf("%s target from %s is not on admin allowlist", kind, src)
 	}
-	// When no explicit allowlist is configured, allow only admin-owned static sources (backend_option/global)
-	// and require template/rule overrides to match backendSpecVal or defaultVal.
 	if src == "backend_option" || src == "global_runtime" {
 		return chosen, src, nil
 	}
-	return "", src, fmt.Errorf("%s target override from %s requires explicit admin allowlist", kind, src)
+	if strings.TrimSpace(defaultVal) != "" && chosen == strings.TrimSpace(defaultVal) {
+		return chosen, src, nil
+	}
+	return "", src, fmt.Errorf("%s target from %s requires explicit admin allowlist", kind, src)
 }
 
-func (a *Admitter) resolveDownloadTarget(
+func resolveDownloadTargetWithPolicy(
+	catalog *migrate.StaticCatalog,
+	policy AdmitPolicy,
 	sb migrate.StaticBackend,
 	spec scheduler.BackendSpec,
 	tplRT, ruleRT, globalRT *store.PrivateRuleRuntime,
@@ -636,7 +1040,6 @@ func (a *Admitter) resolveDownloadTarget(
 		return strings.TrimSpace(spec.DownloadURL), "backend_fixed_url", "backend_fixed", nil
 	}
 
-	// Check layer conflicts (both DownloadURL and SpeedFiles specified at the same layer).
 	checkLayer := func(rt *store.PrivateRuleRuntime, layer string) (cand string, candKind string, found bool) {
 		if rt == nil {
 			return "", "", false
@@ -673,7 +1076,7 @@ func (a *Admitter) resolveDownloadTarget(
 		return "", "", false
 	}
 
-	for _, layer := range []struct {
+	layers := []struct {
 		rt   *store.PrivateRuleRuntime
 		name string
 	}{
@@ -681,9 +1084,10 @@ func (a *Admitter) resolveDownloadTarget(
 		{ruleRT, "personal_rule"},
 		{sb.Option, "backend_option"},
 		{globalRT, "global_runtime"},
-	} {
-		if cand, ck, ok := checkLayer(layer.rt, layer.name); ok {
-			urlVal, kind, src = cand, ck, layer.name
+	}
+	for _, l := range layers {
+		if c, k, ok := checkLayer(l.rt, l.name); ok {
+			urlVal, kind, src = c, k, l.name
 			break
 		}
 	}
@@ -696,15 +1100,16 @@ func (a *Admitter) resolveDownloadTarget(
 			kind = "backend_spec_url"
 		}
 		src = "backend_spec"
-	} else if urlVal == "" && strings.TrimSpace(a.policy.DefaultDownloadURL) != "" {
-		urlVal = strings.TrimSpace(a.policy.DefaultDownloadURL)
+	}
+	if urlVal == "" && strings.TrimSpace(policy.DefaultDownloadURL) != "" {
+		urlVal = strings.TrimSpace(policy.DefaultDownloadURL)
 		kind = "service_default"
 		src = "service_default"
 	}
-
 	if urlVal == "" {
-		addDiag("download_target_missing", "blocker", "runtime", fmt.Sprintf("后端 %s 下行任务缺少已批准的下载目标", sb.Ref))
-		return "", "", "", errors.New("missing approved download target")
+		addDiag("download_target_missing", "blocker", "runtime",
+			fmt.Sprintf("后端 %s 缺少已批准的下载测速目标 URL", sb.Ref))
+		return "", "", "", errors.New("download target missing")
 	}
 
 	if strings.EqualFold(urlVal, "DYNAMIC:ALL") {
@@ -713,7 +1118,7 @@ func (a *Admitter) resolveDownloadTarget(
 				fmt.Sprintf("API v2 后端 %s 禁止使用 DYNAMIC:ALL 下载目标", sb.Ref))
 			return "", "", "", errors.New("DYNAMIC:ALL disallowed on API v2")
 		}
-		if !a.policy.AllowDynamicAll || (len(a.policy.ApprovedDownloadURLs) == 0 && a.catalog.GlobalSpeedFileCount == 0) {
+		if !policy.AllowDynamicAll || (len(policy.ApprovedDownloadURLs) == 0 && catalog.GlobalSpeedFileCount == 0) {
 			addDiag("download_dynamic_all_requires_candidates", "blocker", "runtime",
 				fmt.Sprintf("后端 %s 使用 DYNAMIC:ALL 需要启用开关且具备已批准候选", sb.Ref))
 			return "", "", "", errors.New("DYNAMIC:ALL requires explicit approval and candidates")
@@ -721,11 +1126,10 @@ func (a *Admitter) resolveDownloadTarget(
 		return "DYNAMIC:ALL", "dynamic_all", src, nil
 	}
 
-	// Concrete download URL must be admin-approved (either backend_spec/service_default or on ApprovedDownloadURLs).
-	if src == "backend_spec" || src == "service_default" || urlVal == strings.TrimSpace(spec.DownloadURL) {
+	if src == "backend_spec" || src == "service_default" || (strings.TrimSpace(spec.DownloadURL) != "" && urlVal == strings.TrimSpace(spec.DownloadURL)) {
 		return urlVal, kind, src, nil
 	}
-	for _, allowed := range a.policy.ApprovedDownloadURLs {
+	for _, allowed := range policy.ApprovedDownloadURLs {
 		if strings.TrimSpace(allowed) == urlVal {
 			return urlVal, kind, src, nil
 		}
@@ -744,7 +1148,7 @@ func resolveUnitDNS(
 	subDNSStatus string,
 	subDNSReason string,
 	addDiag func(code, sev, scope, msg string),
-) (servers []string, source string, explicitEmpty bool, injected bool) {
+) (servers []string, configuredCount int, source string, explicitEmpty bool, injected bool) {
 	// Resolve per-backend base DNS strictly distinguishing explicit empty []string{} from absent nil!
 	switch {
 	case tplRT != nil && tplRT.DNSServers != nil:
@@ -772,12 +1176,13 @@ func resolveUnitDNS(
 		source = "default_empty"
 	}
 
+	configuredCount = len(servers)
 	if explicitEmpty {
 		source += "_explicit_empty"
 	}
 
 	if !dnsInject {
-		return servers, source, explicitEmpty, false
+		return servers, configuredCount, source, explicitEmpty, false
 	}
 
 	// Explicit DNS injection enabled: prepend validated subscription DNS while retaining backend DNS!
@@ -801,26 +1206,26 @@ func resolveUnitDNS(
 			if subDNSReason != "" {
 				addDiag(subDNSReason, "info", "runtime", fmt.Sprintf("后端 %s 已置前注入已验证的订阅 DNS，跳过不支持编码项", sb.Ref))
 			}
-			return merged, "injected_subscription_plus_" + source, false, true
+			return merged, configuredCount, "injected_subscription_plus_" + source, false, true
 		}
 		addDiag("subscription_dns_missing_fallback_backend", "info", "runtime",
 			fmt.Sprintf("后端 %s 已启用 DNS 注入但订阅缺少 DNS 配置，已回退到后端 DNS", sb.Ref))
-		return servers, source + "_fallback_sub_dns_missing", explicitEmpty, false
+		return servers, configuredCount, source + "_fallback_sub_dns_missing", explicitEmpty, false
 
 	case "unsupported":
 		addDiag("subscription_dns_encoding_unsupported", "warning", "runtime",
 			fmt.Sprintf("后端 %s 订阅 DNS 含不支持的安全编码，不照搬任意字段，已回退到后端 DNS", sb.Ref))
-		return servers, source + "_fallback_sub_dns_unsupported", explicitEmpty, false
+		return servers, configuredCount, source + "_fallback_sub_dns_unsupported", explicitEmpty, false
 
 	case "invalid":
 		addDiag("subscription_dns_invalid_fallback_backend", "warning", "runtime",
 			fmt.Sprintf("后端 %s 订阅 DNS 无效或指向非公网地址，已回退到后端 DNS", sb.Ref))
-		return servers, source + "_fallback_sub_dns_invalid", explicitEmpty, false
+		return servers, configuredCount, source + "_fallback_sub_dns_invalid", explicitEmpty, false
 
 	default:
 		addDiag("subscription_dns_missing_fallback_backend", "info", "runtime",
 			fmt.Sprintf("后端 %s 已启用 DNS 注入但订阅缺少 DNS 配置，已回退到后端 DNS", sb.Ref))
-		return servers, source + "_fallback_sub_dns_missing", explicitEmpty, false
+		return servers, configuredCount, source + "_fallback_sub_dns_missing", explicitEmpty, false
 	}
 }
 
@@ -911,31 +1316,4 @@ func sumUnitCosts(units []UnitPlanSummary) (int, int) {
 		totalWork += u.WorkCost
 	}
 	return totalNodes, totalWork
-}
-
-func computeAdmitRequestHash(ownerID string, prepared *PreparedPlan, specs []scheduler.UnitExecutionSpec) string {
-	nodeHash := sha256.New()
-	for _, n := range prepared.private.nodes {
-		_, _ = nodeHash.Write([]byte(fmt.Sprintf("%d:%s\n%d:%s\n", len(n.Name), n.Name, len(n.Payload), n.Payload)))
-	}
-	canonical := struct {
-		OwnerID        string                        `json:"owner_id"`
-		CommandKind    CommandKind                   `json:"command_kind"`
-		SourceCategory string                        `json:"source_category"`
-		DispatchMode   string                        `json:"dispatch_mode"`
-		SortMode       string                        `json:"sort_mode"`
-		NodesDigest    string                        `json:"nodes_digest"`
-		Units          []scheduler.UnitExecutionSpec `json:"units"`
-	}{
-		OwnerID:        ownerID,
-		CommandKind:    prepared.preview.CommandKind,
-		SourceCategory: prepared.private.sourceCategory,
-		DispatchMode:   prepared.private.dispatchMode,
-		SortMode:       string(prepared.private.resolvedSort),
-		NodesDigest:    hex.EncodeToString(nodeHash.Sum(nil)),
-		Units:          specs,
-	}
-	b, _ := json.Marshal(canonical)
-	sum := sha256.Sum256(b)
-	return hex.EncodeToString(sum[:])
 }

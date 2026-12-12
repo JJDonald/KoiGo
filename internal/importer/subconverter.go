@@ -316,21 +316,34 @@ func InspectUnsupportedDocumentContent(body []byte) (code string, msg string, un
 	return "", "", false
 }
 
-// ParseAndValidateDocument validates an in-memory bounded document byte slice (e.g. a reply
-// attachment) without ever interpreting filenames as host filesystem paths. Enforces body size,
-// unsupported format detection (age/http/direct URI), Clash YAML parsing, pre-filter hard node
-// cap, and unified T07 NodePolicy.
-func (s *Service) ParseAndValidateDocument(body []byte, hardMaxNodes int) ([]miaospeed.RequestNode, error) {
+// SubscriptionDNS holds validated, safely-encoded public DNS metadata extracted synchronously
+// from the same bounded subscription body (never raw unvalidated entries, never a second fetch).
+type SubscriptionDNS struct {
+	Servers []string
+	Status  string // "absent" | "valid" | "invalid" | "unsupported"
+	Reason  string
+}
+
+// ImportedSnapshot bundles validated nodes and validated subscription DNS metadata derived from
+// a single bounded source payload (reply document, HTTPS subscription, external subconverter, or Sub-Store).
+type ImportedSnapshot struct {
+	Nodes []miaospeed.RequestNode
+	DNS   SubscriptionDNS
+}
+
+// ParseAndValidateDocumentSnapshot validates an in-memory bounded document byte slice and
+// synchronously extracts validated subscription DNS metadata from the same bytes.
+func (s *Service) ParseAndValidateDocumentSnapshot(body []byte, hardMaxNodes int) (ImportedSnapshot, error) {
 	maxBytes := s.MaxBodyBytes()
 	if int64(len(body)) > maxBytes {
-		return nil, &api.ImportError{
+		return ImportedSnapshot{}, &api.ImportError{
 			HTTPStatus: http.StatusUnprocessableEntity,
 			Code:       "import_payload_too_large",
 			Message:    "document payload exceeds size limit",
 		}
 	}
 	if code, msg, unsup := InspectUnsupportedDocumentContent(body); unsup {
-		return nil, &api.ImportError{
+		return ImportedSnapshot{}, &api.ImportError{
 			HTTPStatus: http.StatusUnprocessableEntity,
 			Code:       code,
 			Message:    msg,
@@ -340,7 +353,31 @@ func (s *Service) ParseAndValidateDocument(body []byte, hardMaxNodes int) ([]mia
 	if hardMaxNodes > 0 && hardMaxNodes < effectiveMax {
 		effectiveMax = hardMaxNodes
 	}
-	return s.parseAndValidateNodes(body, effectiveMax)
+	nodes, err := s.parseAndValidateNodes(body, effectiveMax)
+	if err != nil {
+		return ImportedSnapshot{}, err
+	}
+	dnsServers, dnsStatus, dnsReason := ExtractSafeSubscriptionDNS(body)
+	return ImportedSnapshot{
+		Nodes: nodes,
+		DNS: SubscriptionDNS{
+			Servers: dnsServers,
+			Status:  dnsStatus,
+			Reason:  dnsReason,
+		},
+	}, nil
+}
+
+// ParseAndValidateDocument validates an in-memory bounded document byte slice (e.g. a reply
+// attachment) without ever interpreting filenames as host filesystem paths. Enforces body size,
+// unsupported format detection (age/http/direct URI), Clash YAML parsing, pre-filter hard node
+// cap, and unified T07 NodePolicy.
+func (s *Service) ParseAndValidateDocument(body []byte, hardMaxNodes int) ([]miaospeed.RequestNode, error) {
+	snap, err := s.ParseAndValidateDocumentSnapshot(body, hardMaxNodes)
+	if err != nil {
+		return nil, err
+	}
+	return snap.Nodes, nil
 }
 
 // ValidateLocalNodes validates already-parsed local nodes through the unified T07 NodePolicy
@@ -374,19 +411,19 @@ func (s *Service) ValidateLocalNodes(nodes []miaospeed.RequestNode, hardMaxNodes
 	return out, nil
 }
 
-// ImportConvertedSubscription fetches a pre-authorized external subconverter URL using the exact
-// same production HTTP transport, DNS public-IP dialer, redirect policy, timeout, 2 MiB body cap,
-// and unified node validator as ImportSubscription.
-func (s *Service) ImportConvertedSubscription(ctx context.Context, principal *access.Principal, policy SubconverterPolicy, ownerID string, isPrivateRule bool, rawSourceURL string, hardMaxNodes int) ([]miaospeed.RequestNode, error) {
+// ImportConvertedSubscriptionSnapshot fetches a pre-authorized external subconverter URL ONCE using
+// the production SSRF-hardened HTTP transport and synchronously extracts validated nodes AND validated
+// subscription DNS metadata from that single bounded response (never a second fetch).
+func (s *Service) ImportConvertedSubscriptionSnapshot(ctx context.Context, principal *access.Principal, policy SubconverterPolicy, ownerID string, isPrivateRule bool, rawSourceURL string, hardMaxNodes int) (ImportedSnapshot, error) {
 	if !s.subEnabled {
-		return nil, &api.ImportError{
+		return ImportedSnapshot{}, &api.ImportError{
 			HTTPStatus: http.StatusForbidden,
 			Code:       "subscription_import_disabled",
 			Message:    "subscription import is not enabled",
 		}
 	}
 	if principal == nil || !principal.AllowSubscriptionImport {
-		return nil, &api.ImportError{
+		return ImportedSnapshot{}, &api.ImportError{
 			HTTPStatus: http.StatusForbidden,
 			Code:       "subscription_import_forbidden",
 			Message:    "principal is not authorized for subscription import",
@@ -394,7 +431,7 @@ func (s *Service) ImportConvertedSubscription(ctx context.Context, principal *ac
 	}
 	renderedURL, err := AuthorizeConversion(policy, ownerID, isPrivateRule, rawSourceURL)
 	if err != nil {
-		return nil, err
+		return ImportedSnapshot{}, err
 	}
 
 	reqCtx, cancel := context.WithTimeout(context.WithValue(ctx, principalCtxKey{}, principal), s.subTimeout)
@@ -402,7 +439,7 @@ func (s *Service) ImportConvertedSubscription(ctx context.Context, principal *ac
 
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, renderedURL, nil)
 	if err != nil {
-		return nil, &api.ImportError{
+		return ImportedSnapshot{}, &api.ImportError{
 			HTTPStatus: http.StatusUnprocessableEntity,
 			Code:       "subconverter_destination_invalid",
 			Message:    "failed to construct subconverter request",
@@ -440,12 +477,12 @@ func (s *Service) ImportConvertedSubscription(ctx context.Context, principal *ac
 
 	resp, err := cvtClient.Do(req)
 	if err != nil {
-		return nil, classifyFetchError(err)
+		return ImportedSnapshot{}, classifyFetchError(err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, &api.ImportError{
+		return ImportedSnapshot{}, &api.ImportError{
 			HTTPStatus: http.StatusBadGateway,
 			Code:       "subconverter_fetch_failed",
 			Message:    "subconverter upstream returned non-200 status",
@@ -454,10 +491,10 @@ func (s *Service) ImportConvertedSubscription(ctx context.Context, principal *ac
 
 	body, err := readBoundedBody(resp, s.subMaxBytes)
 	if err != nil {
-		return nil, err
+		return ImportedSnapshot{}, err
 	}
 	if code, msg, unsup := InspectUnsupportedDocumentContent(body); unsup {
-		return nil, &api.ImportError{
+		return ImportedSnapshot{}, &api.ImportError{
 			HTTPStatus: http.StatusUnprocessableEntity,
 			Code:       code,
 			Message:    msg,
@@ -468,7 +505,30 @@ func (s *Service) ImportConvertedSubscription(ctx context.Context, principal *ac
 	if hardMaxNodes > 0 && hardMaxNodes < effectiveMax {
 		effectiveMax = hardMaxNodes
 	}
-	return s.parseAndValidateNodes(body, effectiveMax)
+	nodes, err := s.parseAndValidateNodes(body, effectiveMax)
+	if err != nil {
+		return ImportedSnapshot{}, err
+	}
+	dnsServers, dnsStatus, dnsReason := ExtractSafeSubscriptionDNS(body)
+	return ImportedSnapshot{
+		Nodes: nodes,
+		DNS: SubscriptionDNS{
+			Servers: dnsServers,
+			Status:  dnsStatus,
+			Reason:  dnsReason,
+		},
+	}, nil
+}
+
+// ImportConvertedSubscription fetches a pre-authorized external subconverter URL using the exact
+// same production HTTP transport, DNS public-IP dialer, redirect policy, timeout, 2 MiB body cap,
+// and unified node validator as ImportSubscription.
+func (s *Service) ImportConvertedSubscription(ctx context.Context, principal *access.Principal, policy SubconverterPolicy, ownerID string, isPrivateRule bool, rawSourceURL string, hardMaxNodes int) ([]miaospeed.RequestNode, error) {
+	snap, err := s.ImportConvertedSubscriptionSnapshot(ctx, principal, policy, ownerID, isPrivateRule, rawSourceURL, hardMaxNodes)
+	if err != nil {
+		return nil, err
+	}
+	return snap.Nodes, nil
 }
 
 // ReadBoundedHTTPBody exposes the exact bounded decompressed HTTP body reader (2 MiB default, gzip

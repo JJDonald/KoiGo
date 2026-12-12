@@ -469,9 +469,32 @@ func (s *Scheduler) SubmitTask(ctx context.Context, req SubmitRequest) (store.Ad
 	}
 	s.mu.Unlock()
 
+	// R03: Check already-committed idempotency replay BEFORE backend health/schedulability checks
+	// so replaying an already-committed task succeeds even if a target backend was later disabled.
+	if req.Principal != nil && req.IdemHash != "" && req.RequestHash != "" {
+		brief, found, lErr := s.store.LookupIdempotency(ctx, req.Principal.ID, req.IdemHash, req.RequestHash, req.LegacyIdem)
+		if lErr != nil {
+			return store.AdmitResult{}, lErr
+		}
+		if found {
+			return store.AdmitResult{Replayed: true, Task: brief}, nil
+		}
+	}
+
 	for _, bid := range req.BackendIDs {
-		if _, ok := s.backends[bid]; !ok {
+		b, ok := s.backends[bid]
+		if !ok {
 			return store.AdmitResult{}, fmt.Errorf("%w: %s", ErrBackendUnknown, bid)
+		}
+		// R01 defense-in-depth: for Telegram-authorized submissions, re-verify live principal
+		// backend & mode permissions before admitting a brand-new task.
+		if req.TelegramAuth != nil {
+			if req.Principal == nil || !req.Principal.CanAccessBackend(bid) || !req.Principal.CanUseMode(req.Mode) {
+				return store.AdmitResult{}, store.ErrAuthDenied
+			}
+			if _, modeOK := b.Modes[req.Mode]; !modeOK {
+				return store.AdmitResult{}, store.ErrAuthDenied
+			}
 		}
 		if !s.health.IsSchedulable(bid) {
 			return store.AdmitResult{}, fmt.Errorf("%w: %s", ErrBackendUnavailable, bid)

@@ -614,17 +614,19 @@ slaveConfig:
 		_ = sched.Shutdown(shCtx)
 	})
 
-	admitter, err := NewAdmitter(cat, tgAuth, keys, sched, st, idemSec, AdmitPolicy{
+	admitPol := AdmitPolicy{
 		ApprovedPingURLs:     []string{"https://ping.example.invalid/generate_204"},
 		ApprovedSTUNURLs:     []string{"stun://stun.example.invalid:3478"},
 		ApprovedDownloadURLs: []string{"https://dl.example.invalid/from-speedfiles.bin", "https://dl.example.invalid/beA-fixed.bin", "https://dl.example.invalid/beB-default.bin"},
 		AllowDynamicAll:      true,
 		DefaultPingURL:       "https://ping.example.invalid/generate_204",
 		DefaultDownloadURL:   "https://dl.example.invalid/beB-default.bin",
-	})
+	}
+	admitter, err := NewAdmitter(cat, tgAuth, keys, sched, st, idemSec, admitPol)
 	if err != nil {
 		t.Fatal(err)
 	}
+	res.BindExecutionRuntime(sched, st, idemSec, admitPol)
 
 	impSvc, err := importer.New(importer.Options{
 		Subscription: config.SubscriptionImportConfig{
@@ -831,10 +833,11 @@ proxies:
 	if err != nil {
 		t.Fatalf("Admit bad subscription DNS fallback failed: %v", err)
 	}
-	if !hasDiagCode(admitBadDNS.Diagnostics, "subscription_dns_encoding_unsupported") && !hasDiagCode(admitBadDNS.Diagnostics, "subscription_dns_invalid_fallback_backend") {
-		t.Fatalf("expected sanitized subscription DNS fallback diagnostic, got %+v", admitBadDNS.Diagnostics)
+	allBadDNSDiags := append(ppBadDNS.Preview().Diagnostics, admitBadDNS.Diagnostics...)
+	if !hasDiagCode(allBadDNSDiags, "subscription_dns_encoding_unsupported") && !hasDiagCode(allBadDNSDiags, "subscription_dns_invalid_fallback_backend") {
+		t.Fatalf("expected sanitized subscription DNS fallback diagnostic in compiled preview/admit, got %+v", allBadDNSDiags)
 	}
-	for _, d := range admitBadDNS.Diagnostics {
+	for _, d := range allBadDNSDiags {
 		if strings.Contains(d.Message, "127.0.0.1") || strings.Contains(d.Message, "dhcp://eth0") || strings.Contains(d.Message, "dns-query") {
 			t.Fatalf("diagnostic must not echo raw DNS strings: %+v", d)
 		}

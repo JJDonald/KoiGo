@@ -67,56 +67,88 @@ func (r *countableLoopbackReader) rewriteToLoopback(raw string) (string, error) 
 }
 
 func (r *countableLoopbackReader) FetchHTTPS(ctx context.Context, principal *access.Principal, rawURL string, hardMaxNodes int) ([]miaospeed.RequestNode, error) {
+	snap, err := r.FetchHTTPSSnapshot(ctx, principal, rawURL, hardMaxNodes)
+	if err != nil {
+		return nil, err
+	}
+	return snap.Nodes, nil
+}
+
+func (r *countableLoopbackReader) FetchHTTPSSnapshot(ctx context.Context, principal *access.Principal, rawURL string, hardMaxNodes int) (importer.ImportedSnapshot, error) {
 	if principal == nil || !principal.AllowSubscriptionImport {
-		return nil, &api.ImportError{HTTPStatus: http.StatusForbidden, Code: "subscription_import_forbidden", Message: "principal not authorized for subscription import"}
+		return importer.ImportedSnapshot{}, &api.ImportError{HTTPStatus: http.StatusForbidden, Code: "subscription_import_forbidden", Message: "principal not authorized for subscription import"}
 	}
 	if r.onBeforeHTTPSFetch != nil {
 		r.onBeforeHTTPSFetch()
 	}
 	target, err := r.rewriteToLoopback(rawURL)
 	if err != nil {
-		return nil, err
+		return importer.ImportedSnapshot{}, err
 	}
 	r.subHits.Add(1)
-	return r.doLoopbackGET(ctx, target, hardMaxNodes)
+	return r.doLoopbackGETSnapshot(ctx, target, hardMaxNodes)
 }
 
 func (r *countableLoopbackReader) FetchConvertedHTTPS(ctx context.Context, principal *access.Principal, policy importer.SubconverterPolicy, ownerID string, isPrivateRule bool, rawSourceURL string, renderedConverterURL string, hardMaxNodes int) ([]miaospeed.RequestNode, error) {
+	snap, err := r.FetchConvertedHTTPSSnapshot(ctx, principal, policy, ownerID, isPrivateRule, rawSourceURL, renderedConverterURL, hardMaxNodes)
+	if err != nil {
+		return nil, err
+	}
+	return snap.Nodes, nil
+}
+
+func (r *countableLoopbackReader) FetchConvertedHTTPSSnapshot(ctx context.Context, principal *access.Principal, policy importer.SubconverterPolicy, ownerID string, isPrivateRule bool, rawSourceURL string, renderedConverterURL string, hardMaxNodes int) (importer.ImportedSnapshot, error) {
 	if principal == nil || !principal.AllowSubscriptionImport {
-		return nil, &api.ImportError{HTTPStatus: http.StatusForbidden, Code: "subscription_import_forbidden", Message: "principal not authorized for subscription import"}
+		return importer.ImportedSnapshot{}, &api.ImportError{HTTPStatus: http.StatusForbidden, Code: "subscription_import_forbidden", Message: "principal not authorized for subscription import"}
 	}
 	if _, err := importer.AuthorizeConversion(policy, ownerID, isPrivateRule, rawSourceURL); err != nil {
-		return nil, err
+		return importer.ImportedSnapshot{}, err
 	}
 	target, err := r.rewriteToLoopback(renderedConverterURL)
 	if err != nil {
-		return nil, err
+		return importer.ImportedSnapshot{}, err
 	}
 	if pu, err := url.Parse(renderedConverterURL); err == nil {
 		r.lastCvtQuery.Store(pu.RawQuery)
 	}
 	r.cvtHits.Add(1)
-	return r.doLoopbackGET(ctx, target, hardMaxNodes)
+	return r.doLoopbackGETSnapshot(ctx, target, hardMaxNodes)
 }
 
 func (r *countableLoopbackReader) FetchSubStore(ctx context.Context, principal *access.Principal, resourceID string, hardMaxNodes int) ([]miaospeed.RequestNode, error) {
+	snap, err := r.FetchSubStoreSnapshot(ctx, principal, resourceID, hardMaxNodes)
+	if err != nil {
+		return nil, err
+	}
+	return snap.Nodes, nil
+}
+
+func (r *countableLoopbackReader) FetchSubStoreSnapshot(ctx context.Context, principal *access.Principal, resourceID string, hardMaxNodes int) (importer.ImportedSnapshot, error) {
 	if principal == nil || !principal.CanUseSubStoreResource(resourceID) {
-		return nil, &api.ImportError{HTTPStatus: http.StatusForbidden, Code: "substore_resource_forbidden", Message: "substore alias forbidden"}
+		return importer.ImportedSnapshot{}, &api.ImportError{HTTPStatus: http.StatusForbidden, Code: "substore_resource_forbidden", Message: "substore alias forbidden"}
 	}
 	body, ok := r.subStoreYAML[resourceID]
 	if !ok {
-		return nil, &api.ImportError{HTTPStatus: http.StatusForbidden, Code: "substore_resource_forbidden", Message: "substore alias unknown"}
+		return importer.ImportedSnapshot{}, &api.ImportError{HTTPStatus: http.StatusForbidden, Code: "substore_resource_forbidden", Message: "substore alias unknown"}
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return importer.ImportedSnapshot{}, err
 	}
 	r.subStoreHits.Add(1)
-	return r.svc.ParseAndValidateDocument(body, hardMaxNodes)
+	return r.svc.ParseAndValidateDocumentSnapshot(body, hardMaxNodes)
 }
 
 func (r *countableLoopbackReader) ValidateDocument(body []byte, hardMaxNodes int) ([]miaospeed.RequestNode, error) {
+	snap, err := r.ValidateDocumentSnapshot(body, hardMaxNodes)
+	if err != nil {
+		return nil, err
+	}
+	return snap.Nodes, nil
+}
+
+func (r *countableLoopbackReader) ValidateDocumentSnapshot(body []byte, hardMaxNodes int) (importer.ImportedSnapshot, error) {
 	r.docHits.Add(1)
-	return r.svc.ParseAndValidateDocument(body, hardMaxNodes)
+	return r.svc.ParseAndValidateDocumentSnapshot(body, hardMaxNodes)
 }
 
 func (r *countableLoopbackReader) ValidateLocalNodes(nodes []miaospeed.RequestNode, hardMaxNodes int) ([]miaospeed.RequestNode, error) {
@@ -128,24 +160,24 @@ func (r *countableLoopbackReader) InputHardMaxNodes() int {
 	return r.svc.InputHardMaxNodes()
 }
 
-func (r *countableLoopbackReader) doLoopbackGET(ctx context.Context, target string, hardMaxNodes int) ([]miaospeed.RequestNode, error) {
+func (r *countableLoopbackReader) doLoopbackGETSnapshot(ctx context.Context, target string, hardMaxNodes int) (importer.ImportedSnapshot, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
-		return nil, err
+		return importer.ImportedSnapshot{}, err
 	}
 	resp, err := r.httpClient.Do(req)
 	if err != nil {
-		return nil, err
+		return importer.ImportedSnapshot{}, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, &api.ImportError{HTTPStatus: http.StatusBadGateway, Code: "subscription_fetch_failed", Message: "upstream non-200"}
+		return importer.ImportedSnapshot{}, &api.ImportError{HTTPStatus: http.StatusBadGateway, Code: "subscription_fetch_failed", Message: "upstream non-200"}
 	}
 	body, err := importer.ReadBoundedHTTPBody(resp, r.svc.MaxBodyBytes())
 	if err != nil {
-		return nil, err
+		return importer.ImportedSnapshot{}, err
 	}
-	return r.svc.ParseAndValidateDocument(body, hardMaxNodes)
+	return r.svc.ParseAndValidateDocumentSnapshot(body, hardMaxNodes)
 }
 
 func sampleFiveNodeClashYAML(secretNodeMarker, secretPassMarker string) []byte {

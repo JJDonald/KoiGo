@@ -137,16 +137,20 @@ type PreviewSource struct {
 
 // PreviewBackend describes one authorized backend visible in PlanPreview (never exposing address/token/proxy).
 type PreviewBackend struct {
-	Alias              string        `json:"alias"` // authorized backend ID/alias
-	Ref                string        `json:"ref"`   // e.g. "backend#0"
-	APIVersion         int           `json:"api_version"`
-	Mode               string        `json:"mode,omitempty"` // ping | speed | preview_only | undetermined
-	Hidden             bool          `json:"hidden,omitempty"`
-	Duration           *IntParamView `json:"duration,omitempty"`
-	Threads            *IntParamView `json:"threads,omitempty"`
-	DownloadTargetKind string        `json:"download_target_kind,omitempty"`
-	DNSCount           int           `json:"dns_count,omitempty"`
-	Constraints        []string      `json:"constraints,omitempty"`
+	Alias               string        `json:"alias"` // authorized backend ID/alias
+	Ref                 string        `json:"ref"`   // e.g. "backend#0"
+	APIVersion          int           `json:"api_version"`
+	Mode                string        `json:"mode,omitempty"` // ping | speed | preview_only | undetermined
+	Hidden              bool          `json:"hidden,omitempty"`
+	Duration            *IntParamView `json:"duration,omitempty"`
+	Threads             *IntParamView `json:"threads,omitempty"`
+	DownloadTargetKind  string        `json:"download_target_kind,omitempty"`
+	ConfiguredDNSCount  int           `json:"configured_dns_count,omitempty"` // baseline backend/config DNS count before injection
+	DNSCount            int           `json:"dns_count,omitempty"`            // effective wire DNS count (equals compiled UnitPlan & wire packet when ready)
+	DNSSource           string        `json:"dns_source,omitempty"`
+	DNSExplicitEmpty    bool          `json:"dns_explicit_empty,omitempty"`
+	DNSInjectionApplied bool          `json:"dns_injection_applied,omitempty"`
+	Constraints         []string      `json:"constraints,omitempty"`
 }
 
 // PreviewBackends summarizes backend resolution and candidate options.
@@ -293,6 +297,7 @@ type PlanPreview struct {
 	Source        PreviewSource         `json:"source"`
 	PreparedNodes *PreviewPreparedNodes `json:"prepared_nodes,omitempty"`
 	Backends      PreviewBackends       `json:"backends"`
+	UnitPlans     []UnitPlanSummary     `json:"unit_plans,omitempty"` // compiled final per-backend plans before ready (R02)
 	Checks        PreviewChecks         `json:"checks"`
 	Sort          PreviewSort           `json:"sort"`
 	Filters       PreviewFilters        `json:"filters"`
@@ -307,29 +312,30 @@ type PlanPreview struct {
 // resolvedPrivateData holds sensitive execution-only fields strictly inside ResolvedPlan.
 // It is unexported and never reachable by JSON serialization.
 type resolvedPrivateData struct {
-	actor            access.VerifiedTelegramIdentity
-	rawText          string
-	rawCommand       string
-	hasTextReply     bool
-	textReplyBody    string
-	sourceCategory   string
-	sourceURL        string
-	privateRule      *store.OwnedPrivateRule
-	replyAttachment  *ReplyAttachment
-	subStoreAlias    string
-	includePattern   string
-	excludePattern   string
-	includeRegex     *regexp.Regexp
-	excludeRegex     *regexp.Regexp
-	selectedBackends []migrate.StaticBackend
-	resolvedChecks   []migrate.ResolvedCheckItem
-	resolvedSort     SortMode
-	template         *migrate.StaticTemplate
-	principal        *access.Principal
-	ownerIdentityID  string
-	ownerNamespaceID string
-	authRevision     int64
-	cleared          bool
+	actor             access.VerifiedTelegramIdentity
+	rawText           string
+	rawCommand        string
+	hasTextReply      bool
+	textReplyBody     string
+	sourceCategory    string
+	sourceURL         string
+	privateRule       *store.OwnedPrivateRule
+	replyAttachment   *ReplyAttachment
+	subStoreAlias     string
+	includePattern    string
+	excludePattern    string
+	includeRegex      *regexp.Regexp
+	excludeRegex      *regexp.Regexp
+	selectedBackends  []migrate.StaticBackend
+	resolvedChecks    []migrate.ResolvedCheckItem
+	resolvedSort      SortMode
+	template          *migrate.StaticTemplate
+	principal         *access.Principal
+	ownerIdentityID   string
+	ownerNamespaceID  string
+	authRevision      int64
+	policyFingerprint string
+	cleared           bool
 }
 
 // ResolvedPlan is the in-process output of M09 Resolve combining a sanitized public projection
@@ -356,6 +362,16 @@ func clonePlanPreview(src PlanPreview) PlanPreview {
 	}
 	cp.Backends.Selected = clonePreviewBackends(src.Backends.Selected)
 	cp.Backends.Candidates = clonePreviewBackends(src.Backends.Candidates)
+	if src.UnitPlans != nil {
+		cp.UnitPlans = make([]UnitPlanSummary, len(src.UnitPlans))
+		for i, up := range src.UnitPlans {
+			uCopy := up
+			if up.Matrices != nil {
+				uCopy.Matrices = append([]string{}, up.Matrices...)
+			}
+			cp.UnitPlans[i] = uCopy
+		}
+	}
 	cp.Checks.Items = append([]PreviewCheck{}, src.Checks.Items...)
 	cp.Sort.CompatibleOptions = append([]string{}, src.Sort.CompatibleOptions...)
 	cp.Parameters.Duration = cloneIntParamView(src.Parameters.Duration)

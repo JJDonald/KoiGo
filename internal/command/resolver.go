@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 
 	"github.com/JJDonald/KoiGo/internal/access"
 	"github.com/JJDonald/KoiGo/internal/migrate"
@@ -80,11 +81,19 @@ type RegisteredCommandView struct {
 }
 
 // Resolver implements M09 offline command registration, template + personal-rule merging,
-// native Koipy syntax/override resolution, and sanitized preview projection.
-// It NEVER fetches remote subscriptions, reads arbitrary disk paths, mutates SQLite, or calls the scheduler.
+// native Koipy syntax/override resolution, and sanitized preview projection, as well as M10 Prepare.
+// Binding runtime execution metadata via BindExecutionRuntime lets Prepare compile the final
+// per-backend UnitPlans before reporting StatusReady (R02) and resolve already-committed
+// idempotent replays before external network I/O (R03).
 type Resolver struct {
 	catalog *migrate.StaticCatalog
 	tgAuth  *access.TelegramAuthorizer
+
+	rtMu        sync.RWMutex
+	backends    BackendRegistry
+	admitPolicy *AdmitPolicy
+	replayStore *store.Store
+	idemSecret  []byte
 }
 
 // NewResolver constructs an M09 Resolver backed by a static Koipy catalog and M07 live TelegramAuthorizer.
@@ -99,6 +108,44 @@ func NewResolver(catalog *migrate.StaticCatalog, tgAuth *access.TelegramAuthoriz
 		catalog: catalog,
 		tgAuth:  tgAuth,
 	}, nil
+}
+
+// BindExecutionRuntime attaches the live read-only BackendRegistry, SQLite Store, HMAC idempotency
+// secret, and server AdmitPolicy so Prepare compiles exact final UnitPlans before StatusReady (R02)
+// and detects already-committed idempotent replays before external fetching (R03).
+func (r *Resolver) BindExecutionRuntime(backends BackendRegistry, st *store.Store, idemSecret []byte, policy AdmitPolicy) {
+	if r == nil {
+		return
+	}
+	pCopy := cloneAdmitPolicy(policy)
+	var secCopy []byte
+	if len(idemSecret) > 0 {
+		secCopy = append([]byte(nil), idemSecret...)
+	}
+	r.rtMu.Lock()
+	r.backends = backends
+	r.replayStore = st
+	r.idemSecret = secCopy
+	r.admitPolicy = &pCopy
+	r.rtMu.Unlock()
+}
+
+func (r *Resolver) runtimeBindings() (BackendRegistry, *store.Store, []byte, *AdmitPolicy) {
+	if r == nil {
+		return nil, nil, nil, nil
+	}
+	r.rtMu.RLock()
+	defer r.rtMu.RUnlock()
+	var pCopy *AdmitPolicy
+	if r.admitPolicy != nil {
+		c := cloneAdmitPolicy(*r.admitPolicy)
+		pCopy = &c
+	}
+	var secCopy []byte
+	if len(r.idemSecret) > 0 {
+		secCopy = append([]byte(nil), r.idemSecret...)
+	}
+	return r.backends, r.replayStore, secCopy, pCopy
 }
 
 // RegisteredCommands returns sanitized metadata for all config-driven `bot.commands[]` entries.
@@ -466,6 +513,7 @@ func (r *Resolver) Resolve(ctx context.Context, in ResolveInput) *ResolvedPlan {
 	plan.private.ownerIdentityID = subj.IdentityID
 	plan.private.ownerNamespaceID = subj.OwnerID
 	plan.private.authRevision = subj.Revision
+	plan.private.policyFingerprint = r.tgAuth.PolicyFingerprint()
 	plan.private.principal = subj.Principal
 	plan.preview.Capabilities.Previewable = true
 
@@ -1333,6 +1381,7 @@ func (r *Resolver) Resolve(ctx context.Context, in ResolveInput) *ResolvedPlan {
 	}
 
 	// Build per-backend PreviewBackend entries with per-backend parameter resolution (Spec §5.1).
+	rtBackends, _, _, _ := r.runtimeBindings()
 	previewSelected := make([]PreviewBackend, 0, len(selectedBackends))
 	var (
 		allDurSame  = true
@@ -1343,13 +1392,28 @@ func (r *Resolver) Resolve(ctx context.Context, in ResolveInput) *ResolvedPlan {
 		firstThrSrc string
 	)
 	for i, b := range selectedBackends {
+		cfgDNSCount := b.DNSCount
+		hasFixedDL := b.HasFixedDownloadURL
+		if rtBackends != nil {
+			if br, ok := rtBackends.Backend(b.ID); ok {
+				if br.Spec.HasFixedDownloadURL && strings.TrimSpace(br.Spec.DownloadURL) != "" {
+					hasFixedDL = true
+				}
+				if b.Option == nil || b.Option.DNSServers == nil {
+					if br.Spec.HasExplicitDNS || br.Spec.DNSServers != nil {
+						cfgDNSCount = len(cleanDNSList(br.Spec.DNSServers))
+					}
+				}
+			}
+		}
 		pb := PreviewBackend{
-			Alias:      b.ID,
-			Ref:        b.Ref,
-			APIVersion: b.APIVersion,
-			Mode:       inferredMode,
-			Hidden:     b.Hidden,
-			DNSCount:   b.DNSCount,
+			Alias:              b.ID,
+			Ref:                b.Ref,
+			APIVersion:         b.APIVersion,
+			Mode:               inferredMode,
+			Hidden:             b.Hidden,
+			ConfiguredDNSCount: cfgDNSCount,
+			DNSCount:           cfgDNSCount,
 		}
 		if !latencyOnly {
 			// Per-backend cap may tighten further if backend option specifies legacy_limits.
@@ -1415,7 +1479,7 @@ func (r *Resolver) Resolve(ctx context.Context, in ResolveInput) *ResolvedPlan {
 			}
 
 			// Download target category summary (never echoing raw URLs; Spec §5.1).
-			if b.HasFixedDownloadURL {
+			if hasFixedDL {
 				pb.DownloadTargetKind = "backend_fixed_url"
 			} else {
 				var tplRT, ruleRT *store.PrivateRuleRuntime

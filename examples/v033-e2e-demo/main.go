@@ -128,14 +128,14 @@ func startLoopbackBackend(alias, token, fixedDL, speedFiles string) *loopbackSer
 		for _, m := range req.Options.Matrices {
 			mats = append(mats, string(m.Type))
 		}
-		dlTag := "none"
+		dlTag := "not_applicable"
 		switch req.Configs.DownloadURL {
 		case "":
-			dlTag = "none"
+			dlTag = "not_applicable"
 		case b.fixedDL:
 			dlTag = "backend_fixed_url"
 		case b.speedFiles:
-			dlTag = "approved_speed_files"
+			dlTag = "speed_files_pool"
 		default:
 			dlTag = "other_approved_url"
 		}
@@ -462,16 +462,20 @@ slaveConfig:
 
 	idemSecret := make([]byte, 32)
 	_, _ = rand.Read(idemSecret)
-	admitter, err := command.NewAdmitter(catalog, tgAuth, keys, sched, st, idemSecret, command.AdmitPolicy{
+	admitPolicy := command.AdmitPolicy{
 		ApprovedPingURLs:     []string{pingURL},
 		ApprovedSTUNURLs:     []string{stunURL},
 		ApprovedDownloadURLs: []string{fixedDownloadURLA, speedFilesURL, defaultDownloadURL},
 		DefaultPingURL:       pingURL,
 		DefaultDownloadURL:   defaultDownloadURL,
-	})
+	}
+	admitter, err := command.NewAdmitter(catalog, tgAuth, keys, sched, st, idemSecret, admitPolicy)
 	if err != nil {
 		return err
 	}
+	// R02/R03: Bind live runtime backends, SQLite store, HMAC secret, and AdmitPolicy so Prepare
+	// compiles final UnitPlans before StatusReady and detects already-committed replays before I/O.
+	resolver.BindExecutionRuntime(sched, st, idemSecret, admitPolicy)
 	impSvc, err := importer.New(importer.Options{
 		Subscription: config.SubscriptionImportConfig{
 			AllowedNodeDomainSuffixes: []string{"example.invalid"},
@@ -593,6 +597,9 @@ proxies:
 		return fmt.Errorf("expected exactly 1 snapshot fetch for ping flow, got %d", pingFetches)
 	}
 	wirePing := append(beA.drainCaptured(), beB.drainCaptured()...)
+	if err := assertPreviewMatchesExecution("ping", ppPing.Preview(), admitPing.UnitPlans, wirePing, admitPing.TotalNodeUnits, admitPing.TotalWorkUnits); err != nil {
+		return err
+	}
 	flows = append(flows, flowReport{
 		FlowName:              "pure_latency_ping_with_selection_and_re2_filter",
 		Mode:                  snapPing.Mode,
@@ -658,6 +665,9 @@ proxies:
 		if !wp.SignatureValid {
 			return fmt.Errorf("wire signature invalid on backend %s", wp.BackendAlias)
 		}
+	}
+	if err := assertPreviewMatchesExecution("speed", ppSpeed.Preview(), admitSpeed.UnitPlans, wireSpeed, admitSpeed.TotalNodeUnits, admitSpeed.TotalWorkUnits); err != nil {
+		return err
 	}
 	flows = append(flows, flowReport{
 		FlowName:              "download_speed_mixed_v1_v2_exact_6_54_quota",
@@ -757,8 +767,63 @@ proxies:
 	return nil
 }
 
+// assertPreviewMatchesExecution enforces R02 cross-layer consistency across
+// prepared_preview.backends.selected, prepared_preview.unit_plans, admit unit_plans, and signed wire packets.
+func assertPreviewMatchesExecution(
+	flowLabel string,
+	pv command.PlanPreview,
+	unitPlans []command.UnitPlanSummary,
+	wires []sanitizedWireSummary,
+	totalNodeUnits, totalWorkUnits int,
+) error {
+	if len(pv.Backends.Selected) != len(unitPlans) || len(pv.UnitPlans) != len(unitPlans) || len(wires) != len(unitPlans) {
+		return fmt.Errorf("%s cross-layer backend count mismatch: preview=%d pvUnits=%d admitUnits=%d wire=%d",
+			flowLabel, len(pv.Backends.Selected), len(pv.UnitPlans), len(unitPlans), len(wires))
+	}
+	if pv.Quota.NodeUnits == nil || *pv.Quota.NodeUnits != totalNodeUnits ||
+		pv.Quota.WorkUnits == nil || *pv.Quota.WorkUnits != int64(totalWorkUnits) {
+		return fmt.Errorf("%s preview quota mismatch: pv=%+v admit=(%d,%d)", flowLabel, pv.Quota, totalNodeUnits, totalWorkUnits)
+	}
+	wireByAlias := make(map[string]sanitizedWireSummary, len(wires))
+	for _, w := range wires {
+		wireByAlias[w.BackendAlias] = w
+	}
+	for i, up := range unitPlans {
+		pb := pv.Backends.Selected[i]
+		pvu := pv.UnitPlans[i]
+		wp, ok := wireByAlias[up.BackendAlias]
+		if !ok {
+			return fmt.Errorf("%s missing wire packet for backend %s", flowLabel, up.BackendAlias)
+		}
+		if pb.Alias != up.BackendAlias || pvu.BackendAlias != up.BackendAlias {
+			return fmt.Errorf("%s alias mismatch at %d", flowLabel, i)
+		}
+		if pb.DownloadTargetKind != up.DownloadTargetKind || pvu.DownloadTargetKind != up.DownloadTargetKind || wp.DownloadTargetUsed != up.DownloadTargetKind {
+			return fmt.Errorf("%s backend %s download target mismatch: preview=%q pvUnit=%q admitUnit=%q wire=%q",
+				flowLabel, up.BackendAlias, pb.DownloadTargetKind, pvu.DownloadTargetKind, up.DownloadTargetKind, wp.DownloadTargetUsed)
+		}
+		if pb.DNSCount != up.DNSCount || pvu.DNSCount != up.DNSCount || wp.DNSCount != up.DNSCount {
+			return fmt.Errorf("%s backend %s effective DNS count mismatch: preview=%d pvUnit=%d admitUnit=%d wire=%d",
+				flowLabel, up.BackendAlias, pb.DNSCount, pvu.DNSCount, up.DNSCount, wp.DNSCount)
+		}
+		if pb.ConfiguredDNSCount == 0 || pb.ConfiguredDNSCount == pb.DNSCount {
+			return fmt.Errorf("%s backend %s expected configured_dns_count (%d) distinct from injected effective dns_count (%d)",
+				flowLabel, up.BackendAlias, pb.ConfiguredDNSCount, pb.DNSCount)
+		}
+		if up.Mode == "speed" {
+			if pb.Duration == nil || pb.Duration.Effective == nil || *pb.Duration.Effective != up.DurationS || wp.DownloadDurationS != up.DurationS {
+				return fmt.Errorf("%s backend %s duration mismatch across layers", flowLabel, up.BackendAlias)
+			}
+			if pb.Threads == nil || pb.Threads.Effective == nil || uint(*pb.Threads.Effective) != up.Threads || wp.DownloadThreading != up.Threads {
+				return fmt.Errorf("%s backend %s threads mismatch across layers", flowLabel, up.BackendAlias)
+			}
+		}
+	}
+	return nil
+}
+
 type countingSourceReader struct {
-	inner command.SourceReader
+	inner *command.ImporterSourceReader
 	calls atomic.Int64
 }
 
@@ -773,6 +838,11 @@ func (c *countingSourceReader) ValidateDocument(body []byte, hardMaxNodes int) (
 	return c.inner.ValidateDocument(body, hardMaxNodes)
 }
 
+func (c *countingSourceReader) ValidateDocumentSnapshot(body []byte, hardMaxNodes int) (importer.ImportedSnapshot, error) {
+	c.calls.Add(1)
+	return c.inner.ValidateDocumentSnapshot(body, hardMaxNodes)
+}
+
 func (c *countingSourceReader) ValidateLocalNodes(nodes []miaospeed.RequestNode, hardMaxNodes int) ([]miaospeed.RequestNode, error) {
 	c.calls.Add(1)
 	return c.inner.ValidateLocalNodes(nodes, hardMaxNodes)
@@ -783,12 +853,27 @@ func (c *countingSourceReader) FetchHTTPS(ctx context.Context, principal *access
 	return c.inner.FetchHTTPS(ctx, principal, rawURL, hardMaxNodes)
 }
 
+func (c *countingSourceReader) FetchHTTPSSnapshot(ctx context.Context, principal *access.Principal, rawURL string, hardMaxNodes int) (importer.ImportedSnapshot, error) {
+	c.calls.Add(1)
+	return c.inner.FetchHTTPSSnapshot(ctx, principal, rawURL, hardMaxNodes)
+}
+
 func (c *countingSourceReader) FetchConvertedHTTPS(ctx context.Context, principal *access.Principal, policy importer.SubconverterPolicy, ownerID string, isPrivateRule bool, rawSourceURL string, renderedConverterURL string, hardMaxNodes int) ([]miaospeed.RequestNode, error) {
 	c.calls.Add(1)
 	return c.inner.FetchConvertedHTTPS(ctx, principal, policy, ownerID, isPrivateRule, rawSourceURL, renderedConverterURL, hardMaxNodes)
 }
 
+func (c *countingSourceReader) FetchConvertedHTTPSSnapshot(ctx context.Context, principal *access.Principal, policy importer.SubconverterPolicy, ownerID string, isPrivateRule bool, rawSourceURL string, renderedConverterURL string, hardMaxNodes int) (importer.ImportedSnapshot, error) {
+	c.calls.Add(1)
+	return c.inner.FetchConvertedHTTPSSnapshot(ctx, principal, policy, ownerID, isPrivateRule, rawSourceURL, renderedConverterURL, hardMaxNodes)
+}
+
 func (c *countingSourceReader) FetchSubStore(ctx context.Context, principal *access.Principal, alias string, hardMaxNodes int) ([]miaospeed.RequestNode, error) {
 	c.calls.Add(1)
 	return c.inner.FetchSubStore(ctx, principal, alias, hardMaxNodes)
+}
+
+func (c *countingSourceReader) FetchSubStoreSnapshot(ctx context.Context, principal *access.Principal, alias string, hardMaxNodes int) (importer.ImportedSnapshot, error) {
+	c.calls.Add(1)
+	return c.inner.FetchSubStoreSnapshot(ctx, principal, alias, hardMaxNodes)
 }

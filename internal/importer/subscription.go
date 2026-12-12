@@ -194,11 +194,11 @@ func (s *Service) ValidateInlineNode(payload string) error {
 	return s.nodePolicy.ValidateNodeYAML(payload)
 }
 
-// ImportSubStore fetches a pre-authorized Sub-Store resource alias on demand (read-only)
-// and validates every resulting node through the unified T07 node filter and capacity caps (T08).
-func (s *Service) ImportSubStore(ctx context.Context, principal *access.Principal, resourceID string, principalMaxNodes int) ([]miaospeed.RequestNode, error) {
+// ImportSubStoreSnapshot fetches a pre-authorized Sub-Store resource alias ONCE and synchronously
+// extracts validated nodes AND validated subscription DNS metadata from that single bounded body.
+func (s *Service) ImportSubStoreSnapshot(ctx context.Context, principal *access.Principal, resourceID string, principalMaxNodes int) (ImportedSnapshot, error) {
 	if s.subStore == nil {
-		return nil, &api.ImportError{
+		return ImportedSnapshot{}, &api.ImportError{
 			HTTPStatus: http.StatusForbidden,
 			Code:       "substore_disabled",
 			Message:    "substore adapter is not enabled",
@@ -208,9 +208,9 @@ func (s *Service) ImportSubStore(ctx context.Context, principal *access.Principa
 	if err != nil {
 		var ie *api.ImportError
 		if errors.As(err, &ie) {
-			return nil, ie
+			return ImportedSnapshot{}, ie
 		}
-		return nil, &api.ImportError{
+		return ImportedSnapshot{}, &api.ImportError{
 			HTTPStatus: http.StatusBadGateway,
 			Code:       "substore_fetch_failed",
 			Message:    "failed to read resource from substore",
@@ -220,21 +220,44 @@ func (s *Service) ImportSubStore(ctx context.Context, principal *access.Principa
 	if principalMaxNodes > 0 && principalMaxNodes < effectiveMax {
 		effectiveMax = principalMaxNodes
 	}
-	return s.parseAndValidateNodes(body, effectiveMax)
+	nodes, err := s.parseAndValidateNodes(body, effectiveMax)
+	if err != nil {
+		return ImportedSnapshot{}, err
+	}
+	dnsServers, dnsStatus, dnsReason := ExtractSafeSubscriptionDNS(body)
+	return ImportedSnapshot{
+		Nodes: nodes,
+		DNS: SubscriptionDNS{
+			Servers: dnsServers,
+			Status:  dnsStatus,
+			Reason:  dnsReason,
+		},
+	}, nil
 }
 
-// ImportSubscription fetches and validates a restricted HTTPS Clash subscription (T07).
+// ImportSubStore fetches a pre-authorized Sub-Store resource alias on demand (read-only)
+// and validates every resulting node through the unified T07 node filter and capacity caps (T08).
+func (s *Service) ImportSubStore(ctx context.Context, principal *access.Principal, resourceID string, principalMaxNodes int) ([]miaospeed.RequestNode, error) {
+	snap, err := s.ImportSubStoreSnapshot(ctx, principal, resourceID, principalMaxNodes)
+	if err != nil {
+		return nil, err
+	}
+	return snap.Nodes, nil
+}
+
+// ImportSubscriptionSnapshot fetches a restricted HTTPS Clash subscription ONCE and synchronously
+// extracts validated nodes AND validated subscription DNS metadata from that single bounded response.
 // All failures return safe *api.ImportError values without leaking URLs, bodies, or secrets.
-func (s *Service) ImportSubscription(ctx context.Context, principal *access.Principal, rawURL string, principalMaxNodes int) ([]miaospeed.RequestNode, error) {
+func (s *Service) ImportSubscriptionSnapshot(ctx context.Context, principal *access.Principal, rawURL string, principalMaxNodes int) (ImportedSnapshot, error) {
 	if !s.subEnabled {
-		return nil, &api.ImportError{
+		return ImportedSnapshot{}, &api.ImportError{
 			HTTPStatus: http.StatusForbidden,
 			Code:       "subscription_import_disabled",
 			Message:    "subscription import is not enabled",
 		}
 	}
 	if principal == nil || !principal.AllowSubscriptionImport {
-		return nil, &api.ImportError{
+		return ImportedSnapshot{}, &api.ImportError{
 			HTTPStatus: http.StatusForbidden,
 			Code:       "subscription_import_forbidden",
 			Message:    "principal is not authorized for subscription import",
@@ -243,14 +266,14 @@ func (s *Service) ImportSubscription(ctx context.Context, principal *access.Prin
 
 	u, err := parseStrictHTTPSURL(rawURL)
 	if err != nil {
-		return nil, &api.ImportError{
+		return ImportedSnapshot{}, &api.ImportError{
 			HTTPStatus: http.StatusUnprocessableEntity,
 			Code:       "invalid_subscription_url",
 			Message:    "subscription URL must be a valid HTTPS URL without credentials",
 		}
 	}
 	if err := s.authorizeSubscriptionURL(principal, u); err != nil {
-		return nil, err
+		return ImportedSnapshot{}, err
 	}
 
 	reqCtx, cancel := context.WithTimeout(context.WithValue(ctx, principalCtxKey{}, principal), s.subTimeout)
@@ -258,7 +281,7 @@ func (s *Service) ImportSubscription(ctx context.Context, principal *access.Prin
 
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, u.String(), nil)
 	if err != nil {
-		return nil, &api.ImportError{
+		return ImportedSnapshot{}, &api.ImportError{
 			HTTPStatus: http.StatusUnprocessableEntity,
 			Code:       "invalid_subscription_url",
 			Message:    "failed to construct subscription request",
@@ -270,12 +293,12 @@ func (s *Service) ImportSubscription(ctx context.Context, principal *access.Prin
 
 	resp, err := s.subClient.Do(req)
 	if err != nil {
-		return nil, classifyFetchError(err)
+		return ImportedSnapshot{}, classifyFetchError(err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, &api.ImportError{
+		return ImportedSnapshot{}, &api.ImportError{
 			HTTPStatus: http.StatusBadGateway,
 			Code:       "subscription_fetch_failed",
 			Message:    "subscription upstream returned non-200 status",
@@ -284,14 +307,36 @@ func (s *Service) ImportSubscription(ctx context.Context, principal *access.Prin
 
 	body, err := readBoundedBody(resp, s.subMaxBytes)
 	if err != nil {
-		return nil, err
+		return ImportedSnapshot{}, err
 	}
 
 	effectiveMax := s.subMaxNodes
 	if principalMaxNodes > 0 && principalMaxNodes < effectiveMax {
 		effectiveMax = principalMaxNodes
 	}
-	return s.parseAndValidateNodes(body, effectiveMax)
+	nodes, err := s.parseAndValidateNodes(body, effectiveMax)
+	if err != nil {
+		return ImportedSnapshot{}, err
+	}
+	dnsServers, dnsStatus, dnsReason := ExtractSafeSubscriptionDNS(body)
+	return ImportedSnapshot{
+		Nodes: nodes,
+		DNS: SubscriptionDNS{
+			Servers: dnsServers,
+			Status:  dnsStatus,
+			Reason:  dnsReason,
+		},
+	}, nil
+}
+
+// ImportSubscription fetches and validates a restricted HTTPS Clash subscription (T07).
+// All failures return safe *api.ImportError values without leaking URLs, bodies, or secrets.
+func (s *Service) ImportSubscription(ctx context.Context, principal *access.Principal, rawURL string, principalMaxNodes int) ([]miaospeed.RequestNode, error) {
+	snap, err := s.ImportSubscriptionSnapshot(ctx, principal, rawURL, principalMaxNodes)
+	if err != nil {
+		return nil, err
+	}
+	return snap.Nodes, nil
 }
 
 func (s *Service) parseAndValidateNodes(body []byte, maxNodes int) ([]miaospeed.RequestNode, error) {

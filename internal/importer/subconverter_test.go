@@ -2,10 +2,13 @@ package importer
 
 import (
 	"context"
+	"crypto/x509"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/JJDonald/KoiGo/internal/access"
@@ -151,4 +154,154 @@ func TestParseAndValidateDocumentAndProductionSSRFUntouched(t *testing.T) {
 	} else if code, _ := FormatSafeImportError(err); code != "forbidden_subscription_target" {
 		t.Fatalf("expected forbidden_subscription_target on loopback dial, got %q (%v)", code, err)
 	}
+}
+
+type stubSubStoreAdapter struct {
+	body []byte
+	hits atomic.Int64
+}
+
+func (a *stubSubStoreAdapter) FetchResource(_ context.Context, _ *access.Principal, _ string) ([]byte, error) {
+	a.hits.Add(1)
+	return a.body, nil
+}
+
+func TestR04SingleFetchSnapshotSyncDNS(t *testing.T) {
+	validYAML := []byte(`dns:
+  nameserver:
+    - "9.9.9.9"
+    - "1.1.1.1:53"
+proxies:
+  - name: "HK Alpha"
+    type: ss
+    server: 1.1.1.1
+    port: 443
+    cipher: aes-128-gcm
+    password: "p1"
+`)
+	missingYAML := []byte(`proxies:
+  - name: "HK Alpha"
+    type: ss
+    server: 1.1.1.1
+    port: 443
+    cipher: aes-128-gcm
+    password: "p1"
+`)
+	invalidYAML := []byte(`dns:
+  nameserver:
+    - "dhcp://eth0"
+    - "127.0.0.1"
+    - "https://127.0.0.1/dns-query"
+proxies:
+  - name: "HK Alpha"
+    type: ss
+    server: 1.1.1.1
+    port: 443
+    cipher: aes-128-gcm
+    password: "p1"
+`)
+
+	var hits atomic.Int64
+	var currentBody []byte
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(currentBody)
+	}))
+	defer srv.Close()
+
+	pool := x509.NewCertPool()
+	pool.AddCert(srv.Certificate())
+
+	ssAdapter := &stubSubStoreAdapter{body: validYAML}
+	svc, err := New(Options{
+		Subscription: config.SubscriptionImportConfig{
+			Enabled:                   true,
+			ApprovedURLPrefixes:       []string{srv.URL + "/"},
+			AllowedNodeDomainSuffixes: []string{"example.invalid"},
+			MaxNodes:                  20,
+		},
+		CustomSubStoreAdapter: ssAdapter,
+		testExtraRootCAs:      pool,
+		testAllowLoop:         true,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	principal := &access.Principal{
+		ID:                       "tg:id_r04_unit",
+		AllowSubscriptionImport:  true,
+		AllowedSubStoreResources: map[string]struct{}{"ss_alias": {}},
+	}
+
+	// 1. Valid DNS: Document, HTTPS direct, and SubStore all extract IDENTICAL DNS in 1 fetch.
+	currentBody = validYAML
+	docSnap, err := svc.ParseAndValidateDocumentSnapshot(validYAML, 10)
+	if err != nil {
+		t.Fatalf("ParseAndValidateDocumentSnapshot: %v", err)
+	}
+	httpsSnap, err := svc.ImportSubscriptionSnapshot(context.Background(), principal, srv.URL+"/valid", 10)
+	if err != nil {
+		t.Fatalf("ImportSubscriptionSnapshot(valid): %v", err)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("expected strictly 1 HTTP GET, got %d", hits.Load())
+	}
+	ssSnap, err := svc.ImportSubStoreSnapshot(context.Background(), principal, "ss_alias", 10)
+	if err != nil {
+		t.Fatalf("ImportSubStoreSnapshot(valid): %v", err)
+	}
+	if ssAdapter.hits.Load() != 1 {
+		t.Fatalf("expected strictly 1 SubStore fetch, got %d", ssAdapter.hits.Load())
+	}
+	wantDNS := []string{"9.9.9.9:53", "1.1.1.1:53"}
+	for label, snap := range map[string]ImportedSnapshot{"doc": docSnap, "https": httpsSnap, "substore": ssSnap} {
+		if snap.DNS.Status != "valid" || !reflect.DeepEqual(snap.DNS.Servers, wantDNS) || len(snap.Nodes) != 1 {
+			t.Fatalf("%s snapshot mismatch: %+v", label, snap)
+		}
+	}
+
+	// 2. Absent DNS via HTTPS in 1 fetch.
+	currentBody = missingYAML
+	absSnap, err := svc.ImportSubscriptionSnapshot(context.Background(), principal, srv.URL+"/absent", 10)
+	if err != nil || absSnap.DNS.Status != "absent" || len(absSnap.DNS.Servers) != 0 || hits.Load() != 2 {
+		t.Fatalf("absent DNS HTTPS snapshot mismatch: snap=%+v hits=%d err=%v", absSnap, hits.Load(), err)
+	}
+
+	// 3. Unsupported/invalid DNS via HTTPS in 1 fetch.
+	currentBody = invalidYAML
+	badSnap, err := svc.ImportSubscriptionSnapshot(context.Background(), principal, srv.URL+"/bad", 10)
+	if err != nil || badSnap.DNS.Status != "unsupported" || len(badSnap.DNS.Servers) != 0 || hits.Load() != 3 {
+		t.Fatalf("unsupported DNS HTTPS snapshot mismatch: snap=%+v hits=%d err=%v", badSnap, hits.Load(), err)
+	}
+
+	// 4. External Subconverter path extracts nodes AND validated DNS synchronously in 1 fetch.
+	currentBody = validYAML
+	srvURL, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cvtPol := SubconverterPolicy{
+		Enabled:                  true,
+		Template:                 "https://$Host:$Port/sub?target=$Target&url=$EncodedURL",
+		Host:                     srvURL.Hostname(),
+		Port:                     mustAtoiPort(t, srvURL.Port()),
+		Target:                   "clash",
+		AllowedConverterPrefixes: []string{srv.URL + "/"},
+		AllowedForwardSources:    []string{"https://origin.example.invalid/"},
+		AllowedOwners:            []string{principal.ID},
+	}
+	cvtSnap, err := svc.ImportConvertedSubscriptionSnapshot(context.Background(), principal, cvtPol, principal.ID, false, "https://origin.example.invalid/feed", 10)
+	if err != nil || cvtSnap.DNS.Status != "valid" || !reflect.DeepEqual(cvtSnap.DNS.Servers, wantDNS) || hits.Load() != 4 {
+		t.Fatalf("converted HTTPS snapshot mismatch: snap=%+v hits=%d err=%v", cvtSnap, hits.Load(), err)
+	}
+}
+
+func mustAtoiPort(t *testing.T, s string) int {
+	t.Helper()
+	var n int
+	for _, ch := range s {
+		n = n*10 + int(ch-'0')
+	}
+	return n
 }
