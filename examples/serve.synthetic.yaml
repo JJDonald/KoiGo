@@ -1,0 +1,119 @@
+# KoiGo v0.2 纯合成服务端配置示例（仅用于格式参考与本地回环调试）
+# 警告：所有域名均使用 RFC 2606 保留后缀 .invalid，所有令牌均通过环境变量注入。
+# 严禁将真实凭据、真实后端地址或私有订阅链接写入代码仓库。
+
+listen: "127.0.0.1:8787"
+db_path: "./data/koigo-v02.db"
+hmac_secret_env: "KOIGO_HMAC_SECRET"
+
+global_concurrency: 2
+max_request_body_bytes: 1048576
+sse_heartbeat_interval: "15s"
+sse_buffer_size: 32
+
+# T06：后端受限握手健康探测默认关闭；显式启用时仅执行 WebSocket 握手，不发送测速任务。
+health_check:
+  enabled: false
+  interval: "30s"
+  timeout: "5s"
+  failure_threshold: 3
+  success_threshold: 2
+
+# T09：管理员配置的主体、角色、权限白名单与配额（所有 Bearer 令牌均从私有环境变量读取）
+principals:
+  - id: "alice"
+    name: "Synthetic Caller A"
+    role: "user"
+    token_env: "KOIGO_ALICE_TOKEN"
+    allowed_backends: ["east", "west"]
+    allowed_modes: ["ping", "speed"]
+    max_concurrency: 2
+    max_queue_depth: 6
+    max_nodes_per_task: 50
+    daily_node_unit_limit: 500
+    daily_work_limit: 5000
+    max_download_duration_s: 10
+    max_download_threads: 2
+    allow_subscription_import: false
+    allowed_subscription_sources: []
+    allowed_substore_resources: []
+
+  - id: "bob"
+    name: "Synthetic Caller B"
+    role: "user"
+    token_env: "KOIGO_BOB_TOKEN"
+    allowed_backends: ["east"]
+    allowed_modes: ["ping"]
+    max_concurrency: 1
+    max_queue_depth: 4
+    max_nodes_per_task: 20
+    daily_node_unit_limit: 100
+    daily_work_limit: 200
+
+# T01：管理员配置的正向 Miaospeed 后端（仅支持 API 1 / 2，ID 唯一）
+backends:
+  - id: "east"
+    name: "Synthetic East (API v1)"
+    enabled: true
+    allowed_modes: ["ping", "speed"]
+    api_version: 1
+    invoker: "1"
+    address: "wss://east-backend.example.invalid:443"
+    path: "/ws"
+    tls: true
+    token_env: "KOIGO_BACKEND_EAST_TOKEN"
+    max_concurrency: 1
+    ping_address: "https://cp.cloudflare.com/generate_204"
+    ping_average_over: 3
+    download_url: "DYNAMIC:INTL"
+    max_download_duration_s: 15
+    max_download_threads: 4
+    task_retry: 0
+    task_timeout_ms: 15000
+    dial_timeout: "10s"
+    write_timeout: "10s"
+    idle_timeout: "30s"
+    total_timeout: "120s"
+
+  - id: "west"
+    name: "Synthetic West (API v2)"
+    enabled: true
+    allowed_modes: ["ping"]
+    api_version: 2
+    invoker: "1"
+    address: "wss://west-backend.example.invalid:443"
+    path: "/ws"
+    tls: true
+    token_env: "KOIGO_BACKEND_WEST_TOKEN"
+    max_concurrency: 1
+    ping_address: "https://cp.cloudflare.com/generate_204"
+    ping_average_over: 3
+    task_retry: 0
+    task_timeout_ms: 15000
+
+# T07：受限 HTTPS 订阅导入（默认关闭）
+# 注意：节点 server 域名由远端 Miaospeed 后端解析（见 docs/v0.2-usage.md 信任边界说明）；
+# 默认拒绝未在 allowed_node_domain_suffixes 中显式批准的域名及所有非公网 IP。
+subscription_import:
+  enabled: false
+  approved_hosts: []
+  approved_url_prefixes: []
+  allowed_node_domain_suffixes: ["example.invalid"]
+  timeout: "10s"
+  max_bytes: 2097152
+  max_nodes: 200
+  allow_redirects: false
+
+# T08：可选只读 Sub-Store 适配器（默认关闭）
+substore:
+  enabled: false
+  base_url: "https://substore.example.invalid"
+  auth_header_name: "Authorization"
+  auth_token_env: "KOIGO_SUBSTORE_TOKEN"
+  timeout: "10s"
+  max_bytes: 2097152
+  max_nodes: 200
+  resources:
+    - id: "demo"
+      path: "/download/demo?target=ClashMeta"
+      allowed_principals: ["alice"]

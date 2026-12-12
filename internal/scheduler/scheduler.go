@@ -800,7 +800,7 @@ func (s *Scheduler) executeUnit(unitCtx context.Context, u *queuedUnit, payload 
 	shuttingDown := s.shuttingDown
 	s.mu.Unlock()
 
-	interrupted := shuttingDown && !userCancelling && rep.Status == task.StatusCancelled
+	interrupted := shuttingDown && !userCancelling && (!rep.FinalFrameReceived || rep.Status == task.StatusCancelled)
 	unitStatus, reason := store.ComputeUnitBusinessStatus(rep, userCancelling, interrupted)
 	if !isAuthBackendError(rep.BackendError) {
 		s.health.RecordTaskStatus(u.backendID, string(unitStatus))

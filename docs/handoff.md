@@ -22,6 +22,21 @@
 |[#2 执行器](https://github.com/JJDonald/KoiGo/issues/2)|`internal/miaospeed/client.go`、`redact.go`；`internal/task`（`types.go`、`merger.go`、`executor.go`）|离线与 Mock WS 完成：支持正向 WS/WSS（默认校验证书、支持自定义 CA/mTLS/HTTP 代理）、排队不计数、同名不合并、重复去重与冲突标记、终帧乱序不按索引/重名猜测回填、全槽位缺终帧单独标记、Error 不被吞掉、取消即释放连接并标 `remote_cancel_confirmed=false`。|
 |[#3 CLI](https://github.com/JJDonald/KoiGo/issues/3)|`internal/config`、`cmd/koigo`、`examples/*.synthetic.yaml`|离线与 Mock WS 完成：接受本地私有配置与已解析节点，拒绝远程订阅 URL；`stdout` 纯 JSON、`stderr` 实时进度（text/jsonl）；凭据与代理口令脱敏、默认脱敏 IP。真实延迟与下载范围见验收记录。|
 
+## v0.2 开发进度（待 Astra 独立验收）
+
+> 离线单测、竞态检查与本机回环 Mock 验证已完成，详见 [v0.2 使用与迁移说明](v0.2-usage.md)；真实后端联调与生产接入未执行且需另行授权。
+
+|任务|已交付模块|状态与判据|
+|---|---|---|
+|[T10 (#4 · P0)](https://github.com/JJDonald/KoiGo/issues/4)|`internal/miaospeed/matrix.go`、`internal/task/quality.go`|离线完成：逐指标 `quality`/`quality_reason`、按模式 `usable`（双零延迟与零速均不计有效、合法 `0%` 丢包与不解锁保持有效）、独立 RTT/HTTP/下载有效均值与排行（无有效返回 `null`），保留 v0.1 `SlotStatus` 与 CLI 退出码。|
+|[T03 (#5 · P0)](https://github.com/JJDonald/KoiGo/issues/5)|`internal/store`（纯 Go `modernc.org/sqlite` + 进程文件锁）|离线完成：WAL/`synchronous=FULL`/单写连接、版本化原子迁移与回滚、7 张契约表与索引、启动恢复（`queued`/`running` 收敛且释放保留配额、终态不变、零自动重发）、原始库/WAL 零敏感泄露验证。|
+|[T09 (#6 · P0)](https://github.com/JJDonald/KoiGo/issues/6)|`internal/access`、`internal/store` 配额事务|离线完成：环境令牌常量时间 SHA-256 匹配、缺失启动失败、主体后端/模式/并发/队列/日配额硬限制、跨主体隔离（404）、默认脱敏视图。|
+|[T01 (#7 · P0) & T02 (#8 · P0)](https://github.com/JJDonald/KoiGo/issues/7)|`internal/scheduler`、`internal/events`|离线与 Mock WS 完成：唯一后端注册（仅正向 API 1/2）、全局/每后端/每主体三重并发限制、主体轮转防队头阻塞、无 DB 事务覆盖网络耗时、T02 业务终态聚合（`succeeded`/`partial`/`failed`/`cancelled`/`interrupted`）、排队取消零拨号、运行中取消保留已收槽位且 `remote_cancel_confirmed=false`。|
+|[T04 (#9 · P0) & T05 (#10 · P0)](https://github.com/JJDonald/KoiGo/issues/9)|`internal/config/serve.go`、`internal/api`、`cmd/koigo/serve.go`|离线与回环完成：`koigo serve --config` 启动恢复与优雅停机、HTTP v1 全路由（严格 JSON、1 MiB 限额、先鉴权幂等再拉取、HMAC 主体游标、无 CORS）、后置提交 SSE（`Last-Event-ID`、先订阅后读库、过期 `reset`、204 终态、心跳、慢读者有界断开不阻塞执行器）。|
+|[T06 (#11 · P1)](https://github.com/JJDonald/KoiGo/issues/11)|`internal/health`、`internal/scheduler`|离线与回环完成：默认关闭、独立管理禁用/健康/最近任务状态、仅受限 WS 握手不发任务、3 败隐藏/2 胜恢复、`auth_error` 需人工核查、不可用队列单元失败且不自动改投。|
+|[T07 (#12 · P1)](https://github.com/JJDonald/KoiGo/issues/12)|`internal/importer/policy.go`、`subscription.go`|离线与回环 TLS 完成：默认关闭、主体+管理员源白名单、HTTPS/禁重定向/10s/解压后 2 MiB（防 gzip 炸弹）、DNS 全记录公网校验与 IP 直连、统一节点危险选项与公网/受控域名后缀策略、整单拒绝零副作用零泄露。|
+|[T08 (#13 · P1)](https://github.com/JJDonald/KoiGo/issues/13)|`internal/importer/substore.go`、`cmd/koigo/serve.go`|离线与回环完成：默认关闭、可替换 `SubStoreAdapter` 接口、预授权资源别名与环境认证头只读 GET、接入统一节点过滤与容量限制、失败零任务/配额副作用、关闭时 `inline` 路径正常。|
+
 ## 兼容边界
 
 - 参考实现是工作台 Python 执行器，非机器人本体。计费口径、跨构建兼容、正式迁移等不在通过范围。

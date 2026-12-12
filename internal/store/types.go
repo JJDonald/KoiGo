@@ -349,11 +349,14 @@ func SanitizeSlotMetrics(slot task.SlotResult) []PublicMetric {
 
 // ComputeUnitBusinessStatus computes the v0.2 unit status from a v0.1 task.Report per T02.
 func ComputeUnitBusinessStatus(rep task.Report, cancelRequested bool, interrupted bool) (TaskStatus, string) {
-	if cancelRequested || rep.Status == task.StatusCancelled {
+	if cancelRequested {
 		return TaskCancelled, "cancelled"
 	}
 	if interrupted {
 		return TaskInterrupted, "interrupted"
+	}
+	if rep.Status == task.StatusCancelled {
+		return TaskCancelled, "cancelled"
 	}
 	protocolComplete := rep.Status == task.StatusSucceeded &&
 		rep.FinalFrameReceived &&
