@@ -491,3 +491,103 @@ rules:
 		t.Fatalf("closed store must fail-closed on CheckTaskEligibility, got %+v", d)
 	}
 }
+
+func TestM07R01NaturalExpiryRegrantNeverResurrectsFullIPAndPreservesInValidityRenewal(t *testing.T) {
+	ctx := context.Background()
+	_, _, keys := setupA05Keys(t)
+	dbPath := filepath.Join(t.TempDir(), "private", "m07-r01.db")
+	st, err := store.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+	if err := st.EnsureIdentityKeyMetadata(ctx, keys, store.DBPurposeTrialMigration); err != nil {
+		t.Fatalf("EnsureIdentityKeyMetadata: %v", err)
+	}
+
+	tgAuth, err := access.NewTelegramAuthorizer(st, keys, access.TelegramPolicy{
+		AllowedBackends:       []string{"east"},
+		AllowedModes:          []string{"ping"},
+		MaxConcurrency:        1,
+		MaxQueueDepth:         4,
+		MaxNodesPerTask:       20,
+		DailyNodeUnitLimit:    100,
+		DailyWorkLimit:        200,
+		AdminFullIPExempt:     false,
+		AllowedFullIPCommands: []string{"topo"},
+	})
+	if err != nil {
+		t.Fatalf("NewTelegramAuthorizer: %v", err)
+	}
+
+	const uid int64 = 9007199254742001
+	t0 := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+	useExp1 := t0.Add(10 * time.Minute)
+	fullIPExp := t0.Add(20 * time.Minute)
+
+	// 1. Grant use (10m) and full_ip (20m).
+	r1, err := st.ChangeTelegramGrant(ctx, keys, store.GrantChangeInput{
+		CallerID: "portal-r01", IdempotencyKey: "m07-r01-1",
+		TelegramUID: uid, Permission: store.PermissionUse, Enabled: true,
+		ExpiresAt: &useExp1, ExpectedRevision: 0, Now: t0,
+	})
+	if err != nil || r1.Revision != 1 {
+		t.Fatalf("grant use: res=%+v err=%v", r1, err)
+	}
+	r2, err := st.ChangeTelegramGrant(ctx, keys, store.GrantChangeInput{
+		CallerID: "portal-r01", IdempotencyKey: "m07-r01-2",
+		TelegramUID: uid, Permission: store.PermissionFullIP, Enabled: true,
+		ExpiresAt: &fullIPExp, ExpectedRevision: 1, Now: t0,
+	})
+	if err != nil || r2.Revision != 2 {
+		t.Fatalf("grant full_ip: res=%+v err=%v", r2, err)
+	}
+
+	// 2. Renew `use` BEFORE expiry (at t0+5m, extending use to t0+15m): preserves active full_ip & original full_ip expiry!
+	useExpRenew := t0.Add(15 * time.Minute)
+	r3, err := st.ChangeTelegramGrant(ctx, keys, store.GrantChangeInput{
+		CallerID: "portal-r01", IdempotencyKey: "m07-r01-3",
+		TelegramUID: uid, Permission: store.PermissionUse, Enabled: true,
+		ExpiresAt: &useExpRenew, ExpectedRevision: 2, Now: t0.Add(5 * time.Minute),
+	})
+	if err != nil || r3.Revision != 3 || r3.ReasonCode != "renewed_use" {
+		t.Fatalf("in-validity renewal: res=%+v err=%v", r3, err)
+	}
+	if d := tgAuth.DecideFullIP(ctx, access.FullIPRequest{Actor: dmActor(uid), RawCommand: "topo"}, t0.Add(6*time.Minute)); !d.Allowed {
+		t.Fatalf("full_ip should stay allowed after in-validity renewal, got %+v", d)
+	}
+
+	// 3. Let renewed `use` expire naturally at t0+15m (full_ip's row still has expires_at=t0+20m > t0+16m!).
+	// With ZERO intermediate lookup, re-grant `use` at t0+16m -> MUST atomically clear stale full_ip!
+	useExpRegrant := t0.Add(2 * time.Hour)
+	r4, err := st.ChangeTelegramGrant(ctx, keys, store.GrantChangeInput{
+		CallerID: "portal-r01", IdempotencyKey: "m07-r01-4",
+		TelegramUID: uid, Permission: store.PermissionUse, Enabled: true,
+		ExpiresAt: &useExpRegrant, ExpectedRevision: 3, Now: t0.Add(16 * time.Minute),
+	})
+	if err != nil || r4.Revision != 4 || r4.ReasonCode != "regranted_use_and_cleared_stale_full_ip" {
+		t.Fatalf("re-grant after natural expiry: res=%+v err=%v", r4, err)
+	}
+
+	// Even at t0+17m (still BEFORE original fullIPExp=t0+20m!), full_ip MUST be disabled and denied!
+	subj, err := tgAuth.ResolveSubject(ctx, dmActor(uid), t0.Add(17*time.Minute))
+	if err != nil || !subj.EffectiveUse || subj.FullIPGrantEnabled || subj.EffectiveFullIP {
+		t.Fatalf("stale full_ip must be disabled after use expiry re-grant: %+v err=%v", subj, err)
+	}
+	if d := tgAuth.DecideFullIP(ctx, access.FullIPRequest{Actor: dmActor(uid), RawCommand: "topo"}, t0.Add(17*time.Minute)); d.Allowed || d.ReasonCode != "full_ip_not_authorized" {
+		t.Fatalf("DecideFullIP must deny after natural-expiry re-grant, got %+v", d)
+	}
+
+	// Replaying old full_ip grant receipt (m07-r01-2) MUST return historical receipt without resurrecting full_ip!
+	rReplay, err := st.ChangeTelegramGrant(ctx, keys, store.GrantChangeInput{
+		CallerID: "portal-r01", IdempotencyKey: "m07-r01-2",
+		TelegramUID: uid, Permission: store.PermissionFullIP, Enabled: true,
+		ExpiresAt: &fullIPExp, ExpectedRevision: 1, Now: t0.Add(17 * time.Minute),
+	})
+	if err != nil || !rReplay.Replayed || rReplay.Revision != 2 || rReplay.OperationID != r2.OperationID {
+		t.Fatalf("old full_ip replay mismatch: res=%+v err=%v", rReplay, err)
+	}
+	if d := tgAuth.DecideFullIP(ctx, access.FullIPRequest{Actor: dmActor(uid), RawCommand: "topo"}, t0.Add(17*time.Minute)); d.Allowed {
+		t.Fatalf("old full_ip replay must NOT resurrect full_ip, got %+v", d)
+	}
+}

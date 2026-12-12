@@ -473,3 +473,151 @@ func TestServeManagementSyntheticExampleParses(t *testing.T) {
 		t.Fatalf("unexpected resolved management config: %+v", cfg.Management)
 	}
 }
+
+func TestServeManagementDocsSyntheticWalkthroughEndToEnd(t *testing.T) {
+	// Reproduces docs/v0.3.2-management-api.md §5 verbatim inside a clean temporary directory:
+	// copies examples/koipy-trial-migrate.synthetic.yaml and examples/serve-management.synthetic.yaml,
+	// runs migrate plan -> migrate apply -> serve -> lookup/change/receipt for both a brand-new UID
+	// (expected_revision=0 -> 1 -> 2) and an already-migrated UID (expected_revision=1 -> 2).
+	demoDir := t.TempDir()
+	koipySrc, err := os.ReadFile(filepath.Join("..", "..", "examples", "koipy-trial-migrate.synthetic.yaml"))
+	if err != nil {
+		t.Fatalf("read koipy-trial-migrate example: %v", err)
+	}
+	serveSrc, err := os.ReadFile(filepath.Join("..", "..", "examples", "serve-management.synthetic.yaml"))
+	if err != nil {
+		t.Fatalf("read serve-management example: %v", err)
+	}
+
+	// Copy both into demoDir; swap fixed demo ports to ephemeral 127.0.0.1:0 to avoid host port collisions in tests.
+	koipyDst := filepath.Join(demoDir, "koipy-trial.yaml")
+	serveDst := filepath.Join(demoDir, "serve-management.yaml")
+	if err := os.WriteFile(koipyDst, koipySrc, 0o600); err != nil {
+		t.Fatalf("write koipy copy: %v", err)
+	}
+	serveAdjusted := strings.Replace(string(serveSrc), `"127.0.0.1:8787"`, `"127.0.0.1:0"`, 1)
+	serveAdjusted = strings.Replace(serveAdjusted, `"127.0.0.1:8788"`, `"127.0.0.1:0"`, 1)
+	if err := os.WriteFile(serveDst, []byte(serveAdjusted), 0o600); err != nil {
+		t.Fatalf("write serve copy: %v", err)
+	}
+
+	const mgmtTok = "synth-docs-walkthrough-redeem-tok-001"
+	t.Setenv("KOIGO_TRIAL_DATA_KEY", randBase64Key32(t))
+	t.Setenv("KOIGO_TRIAL_INDEX_KEY", randBase64Key32(t))
+	t.Setenv("KOIGO_HMAC_SECRET", "synth-docs-walkthrough-hmac-0123456789")
+	t.Setenv("KOIGO_ALICE_TOKEN", "synth-docs-walkthrough-alice-tok-001")
+	t.Setenv("KOIGO_BACKEND_EAST_TOKEN", "synth-docs-walkthrough-east-tok-001")
+	t.Setenv("KOIGO_MGMT_PORTAL_REDEEM_TOKEN", mgmtTok)
+	t.Setenv("KOIGO_MGMT_PORTAL_READONLY_TOKEN", "synth-docs-walkthrough-readonly-tok-002")
+
+	trialDBPath := filepath.Join(demoDir, "private", "trial.db")
+
+	// Confirm serve-management.yaml resolves ./private/trial.db to the EXACT same trialDBPath!
+	resolvedCfg, err := config.LoadServeFile(serveDst)
+	if err != nil {
+		t.Fatalf("LoadServeFile(serveDst): %v", err)
+	}
+	if filepath.Clean(resolvedCfg.DBPath) != filepath.Clean(trialDBPath) || filepath.Clean(resolvedCfg.Management.DBPath) != filepath.Clean(trialDBPath) {
+		t.Fatalf("relative db_path mismatch: serve=%q mgmt=%q want=%q", resolvedCfg.DBPath, resolvedCfg.Management.DBPath, trialDBPath)
+	}
+
+	// Step 2: migrate plan -> exit 0 with non-empty plan_id (no admin_identity_ambiguous blocker!).
+	var planOut, planErr bytes.Buffer
+	if code := migrateCommand(context.Background(), []string{
+		"plan", "--config", koipyDst, "--target", trialDBPath,
+		"--key-env", "KOIGO_TRIAL_DATA_KEY", "--index-key-env", "KOIGO_TRIAL_INDEX_KEY", "--format", "json",
+	}, &planOut, &planErr); code != exitOK {
+		t.Fatalf("docs walkthrough migrate plan failed (%d): out=%s err=%s", code, planOut.String(), planErr.String())
+	}
+	var planDoc map[string]any
+	if err := json.Unmarshal(planOut.Bytes(), &planDoc); err != nil {
+		t.Fatalf("decode plan json: %v", err)
+	}
+	planID, _ := planDoc["plan_id"].(string)
+	if planID == "" {
+		t.Fatalf("expected non-empty plan_id, got %s", planOut.String())
+	}
+
+	var applyOut, applyErr bytes.Buffer
+	if code := migrateCommand(context.Background(), []string{
+		"apply", "--config", koipyDst, "--target", trialDBPath,
+		"--key-env", "KOIGO_TRIAL_DATA_KEY", "--index-key-env", "KOIGO_TRIAL_INDEX_KEY",
+		"--expect-plan", planID, "--format", "json",
+	}, &applyOut, &applyErr); code != exitOK {
+		t.Fatalf("docs walkthrough migrate apply failed (%d): out=%s err=%s", code, applyOut.String(), applyErr.String())
+	}
+
+	// Step 3: start serve with copied serve-management.yaml.
+	ctx, cancel := context.WithCancel(context.Background())
+	var stdout, stderr lockedBuffer
+	doneCh := make(chan int, 1)
+	go func() {
+		doneCh <- serveCommand(ctx, []string{"--config", serveDst}, &stdout, &stderr)
+	}()
+	defer func() {
+		cancel()
+		if code := <-doneCh; code != exitOK {
+			t.Fatalf("serveCommand exit=%d; stderr:\n%s", code, stderr.String())
+		}
+	}()
+
+	_ = waitForStderrMatch(t, &stderr, regexp.MustCompile(`\[serve\] listening on (127\.0\.0\.1:\d+)`), 5*time.Second)
+	mgmtAddr := waitForStderrMatch(t, &stderr, regexp.MustCompile(`\[serve\] management listening on (127\.0\.0\.1:\d+)`), 5*time.Second)
+
+	postMgmt := func(path, idem, body string) (int, map[string]any) {
+		req, _ := http.NewRequest(http.MethodPost, "http://"+mgmtAddr+path, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+mgmtTok)
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		if idem != "" {
+			req.Header.Set("Idempotency-Key", idem)
+		}
+		resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+		if err != nil {
+			t.Fatalf("POST %s: %v", path, err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		b, _ := io.ReadAll(resp.Body)
+		var doc map[string]any
+		if err := json.Unmarshal(b, &doc); err != nil {
+			t.Fatalf("unmarshal %s (%d): %v body=%s", path, resp.StatusCode, err, string(b))
+		}
+		return resp.StatusCode, doc
+	}
+
+	// Step 4a: Brand-new UID 9007199254740998 (exists=false, revision=0 -> 1 -> 2).
+	stCode, doc := postMgmt("/management/v1/grants/lookup", "", `{"telegram_uid":"9007199254740998"}`)
+	if stCode != http.StatusOK || doc["exists"] != false || doc["revision"] != float64(0) {
+		t.Fatalf("4a lookup unknown: %d %+v", stCode, doc)
+	}
+	stCode, doc = postMgmt("/management/v1/grants/change", "synth-demo-new-use-001",
+		`{"telegram_uid":"9007199254740998","permission":"use","enabled":true,"expected_revision":0}`)
+	if stCode != http.StatusOK || doc["changed"] != true || doc["revision"] != float64(1) {
+		t.Fatalf("4a grant use: %d %+v", stCode, doc)
+	}
+	stCode, doc = postMgmt("/management/v1/grants/change", "synth-demo-new-fullip-001",
+		`{"telegram_uid":"9007199254740998","permission":"full_ip","enabled":true,"expected_revision":1,"expires_at":"2099-01-01T08:00:00+08:00"}`)
+	if stCode != http.StatusOK || doc["changed"] != true || doc["revision"] != float64(2) {
+		t.Fatalf("4a grant full_ip: %d %+v", stCode, doc)
+	}
+	stCode, doc = postMgmt("/management/v1/grants/receipt", "synth-demo-new-use-001", "")
+	if stCode != http.StatusOK || doc["found"] != true || doc["is_live_state"] != false || doc["revision"] != float64(1) {
+		t.Fatalf("4a receipt: %d %+v", stCode, doc)
+	}
+
+	// Step 4b: Migrated UID 9007199254740993 (exists=true, revision=1 -> 2).
+	stCode, doc = postMgmt("/management/v1/grants/lookup", "", `{"telegram_uid":"9007199254740993"}`)
+	if stCode != http.StatusOK || doc["exists"] != true || doc["revision"] != float64(1) || doc["effective_use"] != true {
+		t.Fatalf("4b lookup migrated: %d %+v", stCode, doc)
+	}
+	stCode, doc = postMgmt("/management/v1/grants/change", "synth-demo-migrated-fullip-001",
+		`{"telegram_uid":"9007199254740993","permission":"full_ip","enabled":true,"expected_revision":1}`)
+	if stCode != http.StatusOK || doc["changed"] != true || doc["revision"] != float64(2) {
+		t.Fatalf("4b grant migrated full_ip: %d %+v", stCode, doc)
+	}
+	stCode, doc = postMgmt("/management/v1/grants/receipt", "synth-demo-migrated-fullip-001", "")
+	if stCode != http.StatusOK || doc["found"] != true || doc["is_live_state"] != false || doc["revision"] != float64(2) {
+		t.Fatalf("4b receipt migrated: %d %+v", stCode, doc)
+	}
+}

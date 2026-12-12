@@ -507,7 +507,10 @@ func (s *Store) ListActivePrivateRulesByOwner(ctx context.Context, keys *CryptoK
 //  2. New request revision check (`expected_revision`) & eligibility check (`full_ip=true` requires effective `use`).
 //  3. Disabling an unknown subject does NOT create an identity row.
 //  4. Revoking `use` atomically disables any active `full_ip` in the same transaction without touching `admin`,
-//     private rules, or quota/task history; re-granting `use` never auto-restores `full_ip` or un-quarantines rules.
+//     private rules, or quota/task history. Re-granting `use` after revocation OR natural expiry (`!useEffectiveNow`)
+//     atomically disables any stale enabled `full_ip` row in the same transaction so `use` mutations can never
+//     indirectly resurrect `full_ip` (or un-quarantine rules), whereas renewing a currently-effective `use`
+//     (`useEffectiveNow && newUseEffectiveNow`) preserves active `full_ip` without extending its expiry.
 //  5. Revision increments ONLY on real state change; audit & idempotent receipt commit in the same transaction.
 func (s *Store) ChangeTelegramGrant(ctx context.Context, keys *CryptoKeyRing, in GrantChangeInput) (GrantChangeResult, error) {
 	if keys == nil {
@@ -729,15 +732,38 @@ func (s *Store) ChangeTelegramGrant(ctx context.Context, keys *CryptoKeyRing, in
 		switch in.Permission {
 		case PermissionUse:
 			if in.Enabled {
-				if !useRow.present || !useRow.enabled || !optInt64Equal(useRow.exp, reqExpMs) {
+				// Distinguish active in-validity renewal (`useEffectiveNow && newUseEffectiveNow`) from
+				// re-granting `use` after revocation or natural expiry (`!useEffectiveNow`):
+				// re-granting an expired/inactive `use` MUST atomically disable any stale `full_ip` row
+				// in the same transaction so enabling `use` can never indirectly resurrect `full_ip`.
+				fullIPActiveFlag := fullIPRow.present && fullIPRow.enabled
+				newUseEffectiveNow := reqExpMs == nil || nowMs < *reqExpMs
+				clearStaleFullIP := fullIPActiveFlag && (!useEffectiveNow || !newUseEffectiveNow)
+				if !useRow.present || !useRow.enabled || !optInt64Equal(useRow.exp, reqExpMs) || clearStaleFullIP {
 					changed = true
 					resultRev = currentRev + 1
-					reasonCode = "granted_use"
+					switch {
+					case clearStaleFullIP && !useEffectiveNow:
+						reasonCode = "regranted_use_and_cleared_stale_full_ip"
+					case clearStaleFullIP:
+						reasonCode = "granted_use_and_cleared_full_ip"
+					case useEffectiveNow:
+						reasonCode = "renewed_use"
+					case useRow.present && useRow.enabled && !useEffectiveNow:
+						reasonCode = "regranted_use_after_expiry"
+					default:
+						reasonCode = "granted_use"
+					}
 					if err := updateIdentityRevisionTx(ctx, tx, identityID, resultRev, nowMs); err != nil {
 						return GrantChangeResult{}, wrapTxErr(ctx, "change_telegram_grant", err)
 					}
 					if err := upsertGrantTx(ctx, tx, identityID, PermissionUse, true, "portal", reqExpMs, resultRev, nowMs); err != nil {
 						return GrantChangeResult{}, wrapTxErr(ctx, "change_telegram_grant", err)
+					}
+					if clearStaleFullIP {
+						if err := upsertGrantTx(ctx, tx, identityID, PermissionFullIP, false, "portal_cascade_use_expired_regrant", nil, resultRev, nowMs); err != nil {
+							return GrantChangeResult{}, wrapTxErr(ctx, "change_telegram_grant", err)
+						}
 					}
 				} else {
 					reasonCode = "noop_use_already_enabled"

@@ -1,0 +1,74 @@
+# Pure synthetic Koipy 2.x config example for v0.3.2 isolated trial migration (`migrate plan` / `migrate apply`)
+# and M08 local loopback management API walkthrough.
+# - Uses strictly positive lossless 64-bit numeric admin/user UIDs (no ambiguous @username in admin).
+# - Uses RFC 2606 `.example.invalid` domains, RFC 5737 TEST-NET IPs, and fictional tokens only.
+# - Passing isolated trial migration is NOT production migration approval.
+
+log-level: info
+
+admin:
+  - 9007199254740992
+
+user:
+  - 9007199254740993
+
+bot:
+  bot-token: "9988776655:SYNTHETIC_ONLY_TRIAL_MIGRATE_TOKEN"
+  api-id: null
+  api-hash: ""
+  autoResetCommands: false
+  strictMode: true
+  antiGroup: true
+  parseMode: DEFAULT
+  echoLimit: 0.8
+  cacheTime: 60
+  inviteGroup:
+    - -1009876543210
+  commands:
+    - name: latency
+      title: "Latency Template"
+      rule: probe
+      enable: true
+      pin: true
+      attachToInvite: false
+    - name: topo
+      enable: true
+    - name: analyze
+      enable: true
+
+rules:
+  - name: probe
+    slaveid: "east-v2"
+    script:
+      - TEST_PING_RTT
+      - TEST_PING_CONN
+      - TEST_PING_PACKET_LOSS
+  - name: Probe
+    url: "https://sub.example.invalid/synthetic-private-only"
+    owner: 9007199254740993
+    slaveid: "east-v2"
+
+runtime:
+  duration: 10
+  speedThreads: 1
+  pingURL: "https://ping.example.invalid/generate_204"
+  pingAverageOver: 3
+  taskRetry: 1
+  taskTimeout: 8000
+
+slaveConfig:
+  slaves:
+    - id: "east-v2"
+      type: miaospeed
+      address: "east.example.invalid:443"
+      path: "/ws"
+      tls: true
+      skipCertVerify: false
+      mtls: false
+      reverse: false
+      invoker: "100001"
+      token: "synthetic-only-east-token"
+      option:
+        apiVersion: 2
+        downloadDuration: 8
+        downloadThreading: 2

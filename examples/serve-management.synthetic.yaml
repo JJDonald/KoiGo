@@ -3,7 +3,10 @@
 # 1. 仅用于本地隔离试迁移库与本机回环调试；严禁写入真实凭据、真实后端、真实 UID 或生产库路径。
 # 2. M08 管理监听器默认关闭（management.enabled: false）；启用时仅限本机回环地址，必须显式绑定
 #    已通过 `koigo migrate apply` 初始化（或带密钥校验元数据）的隔离 SQLite 库，由同一单实例持锁。
-# 3. 本接口为新单主体授权接口，不兼容旧门户 GET/PUT 整份 config.yaml + apply 流程，需门户侧后续适配。
+# 3. `db_path` 与 `management.db_path` 按【本配置文件所在目录】解析相对路径。端到端演示请将本文件
+#    复制到干净临时目录 `$DEMO_DIR/serve-management.yaml`，使 `--target "$DEMO_DIR/private/trial.db"`
+#    与配置文件内的 `./private/trial.db` 指向完全一致的隔离库文件（参见 docs/v0.3.2-management-api.md 第 5 节）。
+# 4. 本接口为新单主体授权接口，不兼容旧门户 GET/PUT 整份 config.yaml + apply 流程，需门户侧后续适配。
 
 listen: "127.0.0.1:8787"
 db_path: "./private/trial.db"

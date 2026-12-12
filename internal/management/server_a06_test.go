@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/JJDonald/KoiGo/internal/access"
 	"github.com/JJDonald/KoiGo/internal/store"
 )
 
@@ -1035,4 +1036,377 @@ func assertNoPlaintextInFiles(t *testing.T, paths []string, needles []string) {
 			}
 		}
 	}
+}
+
+func TestR01NaturalExpiryNoIntermediateQueryRenewalReplayRestartAndFullIPDecision(t *testing.T) {
+	ctx := context.Background()
+
+	makeFullIPAuthorizer := func(t *testing.T, st *store.Store, keys *store.CryptoKeyRing) *access.TelegramAuthorizer {
+		t.Helper()
+		ta, err := access.NewTelegramAuthorizer(st, keys, access.TelegramPolicy{
+			AllowedBackends:       []string{"east"},
+			AllowedModes:          []string{"ping"},
+			MaxConcurrency:        1,
+			MaxQueueDepth:         4,
+			MaxNodesPerTask:       20,
+			DailyNodeUnitLimit:    100,
+			DailyWorkLimit:        200,
+			AdminFullIPExempt:     false,
+			AllowedFullIPCommands: []string{"topo", "analyze"},
+		})
+		if err != nil {
+			t.Fatalf("NewTelegramAuthorizer: %v", err)
+		}
+		return ta
+	}
+
+	dmReqFor := func(uid int64) access.FullIPRequest {
+		return access.FullIPRequest{
+			Actor: access.VerifiedTelegramIdentity{
+				Kind:     access.TelegramActorPersonal,
+				UserID:   uid,
+				ChatID:   uid,
+				ChatType: access.ChatPrivate,
+			},
+			RawCommand: "/topo",
+		}
+	}
+
+	t.Run("real_clock_natural_expiry_no_intermediate_query_replay_and_restart", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		dbPath := filepath.Join(tmpDir, "private", "r01-realclock.db")
+
+		rawDataKey := newRandomBase64Key(t)
+		rawIndexKey := newRandomBase64Key(t)
+		t.Setenv("TEST_R01_DATA_KEY", rawDataKey)
+		t.Setenv("TEST_R01_INDEX_KEY", rawIndexKey)
+		t.Setenv("TEST_R01_MGMT_TOK", "synth-r01-realclock-token-001")
+		keys, err := store.LoadCryptoKeyRingFromEnv("TEST_R01_DATA_KEY", "TEST_R01_INDEX_KEY")
+		if err != nil {
+			t.Fatalf("LoadCryptoKeyRingFromEnv: %v", err)
+		}
+
+		st, err := store.Open(ctx, dbPath)
+		if err != nil {
+			t.Fatalf("store.Open: %v", err)
+		}
+		if err := st.EnsureIdentityKeyMetadata(ctx, keys, store.DBPurposeTrialMigration); err != nil {
+			_ = st.Close()
+			t.Fatalf("EnsureIdentityKeyMetadata: %v", err)
+		}
+
+		startLoopback := func(s *store.Store) (string, func()) {
+			auth, err := NewAuthorizer([]CallerConfig{{
+				ID:       "portal-r01",
+				TokenEnv: "TEST_R01_MGMT_TOK",
+				Scopes:   []string{ScopeGrantsLookup, ScopeGrantsChangeUse, ScopeGrantsChangeFullIP, ScopeGrantsReceipt},
+			}}, nil)
+			if err != nil {
+				t.Fatalf("NewAuthorizer: %v", err)
+			}
+			// Now: nil -> uses real system wall clock time.Now().UTC()!
+			srv := NewServer(Options{Store: s, Keys: keys, Authorizer: auth})
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatalf("net.Listen: %v", err)
+			}
+			hs := &http.Server{Handler: srv}
+			go func() { _ = hs.Serve(ln) }()
+			return "http://" + ln.Addr().String(), func() {
+				shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+				_ = hs.Shutdown(shutCtx)
+				cancel()
+			}
+		}
+
+		baseURL, stopHTTP := startLoopback(st)
+		post := func(url, path, idem, body string) (*http.Response, []byte) {
+			req, err := http.NewRequest(http.MethodPost, url+path, strings.NewReader(body))
+			if err != nil {
+				t.Fatalf("NewRequest: %v", err)
+			}
+			req.Header.Set("Authorization", "Bearer synth-r01-realclock-token-001")
+			if body != "" {
+				req.Header.Set("Content-Type", "application/json")
+			}
+			if idem != "" {
+				req.Header.Set("Idempotency-Key", idem)
+			}
+			resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+			if err != nil {
+				t.Fatalf("POST %s: %v", path, err)
+			}
+			defer func() { _ = resp.Body.Close() }()
+			b, _ := io.ReadAll(resp.Body)
+			return resp, b
+		}
+
+		const uidStr = "9007199254741101"
+		const uidInt int64 = 9007199254741101
+
+		// 1. Grant short-lived `use` (600ms) + long-lived `full_ip` (no expiry).
+		useExp := time.Now().UTC().Add(600 * time.Millisecond).Format(time.RFC3339Nano)
+		resp, body := post(baseURL, "/management/v1/grants/change", "k-r01-use-1",
+			fmt.Sprintf(`{"telegram_uid":%q,"permission":"use","enabled":true,"expected_revision":0,"expires_at":%q}`, uidStr, useExp))
+		if resp.StatusCode != http.StatusOK || mustDecodeMap(t, body)["revision"] != float64(1) {
+			t.Fatalf("grant short use: %d %s", resp.StatusCode, string(body))
+		}
+		resp, body = post(baseURL, "/management/v1/grants/change", "k-r01-old-fullip",
+			fmt.Sprintf(`{"telegram_uid":%q,"permission":"full_ip","enabled":true,"expected_revision":1}`, uidStr))
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("grant full_ip: %d %s", resp.StatusCode, string(body))
+		}
+		oldFullIPResp := mustDecodeMap(t, body)
+		oldFullIPOpID, _ := oldFullIPResp["operation_id"].(string)
+		if oldFullIPResp["revision"] != float64(2) || oldFullIPOpID == "" {
+			t.Fatalf("unexpected full_ip grant response: %s", string(body))
+		}
+
+		// Confirm full_ip is allowed BEFORE natural expiry.
+		ta := makeFullIPAuthorizer(t, st, keys)
+		if dec := ta.DecideFullIP(ctx, dmReqFor(uidInt), time.Now().UTC()); !dec.Allowed {
+			t.Fatalf("expected full_ip allowed before expiry, got %+v", dec)
+		}
+
+		// 2. Wait past natural expiry of `use` with ZERO intermediate lookups or revokes!
+		time.Sleep(850 * time.Millisecond)
+
+		// 3. Re-grant `use` directly (permanent) at expected_revision=2 -> MUST atomically clear stale full_ip!
+		resp, body = post(baseURL, "/management/v1/grants/change", "k-r01-regrant-use",
+			fmt.Sprintf(`{"telegram_uid":%q,"permission":"use","enabled":true,"expected_revision":2}`, uidStr))
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("re-grant use after natural expiry: %d %s", resp.StatusCode, string(body))
+		}
+		regrant := mustDecodeMap(t, body)
+		if regrant["changed"] != true || regrant["revision"] != float64(3) || regrant["reason_code"] != "regranted_use_and_cleared_stale_full_ip" {
+			t.Fatalf("expected stale full_ip to be cleared on re-grant after expiry, got %s", string(body))
+		}
+
+		// 4. Verify live HTTP lookup shows use active and full_ip DISABLED (never resurrected).
+		resp, body = post(baseURL, "/management/v1/grants/lookup", "", fmt.Sprintf(`{"telegram_uid":%q}`, uidStr))
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("lookup after re-grant: %d %s", resp.StatusCode, string(body))
+		}
+		lu := mustDecodeMap(t, body)
+		fullIPMap := lu["full_ip"].(map[string]any)
+		if lu["revision"] != float64(3) || lu["effective_use"] != true || lu["effective_full_ip"] != false || fullIPMap["enabled"] != false || fullIPMap["effective"] != false {
+			t.Fatalf("stale full_ip leaked after natural expiry re-grant: %s", string(body))
+		}
+
+		// 5. Verify live M07 DecideFullIP denies!
+		if dec := ta.DecideFullIP(ctx, dmReqFor(uidInt), time.Now().UTC()); dec.Allowed || dec.ReasonCode != "full_ip_not_authorized" {
+			t.Fatalf("DecideFullIP must deny after natural-expiry re-grant, got %+v", dec)
+		}
+
+		// 6. Replay OLD full_ip grant receipt (same Idempotency-Key + same body): returns historical rev=2
+		// receipt with replayed=true, and MUST NOT resurrect full_ip!
+		resp, body = post(baseURL, "/management/v1/grants/change", "k-r01-old-fullip",
+			fmt.Sprintf(`{"telegram_uid":%q,"permission":"full_ip","enabled":true,"expected_revision":1}`, uidStr))
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("replay old full_ip grant: %d %s", resp.StatusCode, string(body))
+		}
+		repOld := mustDecodeMap(t, body)
+		if repOld["replayed"] != true || repOld["operation_id"] != oldFullIPOpID || repOld["revision"] != float64(2) {
+			t.Fatalf("unexpected old full_ip replay: %s", string(body))
+		}
+		// Verify receipt endpoint still reports is_live_state=false while live state stays disabled.
+		resp, body = post(baseURL, "/management/v1/grants/receipt", "k-r01-old-fullip", "")
+		if resp.StatusCode != http.StatusOK || mustDecodeMap(t, body)["is_live_state"] != false {
+			t.Fatalf("old full_ip receipt mismatch: %d %s", resp.StatusCode, string(body))
+		}
+		if dec := ta.DecideFullIP(ctx, dmReqFor(uidInt), time.Now().UTC()); dec.Allowed {
+			t.Fatalf("replaying old full_ip grant must NOT resurrect full_ip: %+v", dec)
+		}
+
+		// 7. Full server stop + SQLite close + reopen + restart: verify persistence & DecideFullIP!
+		stopHTTP()
+		if err := st.Close(); err != nil {
+			t.Fatalf("store.Close: %v", err)
+		}
+		st2, err := store.Open(ctx, dbPath)
+		if err != nil {
+			t.Fatalf("reopen store: %v", err)
+		}
+		defer func() { _ = st2.Close() }()
+		baseURL2, stopHTTP2 := startLoopback(st2)
+		defer stopHTTP2()
+
+		resp, body = post(baseURL2, "/management/v1/grants/lookup", "", fmt.Sprintf(`{"telegram_uid":%q}`, uidStr))
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("post-restart lookup: %d %s", resp.StatusCode, string(body))
+		}
+		lu2 := mustDecodeMap(t, body)
+		fullIPMap2 := lu2["full_ip"].(map[string]any)
+		if lu2["revision"] != float64(3) || lu2["effective_use"] != true || lu2["effective_full_ip"] != false || fullIPMap2["enabled"] != false {
+			t.Fatalf("post-restart state mismatch: %s", string(body))
+		}
+		ta2 := makeFullIPAuthorizer(t, st2, keys)
+		if dec := ta2.DecideFullIP(ctx, dmReqFor(uidInt), time.Now().UTC()); dec.Allowed || dec.ReasonCode != "full_ip_not_authorized" {
+			t.Fatalf("post-restart DecideFullIP must still deny, got %+v", dec)
+		}
+
+		// 8. Only an explicit NEW full_ip grant at revision=3 restores full_ip!
+		resp, body = post(baseURL2, "/management/v1/grants/change", "k-r01-explicit-new-fullip",
+			fmt.Sprintf(`{"telegram_uid":%q,"permission":"full_ip","enabled":true,"expected_revision":3}`, uidStr))
+		if resp.StatusCode != http.StatusOK || mustDecodeMap(t, body)["revision"] != float64(4) {
+			t.Fatalf("explicit re-grant full_ip: %d %s", resp.StatusCode, string(body))
+		}
+		if dec := ta2.DecideFullIP(ctx, dmReqFor(uidInt), time.Now().UTC()); !dec.Allowed {
+			t.Fatalf("expected DecideFullIP allowed after explicit full_ip grant, got %+v", dec)
+		}
+	})
+
+	t.Run("exact_boundary_and_in_validity_renewal_semantics", func(t *testing.T) {
+		env := newA06Env(t, true)
+		fullHdr := func(idem string) map[string]string {
+			h := map[string]string{
+				"Authorization": "Bearer " + env.tokens["portal-full"],
+				"Content-Type":  "application/json",
+			}
+			if idem != "" {
+				h["Idempotency-Key"] = idem
+			}
+			return h
+		}
+		ta := makeFullIPAuthorizer(t, env.st, env.keys)
+
+		t0 := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+		env.setNow(t0)
+
+		// Part A: In-validity `use` renewal preserves active `full_ip` WITHOUT extending full_ip's expiry.
+		const renewUIDStr = "9007199254741102"
+		const renewUIDInt int64 = 9007199254741102
+		useExp1 := t0.Add(10 * time.Minute)
+		fullIPExp := t0.Add(5 * time.Minute)
+		useExpRenewed := t0.Add(60 * time.Minute)
+
+		resp, body := env.doReq(http.MethodPost, "/management/v1/grants/change",
+			fmt.Sprintf(`{"telegram_uid":%q,"permission":"use","enabled":true,"expected_revision":0,"expires_at":%q}`, renewUIDStr, useExp1.Format(time.RFC3339)),
+			fullHdr("k-renew-use-0"))
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("grant initial use: %d %s", resp.StatusCode, string(body))
+		}
+		resp, body = env.doReq(http.MethodPost, "/management/v1/grants/change",
+			fmt.Sprintf(`{"telegram_uid":%q,"permission":"full_ip","enabled":true,"expected_revision":1,"expires_at":%q}`, renewUIDStr, fullIPExp.Format(time.RFC3339)),
+			fullHdr("k-renew-ip-0"))
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("grant initial full_ip: %d %s", resp.StatusCode, string(body))
+		}
+
+		// Renew `use` at t0+2m (strictly within validity window!).
+		env.setNow(t0.Add(2 * time.Minute))
+		resp, body = env.doReq(http.MethodPost, "/management/v1/grants/change",
+			fmt.Sprintf(`{"telegram_uid":%q,"permission":"use","enabled":true,"expected_revision":2,"expires_at":%q}`, renewUIDStr, useExpRenewed.Format(time.RFC3339)),
+			fullHdr("k-renew-use-1"))
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("in-validity renew use: %d %s", resp.StatusCode, string(body))
+		}
+		rm := mustDecodeMap(t, body)
+		if rm["changed"] != true || rm["revision"] != float64(3) || rm["reason_code"] != "renewed_use" {
+			t.Fatalf("unexpected renewal response: %s", string(body))
+		}
+		// Active full_ip MUST remain active with its ORIGINAL expiry (t0+5m), NOT extended!
+		resp, body = env.doReq(http.MethodPost, "/management/v1/grants/lookup",
+			fmt.Sprintf(`{"telegram_uid":%q}`, renewUIDStr), fullHdr(""))
+		lu := mustDecodeMap(t, body)
+		fullIPMap := lu["full_ip"].(map[string]any)
+		if lu["effective_use"] != true || lu["effective_full_ip"] != true || fullIPMap["expires_at"] != fullIPExp.Format(time.RFC3339) {
+			t.Fatalf("in-validity renewal must preserve active full_ip & original expiry: %s", string(body))
+		}
+		if dec := ta.DecideFullIP(ctx, dmReqFor(renewUIDInt), t0.Add(2*time.Minute)); !dec.Allowed {
+			t.Fatalf("DecideFullIP should stay allowed after in-validity use renewal: %+v", dec)
+		}
+
+		// At t0+5m, full_ip itself naturally expires while renewed use stays active; renewing use again does NOT revive full_ip.
+		env.setNow(fullIPExp)
+		if dec := ta.DecideFullIP(ctx, dmReqFor(renewUIDInt), fullIPExp); dec.Allowed || dec.ReasonCode != "full_ip_expired" {
+			t.Fatalf("expected full_ip_expired at original full_ip expiry, got %+v", dec)
+		}
+		env.setNow(t0.Add(6 * time.Minute))
+		resp, body = env.doReq(http.MethodPost, "/management/v1/grants/change",
+			fmt.Sprintf(`{"telegram_uid":%q,"permission":"use","enabled":true,"expected_revision":3,"expires_at":%q}`, renewUIDStr, t0.Add(90*time.Minute).Format(time.RFC3339)),
+			fullHdr("k-renew-use-2"))
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("second renewal: %d %s", resp.StatusCode, string(body))
+		}
+		if dec := ta.DecideFullIP(ctx, dmReqFor(renewUIDInt), t0.Add(6*time.Minute)); dec.Allowed {
+			t.Fatalf("renewing use must never revive already-expired full_ip: %+v", dec)
+		}
+
+		// Part B: Exact UTC boundary (`now == use.expires_at`) on migrated admin user (a06AdminUID):
+		// Re-granting `use` at exact expiry clears stale `full_ip` while preserving `admin` & `private_rules`!
+		env.setNow(t0)
+		resp, body = env.doReq(http.MethodPost, "/management/v1/grants/lookup",
+			fmt.Sprintf(`{"telegram_uid":%q}`, a06AdminUID), fullHdr(""))
+		admRev := int64(mustDecodeMap(t, body)["revision"].(float64))
+
+		admUseExp := t0.Add(15 * time.Minute)
+		resp, body = env.doReq(http.MethodPost, "/management/v1/grants/change",
+			fmt.Sprintf(`{"telegram_uid":%q,"permission":"use","enabled":true,"expected_revision":%d,"expires_at":%q}`, a06AdminUID, admRev, admUseExp.Format(time.RFC3339)),
+			fullHdr("k-adm-exp-use"))
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("set admin use expiry: %d %s", resp.StatusCode, string(body))
+		}
+		admRev++
+		resp, body = env.doReq(http.MethodPost, "/management/v1/grants/change",
+			fmt.Sprintf(`{"telegram_uid":%q,"permission":"full_ip","enabled":true,"expected_revision":%d,"expires_at":%q}`, a06AdminUID, admRev, t0.Add(2*time.Hour).Format(time.RFC3339)),
+			fullHdr("k-adm-exp-ip"))
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("set admin full_ip: %d %s", resp.StatusCode, string(body))
+		}
+		admRev++
+
+		// Jump to EXACT boundary `now == admUseExp` with NO intermediate lookup, then re-grant use!
+		env.setNow(admUseExp)
+		resp, body = env.doReq(http.MethodPost, "/management/v1/grants/change",
+			fmt.Sprintf(`{"telegram_uid":%q,"permission":"use","enabled":true,"expected_revision":%d}`, a06AdminUID, admRev),
+			fullHdr("k-adm-regrant-at-boundary"))
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("re-grant admin use at exact boundary: %d %s", resp.StatusCode, string(body))
+		}
+		if mustDecodeMap(t, body)["reason_code"] != "regranted_use_and_cleared_stale_full_ip" {
+			t.Fatalf("expected stale full_ip cleared at exact UTC boundary, got %s", string(body))
+		}
+		// AdminFullIPExempt=false -> DecideFullIP MUST deny; admin grant & private rules MUST remain intact!
+		if dec := ta.DecideFullIP(ctx, dmReqFor(9007199254740999), admUseExp); dec.Allowed {
+			t.Fatalf("admin without exemption must be denied full_ip after exact-boundary use expiry re-grant: %+v", dec)
+		}
+		admSt, err := env.st.LookupTelegramGrantState(ctx, env.keys, 9007199254740999, admUseExp)
+		if err != nil || !admSt.Admin.Effective || !admSt.EffectiveUse || admSt.FullIP.Enabled || admSt.EffectiveFullIP {
+			t.Fatalf("expected admin intact, use active, full_ip disabled: state=%+v err=%v", admSt, err)
+		}
+		rules, err := env.st.ListActivePrivateRulesByOwner(ctx, env.keys, admSt.IdentityID)
+		if err != nil || len(rules) != 1 {
+			t.Fatalf("expected admin private rule intact, rules=%+v err=%v", rules, err)
+		}
+
+		// Part C: Setting `use` to an already-past expires_at while full_ip is active clears full_ip immediately!
+		const pastUIDStr = "9007199254741103"
+		const pastUIDInt int64 = 9007199254741103
+		env.setNow(t0)
+		resp, _ = env.doReq(http.MethodPost, "/management/v1/grants/change",
+			fmt.Sprintf(`{"telegram_uid":%q,"permission":"use","enabled":true,"expected_revision":0}`, pastUIDStr), fullHdr("k-past-1"))
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("past case grant use: %d", resp.StatusCode)
+		}
+		resp, _ = env.doReq(http.MethodPost, "/management/v1/grants/change",
+			fmt.Sprintf(`{"telegram_uid":%q,"permission":"full_ip","enabled":true,"expected_revision":1}`, pastUIDStr), fullHdr("k-past-2"))
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("past case grant full_ip: %d", resp.StatusCode)
+		}
+		resp, body = env.doReq(http.MethodPost, "/management/v1/grants/change",
+			fmt.Sprintf(`{"telegram_uid":%q,"permission":"use","enabled":true,"expected_revision":2,"expires_at":%q}`, pastUIDStr, t0.Add(-1*time.Minute).Format(time.RFC3339)),
+			fullHdr("k-past-3"))
+		if resp.StatusCode != http.StatusOK || mustDecodeMap(t, body)["reason_code"] != "granted_use_and_cleared_full_ip" {
+			t.Fatalf("setting already-expired use must clear active full_ip: %d %s", resp.StatusCode, string(body))
+		}
+		resp, _ = env.doReq(http.MethodPost, "/management/v1/grants/change",
+			fmt.Sprintf(`{"telegram_uid":%q,"permission":"use","enabled":true,"expected_revision":3}`, pastUIDStr), fullHdr("k-past-4"))
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("re-grant after past expiry: %d", resp.StatusCode)
+		}
+		if dec := ta.DecideFullIP(ctx, dmReqFor(pastUIDInt), t0); dec.Allowed {
+			t.Fatalf("past-expiry use + re-grant must not resurrect full_ip: %+v", dec)
+		}
+	})
 }
