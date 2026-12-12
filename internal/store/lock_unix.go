@@ -18,6 +18,12 @@ func acquireFileLock(lockPath string) (*fileLock, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open lock file: %w", err)
 	}
+	if info, statErr := f.Stat(); statErr == nil && info.Mode().Perm()&0o077 != 0 {
+		if chmodErr := f.Chmod(0o600); chmodErr != nil {
+			_ = f.Close()
+			return nil, fmt.Errorf("restrict lock file permissions: %w", chmodErr)
+		}
+	}
 	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
 		_ = f.Close()
 		return nil, ErrDatabaseLocked

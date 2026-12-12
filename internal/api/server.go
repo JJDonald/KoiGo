@@ -13,6 +13,8 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/JJDonald/KoiGo/internal/access"
@@ -65,6 +67,10 @@ type Server struct {
 	sseHeartbeat time.Duration
 	importer     SourceImporter
 	mux          *http.ServeMux
+
+	shuttingDown atomic.Bool
+	shutdownOnce sync.Once
+	shutdownCh   chan struct{}
 }
 
 // NewServer builds an http.Handler implementing all v0.2 HTTP & SSE routes.
@@ -87,9 +93,19 @@ func NewServer(opts Options) *Server {
 		sseHeartbeat: hb,
 		importer:     opts.Importer,
 		mux:          http.NewServeMux(),
+		shutdownCh:   make(chan struct{}),
 	}
 	s.registerRoutes()
 	return s
+}
+
+// BeginShutdown immediately rejects new task admissions (503) and signals all open SSE streams
+// to drain/exit promptly so http.Server.Shutdown never hangs waiting on long-lived SSE clients (R01).
+func (s *Server) BeginShutdown() {
+	s.shuttingDown.Store(true)
+	s.shutdownOnce.Do(func() {
+		close(s.shutdownCh)
+	})
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -188,6 +204,10 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 	reqID := newRequestID()
 	p, ok := s.authenticate(w, r, reqID)
 	if !ok {
+		return
+	}
+	if s.shuttingDown.Load() {
+		writeError(w, http.StatusServiceUnavailable, "service_stopping", "service is shutting down", reqID)
 		return
 	}
 

@@ -50,6 +50,12 @@ func (s *Server) handleTaskEvents(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
+	select {
+	case <-s.shutdownCh:
+		writeError(w, http.StatusServiceUnavailable, "service_stopping", "service is shutting down", reqID)
+		return
+	default:
+	}
 
 	flusher, ok := w.(http.Flusher)
 	if !ok {
@@ -135,6 +141,9 @@ func (s *Server) handleTaskEvents(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-r.Context().Done():
 			// Client disconnected: NEVER cancel the underlying task!
+			return
+		case <-s.shutdownCh:
+			// Service is shutting down: cleanly end SSE stream so HTTP drain completes promptly (R01).
 			return
 		case <-sub.Overflow:
 			// Slow reader overflowed bounded buffer: disconnect cleanly so client can reconnect via Last-Event-ID.

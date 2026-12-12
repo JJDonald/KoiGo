@@ -324,7 +324,7 @@ func (s *Scheduler) SubmitTask(ctx context.Context, req SubmitRequest) (store.Ad
 
 	aliases := make([]string, len(req.Nodes))
 	for i, n := range req.Nodes {
-		aliases[i] = n.Name
+		aliases[i] = store.SanitizeDisplayAlias(n.Name, i)
 	}
 
 	pubOpts := store.PublicTaskOptions{
@@ -444,43 +444,67 @@ func (s *Scheduler) CancelTask(ctx context.Context, ownerID, taskID string) (sto
 	return res, nil
 }
 
+// BeginShutdown immediately prohibits new task admissions and new unit claims, clears pending
+// in-memory dispatch queues so queued units will NEVER be dialed, and cancels all active unit
+// execution contexts (R01). Safe to call multiple times.
+func (s *Scheduler) BeginShutdown() {
+	var activeCancels []context.CancelFunc
+	s.mu.Lock()
+	s.shuttingDown = true
+	s.queues = make(map[string][]*queuedUnit)
+	s.principalOrder = nil
+	s.rrIdx = 0
+	for _, cf := range s.runningCancels {
+		activeCancels = append(activeCancels, cf)
+	}
+	s.mu.Unlock()
+
+	s.runCancel()
+	for _, cf := range activeCancels {
+		cf()
+	}
+	s.wake()
+}
+
 // Shutdown stops accepting new tasks, halts dispatch of queued units, aborts active connections
 // so they flush received slots, waits for workers to exit, and marks any remaining queued tasks interrupted.
 func (s *Scheduler) Shutdown(ctx context.Context) error {
 	var errOut error
 	s.stopOnce.Do(func() {
-		var activeCancels []context.CancelFunc
-		s.mu.Lock()
-		s.shuttingDown = true
-		for _, cf := range s.runningCancels {
-			activeCancels = append(activeCancels, cf)
-		}
-		s.mu.Unlock()
+		s.BeginShutdown()
 
-		s.runCancel()
-		for _, cf := range activeCancels {
-			cf()
-		}
-		s.wake()
-
-		s.dispatchWG.Wait()
-
-		done := make(chan struct{})
+		dispatchDone := make(chan struct{})
 		go func() {
-			s.workerWG.Wait()
-			close(done)
+			s.dispatchWG.Wait()
+			close(dispatchDone)
 		}()
 		select {
-		case <-done:
+		case <-dispatchDone:
 		case <-ctx.Done():
 			errOut = ctx.Err()
 		}
 
-		// Finalize any remaining queued/non-terminal tasks cleanly as interrupted/cancelled.
-		recCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if _, err := s.store.RecoverOnStartup(recCtx, time.Now().UTC()); err != nil && errOut == nil {
-			errOut = err
+		workersDone := make(chan struct{})
+		go func() {
+			s.workerWG.Wait()
+			close(workersDone)
+		}()
+		select {
+		case <-workersDone:
+		case <-ctx.Done():
+			if errOut == nil {
+				errOut = ctx.Err()
+			}
+		}
+
+		// Finalize any remaining queued/non-terminal tasks cleanly as interrupted/cancelled ONLY once
+		// workers have exited (or respecting shutdown deadline).
+		if errOut == nil {
+			recCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if _, err := s.store.RecoverOnStartup(recCtx, time.Now().UTC()); err != nil {
+				errOut = err
+			}
 		}
 
 		s.mu.Lock()
@@ -656,6 +680,16 @@ func (s *Scheduler) claimAndLaunch(u *queuedUnit) {
 			s.releaseSlots(u.ownerID, u.backendID)
 		})
 	}
+
+	// Re-check shutdown right before claiming in SQLite so a unit dequeued just as BeginShutdown()
+	// ran can NEVER transition to running or dial the backend (R01).
+	s.mu.Lock()
+	if s.shuttingDown {
+		s.mu.Unlock()
+		release()
+		return
+	}
+	s.mu.Unlock()
 
 	claimCtx, cancelClaim := context.WithTimeout(context.Background(), 5*time.Second)
 	claimRes, err := s.store.ClaimUnit(claimCtx, u.unitID, time.Now().UTC())

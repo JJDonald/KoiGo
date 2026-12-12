@@ -10,7 +10,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -39,13 +38,17 @@ func Open(ctx context.Context, dbPath string) (*Store, error) {
 		return nil, fmt.Errorf("store: resolve db_path: %w", err)
 	}
 	dir := filepath.Dir(absPath)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, fmt.Errorf("store: create data directory: %w", err)
+	if err := preparePrivateDataDir(dir); err != nil {
+		return nil, err
 	}
-	_ = os.Chmod(dir, 0o700)
 
 	lock, err := acquireFileLock(absPath + ".lock")
 	if err != nil {
+		return nil, err
+	}
+
+	if err := preparePrivateDBFile(absPath); err != nil {
+		_ = lock.Release()
 		return nil, err
 	}
 
@@ -72,9 +75,13 @@ func Open(ctx context.Context, dbPath string) (*Store, error) {
 			return nil, fmt.Errorf("store: apply pragma %q: %w", p, err)
 		}
 	}
-	_ = os.Chmod(absPath, 0o600)
 
 	if err := runMigrations(ctx, db); err != nil {
+		_ = db.Close()
+		_ = lock.Release()
+		return nil, err
+	}
+	if err := enforcePrivateAuxFiles(absPath); err != nil {
 		_ = db.Close()
 		_ = lock.Release()
 		return nil, err
@@ -486,10 +493,6 @@ func (s *Store) RecordSlotUpdate(ctx context.Context, taskID, unitID string, slo
 	if err != nil {
 		return EventRecord{}, err
 	}
-	unitStatsJSON, err := json.Marshal(StatsToPublic(stats))
-	if err != nil {
-		return EventRecord{}, err
-	}
 	usableInt := 0
 	if slot.Usable {
 		usableInt = 1
@@ -511,7 +514,12 @@ func (s *Store) RecordSlotUpdate(ctx context.Context, taskID, unitID string, slo
 	); err != nil {
 		return EventRecord{}, err
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE units SET stats_json = ? WHERE id = ?`, string(unitStatsJSON), unitID); err != nil {
+	baseStats := StatsToPublic(stats)
+	unitStats, err := recomputeUnitStatsTx(ctx, tx, unitID, &baseStats)
+	if err != nil {
+		return EventRecord{}, err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE units SET stats_json = ? WHERE id = ?`, mustMarshalJSON(unitStats), unitID); err != nil {
 		return EventRecord{}, err
 	}
 
@@ -577,6 +585,7 @@ func (s *Store) FinishUnit(ctx context.Context, in FinishUnitInput) ([]EventReco
 	}
 
 	// Persist any final reconciled slots (e.g., single-residual backfill) before marking leftovers missing.
+	var emitted []EventRecord
 	for _, slot := range in.FinalSlots {
 		if slot.Status == task.SlotPending {
 			continue
@@ -590,23 +599,48 @@ func (s *Store) FinishUnit(ctx context.Context, in FinishUnitInput) ([]EventReco
 		if slot.Usable {
 			usableInt = 1
 		}
-		if _, err := tx.ExecContext(ctx,
+		res, err := tx.ExecContext(ctx,
 			`UPDATE slots SET status = ?, usable = ?, metrics_json = ?, reason_code = ?, updated_at = ?
 			 WHERE unit_id = ? AND input_index = ? AND status = 'pending'`,
 			string(slot.Status), usableInt, string(metricsJSON), slot.ReasonCode, nowMs, in.UnitID, slot.InputIndex,
-		); err != nil {
+		)
+		if err != nil {
 			return nil, false, err
+		}
+		if affected, _ := res.RowsAffected(); affected == 1 {
+			curSum, err := recomputeTaskSummaryTx(ctx, tx, in.TaskID)
+			if err != nil {
+				return nil, false, err
+			}
+			evSlot, err := appendEventTx(ctx, tx, in.TaskID, "slot.updated", nowMs, func(seq int64) map[string]any {
+				delta := map[string]any{
+					"task_id":     in.TaskID,
+					"seq":         seq,
+					"unit_id":     in.UnitID,
+					"input_index": slot.InputIndex,
+					"status":      string(slot.Status),
+					"usable":      slot.Usable,
+					"metrics":     metrics,
+					"summary":     curSum,
+				}
+				if slot.ReasonCode != "" {
+					delta["reason_code"] = slot.ReasonCode
+				}
+				return delta
+			})
+			if err != nil {
+				return nil, false, err
+			}
+			emitted = append(emitted, evSlot)
 		}
 	}
 
-	// Any remaining pending slots become missing.
-	if _, err := tx.ExecContext(ctx,
-		`UPDATE slots SET status = 'missing', usable = 0, reason_code = 'missing', updated_at = ?
-		 WHERE unit_id = ? AND status = 'pending'`,
-		nowMs, in.UnitID,
-	); err != nil {
+	// Any remaining pending slots become missing and emit slot.updated for SSE consistency (R02).
+	missingEvs, err := markPendingSlotsMissingTx(ctx, tx, in.TaskID, in.UnitID, nowMs)
+	if err != nil {
 		return nil, false, err
 	}
+	emitted = append(emitted, missingEvs...)
 
 	// If cancel was committed before finish, honour cancelled status for this unit.
 	unitStatus := in.Status
@@ -621,7 +655,12 @@ func (s *Store) FinishUnit(ctx context.Context, in FinishUnitInput) ([]EventReco
 		return nil, false, err
 	}
 
-	unitStatsJSON, err := json.Marshal(in.Stats)
+	// Recompute unit stats directly from the final committed slots in the same transaction (R02).
+	unitStats, err := recomputeUnitStatsTx(ctx, tx, in.UnitID, &in.Stats)
+	if err != nil {
+		return nil, false, err
+	}
+	unitStatsJSON, err := json.Marshal(unitStats)
 	if err != nil {
 		return nil, false, err
 	}
@@ -649,7 +688,6 @@ func (s *Store) FinishUnit(ctx context.Context, in FinishUnitInput) ([]EventReco
 		return nil, false, err
 	}
 
-	var emitted []EventRecord
 	evUnit, err := appendEventTx(ctx, tx, in.TaskID, "unit.finished", nowMs, func(seq int64) map[string]any {
 		d := map[string]any{
 			"task_id":                 in.TaskID,
@@ -659,6 +697,7 @@ func (s *Store) FinishUnit(ctx context.Context, in FinishUnitInput) ([]EventReco
 			"final_frame_received":    in.FinalFrameReceived,
 			"final_frame_incomplete":  in.FinalFrameIncomplete,
 			"remote_cancel_confirmed": in.RemoteCancelConfirmed,
+			"stats":                   unitStats,
 			"summary":                 summary,
 		}
 		if in.ProtocolStatus != nil {
@@ -766,20 +805,23 @@ func (s *Store) RequestCancel(ctx context.Context, ownerID, taskID string, now t
 		return CancelResult{}, err
 	}
 	for _, uid := range queuedIDs {
-		if _, err := tx.ExecContext(ctx,
-			`UPDATE slots SET status = 'missing', usable = 0, reason_code = 'missing', updated_at = ?
-			 WHERE unit_id = ? AND status = 'pending'`,
-			nowMs, uid,
-		); err != nil {
+		missingEvs, err := markPendingSlotsMissingTx(ctx, tx, taskID, uid, nowMs)
+		if err != nil {
 			return CancelResult{}, err
 		}
+		emitted = append(emitted, missingEvs...)
+
 		if err := releaseReservedUnitQuotaIfNeededTx(ctx, tx, uid); err != nil {
 			return CancelResult{}, err
 		}
+		unitStats, err := recomputeUnitStatsTx(ctx, tx, uid, nil)
+		if err != nil {
+			return CancelResult{}, err
+		}
 		if _, err := tx.ExecContext(ctx,
-			`UPDATE units SET status = 'cancelled', finished_at = ?, remote_cancel_confirmed = 0, reason_code = 'cancelled_while_queued'
+			`UPDATE units SET status = 'cancelled', finished_at = ?, remote_cancel_confirmed = 0, stats_json = ?, reason_code = 'cancelled_while_queued'
 			 WHERE id = ? AND status = 'queued'`,
-			nowMs, uid,
+			nowMs, mustMarshalJSON(unitStats), uid,
 		); err != nil {
 			return CancelResult{}, err
 		}
@@ -797,6 +839,7 @@ func (s *Store) RequestCancel(ctx context.Context, ownerID, taskID string, now t
 				"final_frame_incomplete":  false,
 				"remote_cancel_confirmed": false,
 				"reason_code":             "cancelled_while_queued",
+				"stats":                   unitStats,
 				"summary":                 summary,
 			}
 		})
@@ -907,12 +950,8 @@ func (s *Store) RecoverOnStartup(ctx context.Context, now time.Time) (RecoveryRe
 		}
 
 		for _, uid := range nonTermUnits {
-			// Retain all already-committed slots; only mark remaining pending slots missing.
-			if _, err := tx.ExecContext(ctx,
-				`UPDATE slots SET status = 'missing', usable = 0, reason_code = 'missing', updated_at = ?
-				 WHERE unit_id = ? AND status = 'pending'`,
-				nowMs, uid,
-			); err != nil {
+			// Retain all already-committed slots; mark remaining pending slots missing & emit slot.updated (R02).
+			if _, err := markPendingSlotsMissingTx(ctx, tx, pt.id, uid, nowMs); err != nil {
 				return RecoveryReport{}, err
 			}
 
@@ -924,10 +963,14 @@ func (s *Store) RecoverOnStartup(ctx context.Context, now time.Time) (RecoveryRe
 				report.ReleasedQuotaRows++
 			}
 
+			unitStats, err := recomputeUnitStatsTx(ctx, tx, uid, nil)
+			if err != nil {
+				return RecoveryReport{}, err
+			}
 			if _, err := tx.ExecContext(ctx,
-				`UPDATE units SET status = ?, finished_at = ?, remote_cancel_confirmed = 0, reason_code = ?
+				`UPDATE units SET status = ?, finished_at = ?, remote_cancel_confirmed = 0, stats_json = ?, reason_code = ?
 				 WHERE id = ?`,
-				string(targetStatus), nowMs, reason, uid,
+				string(targetStatus), nowMs, mustMarshalJSON(unitStats), reason, uid,
 			); err != nil {
 				return RecoveryReport{}, err
 			}
@@ -949,6 +992,7 @@ func (s *Store) RecoverOnStartup(ctx context.Context, now time.Time) (RecoveryRe
 					"status":                  targetStatus,
 					"remote_cancel_confirmed": false,
 					"reason_code":             reason,
+					"stats":                   unitStats,
 					"summary":                 summary,
 				}
 			}); err != nil {
@@ -1300,6 +1344,121 @@ func appendEventTx(ctx context.Context, tx *sql.Tx, taskID, kind string, nowMs i
 		return EventRecord{}, err
 	}
 	return ev, nil
+}
+
+func markPendingSlotsMissingTx(ctx context.Context, tx *sql.Tx, taskID, unitID string, nowMs int64) ([]EventRecord, error) {
+	rows, err := tx.QueryContext(ctx,
+		`SELECT input_index FROM slots WHERE unit_id = ? AND status = 'pending' ORDER BY input_index ASC`,
+		unitID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	var indices []int
+	for rows.Next() {
+		var idx int
+		if err := rows.Scan(&idx); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		indices = append(indices, idx)
+	}
+	_ = rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(indices) == 0 {
+		return nil, nil
+	}
+
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE slots SET status = 'missing', usable = 0, reason_code = 'missing', updated_at = ?
+		 WHERE unit_id = ? AND status = 'pending'`,
+		nowMs, unitID,
+	); err != nil {
+		return nil, err
+	}
+
+	summary, err := recomputeTaskSummaryTx(ctx, tx, taskID)
+	if err != nil {
+		return nil, err
+	}
+
+	emitted := make([]EventRecord, 0, len(indices))
+	for _, idx := range indices {
+		slotIdx := idx
+		ev, err := appendEventTx(ctx, tx, taskID, "slot.updated", nowMs, func(seq int64) map[string]any {
+			return map[string]any{
+				"task_id":     taskID,
+				"seq":         seq,
+				"unit_id":     unitID,
+				"input_index": slotIdx,
+				"status":      string(task.SlotMissing),
+				"usable":      false,
+				"reason_code": "missing",
+				"metrics":     []PublicMetric{},
+				"summary":     summary,
+			}
+		})
+		if err != nil {
+			return nil, err
+		}
+		emitted = append(emitted, ev)
+	}
+	return emitted, nil
+}
+
+func recomputeUnitStatsTx(ctx context.Context, tx *sql.Tx, unitID string, base *UnitPublicStats) (UnitPublicStats, error) {
+	var out UnitPublicStats
+	if base != nil {
+		out = *base
+	} else {
+		var existingJSON string
+		if err := tx.QueryRowContext(ctx, `SELECT stats_json FROM units WHERE id = ?`, unitID).Scan(&existingJSON); err != nil {
+			return UnitPublicStats{}, err
+		}
+		_ = json.Unmarshal([]byte(existingJSON), &out)
+	}
+
+	rows, err := tx.QueryContext(ctx, `SELECT status, usable FROM slots WHERE unit_id = ?`, unitID)
+	if err != nil {
+		return UnitPublicStats{}, err
+	}
+	defer rows.Close()
+
+	out.TotalNodes = 0
+	out.CompletedSlots = 0
+	out.UsableSlots = 0
+	out.MissingSlots = 0
+	out.FailedSlots = 0
+	out.ConflictSlots = 0
+
+	for rows.Next() {
+		var st string
+		var usable int
+		if err := rows.Scan(&st, &usable); err != nil {
+			return UnitPublicStats{}, err
+		}
+		out.TotalNodes++
+		switch st {
+		case string(task.SlotCompleted):
+			out.CompletedSlots++
+			if usable != 0 {
+				out.UsableSlots++
+			}
+		case string(task.SlotMissing):
+			out.MissingSlots++
+		case string(task.SlotNodeFailed):
+			out.FailedSlots++
+		case string(task.SlotConflict):
+			out.FailedSlots++
+			out.ConflictSlots++
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return UnitPublicStats{}, err
+	}
+	return out, nil
 }
 
 func recomputeTaskSummaryTx(ctx context.Context, tx *sql.Tx, taskID string) (TaskSummary, error) {

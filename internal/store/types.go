@@ -245,34 +245,164 @@ type RecoveryReport struct {
 }
 
 var (
-	unsafeAliasPattern = regexp.MustCompile(`(?i)(?:[a-z][a-z0-9+.-]*://|(?:password|token|secret|auth|key)\s*[:=])`)
+	aliasIPv4OctetsPattern = regexp.MustCompile(`(?:\d{1,3}[-_]){3}\d{1,3}`)
+	aliasSensitiveTokens   = map[string]struct{}{
+		"password":    {},
+		"passwd":      {},
+		"pwd":         {},
+		"secret":      {},
+		"token":       {},
+		"apikey":      {},
+		"key":         {},
+		"auth":        {},
+		"bearer":      {},
+		"cookie":      {},
+		"session":     {},
+		"jwt":         {},
+		"cred":        {},
+		"credential":  {},
+		"credentials": {},
+		"account":     {},
+		"acct":        {},
+		"user":        {},
+		"username":    {},
+		"login":       {},
+		"email":       {},
+		"mail":        {},
+		"uuid":        {},
+		"private":     {},
+		"canary":      {},
+		"marker":      {},
+		"trojan":      {},
+		"vmess":       {},
+		"vless":       {},
+		"hysteria":    {},
+		"hysteria2":   {},
+		"tuic":        {},
+		"socks5":      {},
+		"shadowsocks": {},
+	}
 )
 
-// SanitizeDisplayAlias produces a safe, non-credential display alias for SQLite and public APIs.
-// Raw URIs, embedded credentials, control characters, and overly long strings are replaced safely.
+// SanitizeDisplayAlias validates raw node names against a strict safety allowlist BEFORE any
+// database write, SSE emission, or snapshot rendering (R04).
+// Any name that cannot be confirmed safe (contains IPs, domains, URIs, credentials, accounts,
+// opaque tokens/markers, unsafe punctuation, control characters, or excessive length) is replaced
+// with a stable opaque alias `node-<index>`.
 func SanitizeDisplayAlias(raw string, index int) string {
+	fallback := fmt.Sprintf("node-%d", index)
 	s := strings.TrimSpace(raw)
-	if s == "" || unsafeAliasPattern.MatchString(s) {
-		return fmt.Sprintf("node-%d", index)
+	if s == "" {
+		return fallback
 	}
-	var b strings.Builder
-	count := 0
+
+	runeCount := 0
 	for _, r := range s {
-		if unicode.IsControl(r) {
-			b.WriteByte(' ')
-		} else {
-			b.WriteRune(r)
+		runeCount++
+		if runeCount > 48 {
+			return fallback
 		}
-		count++
-		if count >= 64 {
-			break
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			return fallback
+		}
+		// Strict character allowlist: deliberately excludes '.', ':', '@', '/', '\', '=', '?', '&', '%', '#', ';', ',', quotes, etc.
+		// This immediately rejects IPv4/IPv6 addresses, FQDNs, URIs, email/user@host, host:port, and k=v pairs.
+		if unicode.IsLetter(r) || unicode.IsDigit(r) || r == ' ' || r == '-' || r == '_' || r == '(' || r == ')' || r == '[' || r == ']' {
+			continue
+		}
+		return fallback
+	}
+
+	// Reject hyphen/underscore-obfuscated IPv4 literals such as "192-0-2-55".
+	if aliasIPv4OctetsPattern.MatchString(s) {
+		return fallback
+	}
+
+	// Inspect individual tokens split by separators to catch sensitive words, account IDs, and opaque secret markers.
+	tokens := strings.FieldsFunc(s, func(r rune) bool {
+		return r == ' ' || r == '-' || r == '_' || r == '(' || r == ')' || r == '[' || r == ']'
+	})
+	if len(tokens) == 0 {
+		return fallback
+	}
+	upperWordRuns := 0
+	for _, tok := range tokens {
+		lower := strings.ToLower(tok)
+		if _, bad := aliasSensitiveTokens[lower]; bad {
+			return fallback
+		}
+		if isSuspiciousAliasToken(tok) {
+			return fallback
+		}
+		if isAllUpperASCII(tok) && len(tok) >= 3 {
+			upperWordRuns++
 		}
 	}
-	cleaned := strings.TrimSpace(b.String())
-	if cleaned == "" {
-		return fmt.Sprintf("node-%d", index)
+	// Multi-segment ALL_CAPS identifiers (e.g. "DEMO_TAG_A") are typically markers/keys rather than region labels.
+	if upperWordRuns >= 2 && strings.Contains(s, "_") {
+		return fallback
 	}
-	return cleaned
+
+	return s
+}
+
+func isSuspiciousAliasToken(tok string) bool {
+	if len(tok) == 0 {
+		return false
+	}
+	digits := 0
+	asciiLetters := 0
+	upperASCII := 0
+	hexChars := 0
+	for i := 0; i < len(tok); i++ {
+		c := tok[i]
+		switch {
+		case c >= '0' && c <= '9':
+			digits++
+			hexChars++
+		case c >= 'a' && c <= 'f':
+			asciiLetters++
+			hexChars++
+		case c >= 'A' && c <= 'F':
+			asciiLetters++
+			upperASCII++
+			hexChars++
+		case c >= 'g' && c <= 'z':
+			asciiLetters++
+		case c >= 'G' && c <= 'Z':
+			asciiLetters++
+			upperASCII++
+		}
+	}
+	// Long pure digit sequences (>= 5 digits: account/user/TG IDs, ports, phone numbers).
+	if digits >= 5 && digits == len(tok) {
+		return true
+	}
+	// Hexadecimal digests/IDs (>= 8 hex chars containing both digits and hex letters).
+	if hexChars == len(tok) && len(tok) >= 8 && digits > 0 && asciiLetters > 0 {
+		return true
+	}
+	// Mixed alphanumeric tokens (>= 8 ASCII chars with both letters and digits, e.g. "MARKER99", "acct12345").
+	if len(tok) >= 8 && digits > 0 && asciiLetters > 0 && digits+asciiLetters == len(tok) {
+		return true
+	}
+	// Long ALL-CAPS ASCII words (>= 6 chars, e.g. "CANARY", "SYNTHETIC", "MARKER") are rejected as potential tags/tokens.
+	if upperASCII == len(tok) && len(tok) >= 6 {
+		return true
+	}
+	return false
+}
+
+func isAllUpperASCII(tok string) bool {
+	if len(tok) == 0 {
+		return false
+	}
+	for i := 0; i < len(tok); i++ {
+		if tok[i] < 'A' || tok[i] > 'Z' {
+			return false
+		}
+	}
+	return true
 }
 
 // SanitizeSlotMetrics converts decoded Miaospeed matrices into strictly whitelisted PublicMetric items.

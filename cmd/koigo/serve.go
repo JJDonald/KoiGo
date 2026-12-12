@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/JJDonald/KoiGo/internal/access"
@@ -119,7 +120,8 @@ func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 
 	httpSrv := &http.Server{
 		Handler:           apiSrv,
-		ReadHeaderTimeout: 10 * time.Second,
+		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 
 	errCh := make(chan error, 1)
@@ -134,8 +136,14 @@ func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 
 	select {
 	case <-ctx.Done():
+		// R01: IMMEDIATELY prohibit new admissions/claims, cancel active units, and release SSE
+		// connections BEFORE printing the shutdown notice or waiting for HTTP drain!
+		sched.BeginShutdown()
+		apiSrv.BeginShutdown()
 		fmt.Fprintln(stderr, "[serve] shutting down gracefully...")
 	case err := <-errCh:
+		sched.BeginShutdown()
+		apiSrv.BeginShutdown()
 		if prober != nil {
 			prober.Stop()
 		}
@@ -147,14 +155,42 @@ func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		return exitOK
 	}
 
-	// Graceful shutdown order: stop accepting HTTP -> stop prober -> abort/flush scheduler -> close SQLite.
+	// Coordinated parallel shutdown under a shared deadline:
+	// HTTP listener/in-flight drain, prober stop, and scheduler worker flush/finalization run
+	// concurrently; SQLite is closed ONLY after all three have completed (no background DB writes).
 	shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	_ = httpSrv.Shutdown(shutCtx)
-	if prober != nil {
-		prober.Stop()
+
+	var (
+		httpErr  error
+		schedErr error
+		wg       sync.WaitGroup
+	)
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		httpErr = httpSrv.Shutdown(shutCtx)
+		if httpErr != nil {
+			_ = httpSrv.Close()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		if prober != nil {
+			prober.Stop()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		schedErr = sched.Shutdown(shutCtx)
+	}()
+	wg.Wait()
+
+	serveErr := <-errCh
+	closeErr := st.Close()
+	if httpErr != nil || schedErr != nil || serveErr != nil || closeErr != nil {
+		fmt.Fprintf(stderr, "serve: shutdown error (http=%v sched=%v serve=%v store=%v)\n", httpErr, schedErr, serveErr, closeErr)
+		return exitFailed
 	}
-	_ = sched.Shutdown(shutCtx)
-	<-errCh
 	return exitOK
 }

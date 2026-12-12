@@ -268,3 +268,230 @@ func TestHTTPSubStoreImportEndToEndIdempotencyNoSideEffectsAndZeroLeak(t *testin
 		}
 	}
 }
+
+// TestSensitiveDisplayNamesNeverPersistOrLeakAcrossSourcesR04 verifies R04 across inline & substore:
+// display names containing simulated account, secret marker, and RFC 5737 IP are converted to stable
+// opaque aliases BEFORE SQLite persistence, and never appear in GET detail, SSE events, DB, or WAL.
+func TestSensitiveDisplayNamesNeverPersistOrLeakAcrossSourcesR04(t *testing.T) {
+	const (
+		acctMarker = "acct_demo_9981"
+		uniqMarker = "CANARY_R04_7741"
+		docIP      = "192.0.2.55"
+		rawBadName = "demo " + acctMarker + " " + uniqMarker + " " + docIP
+	)
+
+	ssSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`proxies:
+  - name: "` + rawBadName + `"
+    type: trojan
+    server: n1.example.invalid
+    port: 443
+    password: synthetic-password
+  - name: "dup-safe"
+    type: trojan
+    server: n2.example.invalid
+    port: 443
+    password: synthetic-password
+  - name: "dup-safe"
+    type: ss
+    server: n3.example.invalid
+    port: 8388
+    cipher: aes-128-gcm
+    password: synthetic-password
+`))
+	}))
+	defer ssSrv.Close()
+
+	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+	wsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, raw, err := conn.ReadMessage()
+		if err != nil {
+			return
+		}
+		var req miaospeed.Request
+		_ = json.Unmarshal(raw, &req)
+		slots := make([]miaospeed.SlaveEntrySlot, 0, len(req.Nodes))
+		for i, n := range req.Nodes {
+			// Echo raw sensitive name + IP from backend ProxyInfo to ensure store NEVER writes backend raw name!
+			sl := miaospeed.SlaveEntrySlot{
+				ProxyInfo:      miaospeed.ProxyInfo{Name: n.Name, Address: docIP + ":443", Type: "Trojan"},
+				InvokeDuration: 20,
+				Matrices: []miaospeed.MatrixResponse{
+					{Type: miaospeed.MatrixRTTPing, Payload: `{"Value":19}`},
+					{Type: miaospeed.MatrixHTTPPing, Payload: `{"Value":41}`},
+				},
+			}
+			slots = append(slots, sl)
+			_ = conn.WriteJSON(map[string]any{
+				"ID":       "r-" + req.Basics.ID,
+				"Progress": map[string]any{"Index": i, "Queuing": 0, "Record": sl},
+			})
+		}
+		_ = conn.WriteJSON(map[string]any{
+			"ID":     "r-" + req.Basics.ID,
+			"Result": map[string]any{"Results": slots},
+		})
+	}))
+	defer wsSrv.Close()
+
+	dbPath := filepath.Join(t.TempDir(), "r04_e2e.db")
+	st, err := store.Open(context.Background(), dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("R04_E2E_ALICE", "r04-alice-tok")
+	auth, err := access.NewAuthorizer([]access.PrincipalConfig{{
+		ID:                       "alice",
+		Role:                     "user",
+		TokenEnv:                 "R04_E2E_ALICE",
+		AllowedBackends:          []string{"east"},
+		AllowedModes:             []string{"ping"},
+		MaxConcurrency:           2,
+		MaxQueueDepth:            10,
+		MaxNodesPerTask:          10,
+		DailyNodeUnitLimit:       100,
+		AllowedSubStoreResources: []string{"leaktest"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	broker := events.NewBroker(32)
+	tracker := health.NewTracker(3, 2)
+	sched, err := scheduler.New(st, broker, tracker, 2, []scheduler.BackendSpec{{
+		ID: "east", Name: "East", AdminEnabled: true, AllowedModes: []string{"ping"},
+		APIVersion: miaospeed.APIV1, Invoker: "1", MaxConcurrency: 1,
+		Endpoint: miaospeed.EndpointConfig{Address: "ws" + strings.TrimPrefix(wsSrv.URL, "http"), Token: "be-tok"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sched.Start()
+
+	imp, err := importer.New(importer.Options{
+		Subscription: config.SubscriptionImportConfig{
+			Enabled:                   false,
+			AllowedNodeDomainSuffixes: []string{"example.invalid"},
+		},
+		SubStore: config.SubStoreConfig{
+			Enabled: true,
+			BaseURL: ssSrv.URL,
+			Timeout: "2s",
+			Resources: []config.SubStoreResourceConfig{
+				{ID: "leaktest", Path: "/sub", AllowedPrincipals: []string{"alice"}},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpSrv := httptest.NewServer(api.NewServer(api.Options{
+		Store:      st,
+		Authorizer: auth,
+		Scheduler:  sched,
+		Broker:     broker,
+		HMACSecret: []byte("r04-e2e-hmac-secret-at-least-16"),
+		Importer:   imp,
+	}))
+	defer httpSrv.Close()
+
+	submitAndCheck := func(idem, body string, wantSlots int) {
+		req, _ := http.NewRequest(http.MethodPost, httpSrv.URL+"/v1/tasks", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer r04-alice-tok")
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Idempotency-Key", idem)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != 202 {
+			t.Fatalf("%s expected 202, got %d body=%s", idem, resp.StatusCode, string(b))
+		}
+		var br store.TaskBrief
+		_ = json.Unmarshal(b, &br)
+
+		var detailBytes []byte
+		var snap store.TaskSnapshot
+		deadline := time.Now().Add(4 * time.Second)
+		for time.Now().Before(deadline) {
+			r, _ := http.NewRequest(http.MethodGet, httpSrv.URL+"/v1/tasks/"+br.ID, nil)
+			r.Header.Set("Authorization", "Bearer r04-alice-tok")
+			res, err := http.DefaultClient.Do(r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			detailBytes, _ = io.ReadAll(res.Body)
+			_ = res.Body.Close()
+			_ = json.Unmarshal(detailBytes, &snap)
+			if snap.Status.IsTerminal() {
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		if snap.Status != store.TaskSucceeded || len(snap.Units[0].Slots) != wantSlots {
+			t.Fatalf("%s unexpected final snapshot: %s", idem, string(detailBytes))
+		}
+		if snap.Units[0].Slots[0].Name != "node-0" {
+			t.Fatalf("%s slot 0 sensitive name was not sanitized to node-0: got %q", idem, snap.Units[0].Slots[0].Name)
+		}
+		for _, secret := range []string{acctMarker, uniqMarker, docIP} {
+			if bytes.Contains(detailBytes, []byte(secret)) {
+				t.Fatalf("%s GET detail leaked %q: %s", idem, secret, string(detailBytes))
+			}
+		}
+
+		// Replay SSE events from seq 0 and verify zero leaks in SSE stream too.
+		evReq, _ := http.NewRequest(http.MethodGet, httpSrv.URL+"/v1/tasks/"+br.ID+"/events", nil)
+		evReq.Header.Set("Authorization", "Bearer r04-alice-tok")
+		evResp, err := http.DefaultClient.Do(evReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sseBytes, _ := io.ReadAll(evResp.Body)
+		_ = evResp.Body.Close()
+		for _, secret := range []string{acctMarker, uniqMarker, docIP} {
+			if bytes.Contains(sseBytes, []byte(secret)) {
+				t.Fatalf("%s SSE stream leaked %q: %s", idem, secret, string(sseBytes))
+			}
+		}
+	}
+
+	// Inline source with sensitive name
+	inlineBody := `{"backend_ids":["east"],"mode":"ping","source":{"kind":"inline","nodes":[{"name":"` + rawBadName + `","payload":"name: safe\ntype: trojan\nserver: n1.example.invalid\nport: 443\n"}]}}`
+	submitAndCheck("r04-inline", inlineBody, 1)
+
+	// Sub-Store source with sensitive name + duplicate safe names preserved by index
+	submitAndCheck("r04-substore", `{"backend_ids":["east"],"mode":"ping","source":{"kind":"substore","resource_id":"leaktest"}}`, 3)
+
+	// Inspect raw SQLite DB and WAL bytes BEFORE closing (while WAL has uncommitted/active frames!) AND after closing!
+	for _, p := range []string{dbPath, dbPath + "-wal"} {
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		for _, secret := range []string{acctMarker, uniqMarker, docIP} {
+			if bytes.Contains(raw, []byte(secret)) {
+				t.Fatalf("active SQLite file %s leaked %q!", p, secret)
+			}
+		}
+	}
+	_ = sched.Shutdown(context.Background())
+	_ = st.Close()
+	for _, p := range []string{dbPath, dbPath + "-wal"} {
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		for _, secret := range []string{acctMarker, uniqMarker, docIP} {
+			if bytes.Contains(raw, []byte(secret)) {
+				t.Fatalf("closed SQLite file %s leaked %q!", p, secret)
+			}
+		}
+	}
+}
