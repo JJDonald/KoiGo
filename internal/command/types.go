@@ -245,12 +245,18 @@ type PreviewFullIP struct {
 }
 
 // PreviewQuota reports quota status; before M10 Prepare fetches nodes, counts/costs are explicitly unknown (nil), NEVER 0.
+// On historical replay, NodeUnits/WorkUnits carry original planned cost, Settled* carry settled cost from SQLite quota_units,
+// and ReplayAdded* explicitly report 0/0.
 type PreviewQuota struct {
-	Status     string   `json:"status"` // unknown_before_prepare | not_applicable
-	NodeCount  *int     `json:"node_count"`
-	NodeUnits  *int     `json:"node_units"`
-	WorkUnits  *int64   `json:"work_units"`
-	Conditions []string `json:"conditions,omitempty"`
+	Status               string   `json:"status"` // unknown_before_prepare | estimated_ready | replayed_committed | not_applicable
+	NodeCount            *int     `json:"node_count"`
+	NodeUnits            *int     `json:"node_units"`
+	WorkUnits            *int64   `json:"work_units"`
+	SettledNodeUnits     *int     `json:"settled_node_units,omitempty"`
+	SettledWorkUnits     *int64   `json:"settled_work_units,omitempty"`
+	ReplayAddedNodeUnits *int     `json:"replay_added_node_units,omitempty"`
+	ReplayAddedWorkUnits *int64   `json:"replay_added_work_units,omitempty"`
+	Conditions           []string `json:"conditions,omitempty"`
 }
 
 // PreviewConversion summarizes the controlled external subconverter decision without echoing URLs.
@@ -382,6 +388,10 @@ func clonePlanPreview(src PlanPreview) PlanPreview {
 	cp.Quota.NodeCount = cloneIntPtr(src.Quota.NodeCount)
 	cp.Quota.NodeUnits = cloneIntPtr(src.Quota.NodeUnits)
 	cp.Quota.WorkUnits = cloneInt64Ptr(src.Quota.WorkUnits)
+	cp.Quota.SettledNodeUnits = cloneIntPtr(src.Quota.SettledNodeUnits)
+	cp.Quota.SettledWorkUnits = cloneInt64Ptr(src.Quota.SettledWorkUnits)
+	cp.Quota.ReplayAddedNodeUnits = cloneIntPtr(src.Quota.ReplayAddedNodeUnits)
+	cp.Quota.ReplayAddedWorkUnits = cloneInt64Ptr(src.Quota.ReplayAddedWorkUnits)
 	cp.Quota.Conditions = append([]string{}, src.Quota.Conditions...)
 	cp.Capabilities.ParseReasons = append([]string{}, src.Capabilities.ParseReasons...)
 	cp.Capabilities.PreviewReasons = append([]string{}, src.Capabilities.PreviewReasons...)

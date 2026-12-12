@@ -602,15 +602,15 @@ func (r *Resolver) checkPreFetchIdempotency(
 		return nil
 	}
 
-	// Already committed! Return a ready replayed plan immediately with ZERO external I/O!
-	pv := clonePlanPreview(plan.preview)
-	pv.Status = StatusReady
-	pv.Diagnostics = append(pv.Diagnostics, Diagnostic{
-		Code:     "idempotency_replay_before_fetch",
-		Severity: "info",
-		Scope:    "idempotency",
-		Message:  "命中本人已提交的同语义幂等请求，直接复用原任务且未发起外部读取",
-	})
+	// Already committed! Recover verifiable historical planned & settled costs from SQLite
+	// (ZERO external I/O, ZERO re-dispatch, NEVER masquerading current candidate params as historical!).
+	costSum, cErr := st.GetTaskCostSummary(ctx, ownerID, brief.ID)
+	if cErr != nil {
+		return r.rejectPrepared(plan, StatusBlocked, "idempotency_lookup_error", "blocker", "idempotency",
+			"已命中历史幂等记录但无法读取持久化成本摘要，已拒绝且未发起外部读取")
+	}
+
+	pv := buildHistoricalReplayPreview(plan.preview, r.catalog, costSum)
 	var privRuleID, privRuleName, privRuleURL string
 	if liveRule != nil {
 		privRuleID = liveRule.ID
@@ -639,7 +639,7 @@ func (r *Resolver) checkPreFetchIdempotency(
 			template:            plan.private.template,
 			ownedRule:           liveRule,
 			principal:           subj.Principal,
-			dispatchMode:        pv.Backends.DispatchMode,
+			dispatchMode:        HistoricalUnavailable,
 			intentSpec:          intentSpec,
 			replayedTask:        &briefCopy,
 			replayedIdemHash:    idemHash,

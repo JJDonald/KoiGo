@@ -224,6 +224,37 @@ type QuotaDaily struct {
 	WorkUsed      int
 }
 
+// TaskQuotaUnitRecord captures one persisted unit's identity, status, and quota_units accounting row.
+type TaskQuotaUnitRecord struct {
+	UnitID     string
+	BackendID  string
+	Ordinal    int
+	UnitStatus TaskStatus
+	NodeCost   int
+	WorkCost   int
+	QuotaState string // reserved | used | released
+}
+
+// TaskCostSummary is the owner-scoped persisted planned/settled/reserved/released cost and
+// verifiable non-sensitive task metadata recovered strictly from SQLite (tasks + units + quota_units).
+type TaskCostSummary struct {
+	TaskID            string
+	OwnerID           string
+	Mode              string
+	Status            TaskStatus
+	NodeCount         int
+	SourceKind        string
+	PlannedNodeUnits  int
+	PlannedWorkUnits  int
+	SettledNodeUnits  int
+	SettledWorkUnits  int
+	ReservedNodeUnits int
+	ReservedWorkUnits int
+	ReleasedNodeUnits int
+	ReleasedWorkUnits int
+	Units             []TaskQuotaUnitRecord
+}
+
 // PublicTaskOptions holds safe non-secret request options persisted on tasks.public_options_json.
 type PublicTaskOptions struct {
 	BackendIDs       []string `json:"backend_ids"`

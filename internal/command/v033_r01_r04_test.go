@@ -11,9 +11,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gorilla/websocket"
+
 	"github.com/JJDonald/KoiGo/internal/access"
 	"github.com/JJDonald/KoiGo/internal/config"
+	"github.com/JJDonald/KoiGo/internal/events"
+	"github.com/JJDonald/KoiGo/internal/health"
 	"github.com/JJDonald/KoiGo/internal/importer"
+	"github.com/JJDonald/KoiGo/internal/miaospeed"
+	"github.com/JJDonald/KoiGo/internal/scheduler"
 	"github.com/JJDonald/KoiGo/internal/store"
 )
 
@@ -691,5 +697,428 @@ proxies:
 				}
 			}
 		})
+	}
+}
+
+// TestV033_R2_R02Residual_BackendEndpointAndSecurityDriftInvalidatesPlan reproduces Astra Round-2 R02 residual:
+// Even when backend ID, APIVersion, DNS, download URLs, and AdmitPolicy stay identical, changing ONLY
+// Endpoint.Address (or Path, TLS, Proxy, Invoker, or Token) MUST invalidate the compiled plan with
+// ErrPlanStale — zero dials on original A, new A, and B, zero tasks, zero added quota, zero secret leaks.
+func TestV033_R2_R02Residual_BackendEndpointAndSecurityDriftInvalidatesPlan(t *testing.T) {
+	ctx := context.Background()
+	h := newM11Harness(t, "pipeline", 3, 3, standardSuccessBehavior, standardSuccessBehavior, standardSuccessBehavior, nil)
+	actorA := dmActor(m09UserAUID)
+	docYAML := threeSampleNodesYAML()
+
+	// Spin up an additional loopback backend representing a relocated destination for alias "beA".
+	beANew := startLoopbackMiaospeed(t, "beA-new", "tok-a", miaospeed.APIV1, standardSuccessBehavior)
+
+	admitPol := AdmitPolicy{
+		ApprovedPingURLs:     []string{"https://ping.example.invalid/generate_204"},
+		ApprovedSTUNURLs:     []string{"stun://stun.example.invalid:3478"},
+		ApprovedDownloadURLs: []string{"https://dl.example.invalid/from-speedfiles.bin", "https://dl.example.invalid/beA-fixed.bin", "https://dl.example.invalid/beB-default.bin"},
+		AllowDynamicAll:      true,
+		DefaultPingURL:       "https://ping.example.invalid/generate_204",
+		DefaultDownloadURL:   "https://dl.example.invalid/beB-default.bin",
+	}
+	idemSec := []byte("0123456789abcdef0123456789abcdef")
+
+	baseSpecA := func() scheduler.BackendSpec {
+		return scheduler.BackendSpec{
+			ID:                   "beA",
+			Name:                 "Backend A (API v1)",
+			AdminEnabled:         true,
+			AllowedModes:         []string{"ping", "speed"},
+			APIVersion:           miaospeed.APIV1,
+			Invoker:              "100001",
+			Endpoint:             miaospeed.EndpointConfig{Address: h.beA.wsAddr, Path: "/ws", Token: "tok-a", TLS: false},
+			MaxConcurrency:       1,
+			PingAddress:          "https://ping.example.invalid/generate_204",
+			PingAverageOver:      3,
+			STUNURL:              "stun://stun.example.invalid:3478",
+			DownloadURL:          "https://dl.example.invalid/beA-fixed.bin",
+			HasFixedDownloadURL:  true,
+			DNSServers:           []string{"1.1.1.1:53"},
+			SupportsUDP:          true,
+			MaxDownloadDurationS: 30,
+			MaxDownloadThreads:   8,
+			TaskRetry:            2,
+			TaskTimeoutMs:        4500,
+		}
+	}
+	baseSpecB := func() scheduler.BackendSpec {
+		return scheduler.BackendSpec{
+			ID:                   "beB",
+			Name:                 "Backend B (API v2)",
+			AdminEnabled:         true,
+			AllowedModes:         []string{"ping", "speed"},
+			APIVersion:           miaospeed.APIV2,
+			Invoker:              "100001",
+			Endpoint:             miaospeed.EndpointConfig{Address: h.beB.wsAddr, Path: "/ws", Token: "tok-b", TLS: false},
+			MaxConcurrency:       1,
+			PingAddress:          "https://ping.example.invalid/generate_204",
+			PingAverageOver:      3,
+			STUNURL:              "stun://stun.example.invalid:3478",
+			DownloadURL:          "https://dl.example.invalid/beB-default.bin",
+			HasFixedDownloadURL:  false,
+			DNSServers:           []string{"8.8.8.8:53", "8.8.4.4:53"},
+			SupportsUDP:          true,
+			MaxDownloadDurationS: 30,
+			MaxDownloadThreads:   8,
+			TaskRetry:            2,
+			TaskTimeoutMs:        4500,
+		}
+	}
+
+	// Prepare plan compiled against Registry 1 (h.sched pointing beA -> h.beA).
+	pp := prepareDocPlan(t, h, actorA, "/speed_ab ×", docYAML)
+	utcDay := time.Now().UTC().Format("2006-01-02")
+
+	driftCases := []struct {
+		name   string
+		mutate func(*scheduler.BackendSpec)
+	}{
+		{
+			name: "only_endpoint_address_changed",
+			mutate: func(s *scheduler.BackendSpec) {
+				s.Endpoint.Address = beANew.wsAddr
+			},
+		},
+		{
+			name: "only_endpoint_path_changed",
+			mutate: func(s *scheduler.BackendSpec) {
+				s.Endpoint.Path = "/relocated/ws"
+			},
+		},
+		{
+			name: "only_tls_config_changed",
+			mutate: func(s *scheduler.BackendSpec) {
+				s.Endpoint.TLS = true
+				s.Endpoint.ServerName = "other.example.invalid"
+			},
+		},
+		{
+			name: "only_http_proxy_changed",
+			mutate: func(s *scheduler.BackendSpec) {
+				s.Endpoint.HTTPProxy = "http://proxyuser:PROXY_SECRET_999@127.0.0.1:8888"
+			},
+		},
+		{
+			name: "only_invoker_changed",
+			mutate: func(s *scheduler.BackendSpec) {
+				s.Invoker = "999999"
+			},
+		},
+		{
+			name: "only_token_changed",
+			mutate: func(s *scheduler.BackendSpec) {
+				s.Endpoint.Token = "tok-a-rotated-SECRET"
+			},
+		},
+		{
+			name: "only_dns_changed_control",
+			mutate: func(s *scheduler.BackendSpec) {
+				s.DNSServers = []string{"9.9.9.9:53"}
+			},
+		},
+	}
+
+	for _, tc := range driftCases {
+		t.Run(tc.name, func(t *testing.T) {
+			specA := baseSpecA()
+			tc.mutate(&specA)
+			sched2, err := scheduler.New(h.st, events.NewBroker(16), health.NewTracker(3, 2), 3, []scheduler.BackendSpec{specA, baseSpecB()})
+			if err != nil {
+				t.Fatalf("scheduler.New(%s): %v", tc.name, err)
+			}
+			sched2.Start()
+			defer func() {
+				shCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				_ = sched2.Shutdown(shCtx)
+			}()
+
+			admitter2, err := NewAdmitter(h.catalog, h.tgAuth, h.keys, sched2, h.st, idemSec, admitPol)
+			if err != nil {
+				t.Fatal(err)
+			}
+			res, err := admitter2.Admit(ctx, AdmitPlanInput{
+				Prepared:       pp,
+				Actor:          actorA,
+				IdempotencyKey: "r2-r02-drift-" + tc.name,
+			})
+			if !errors.Is(err, ErrPlanStale) {
+				t.Fatalf("%s: MUST return ErrPlanStale, got res=%+v err=%v", tc.name, res, err)
+			}
+			if !hasDiagCode(res.Diagnostics, "plan_stale_backend_config_changed") {
+				t.Fatalf("%s: expected plan_stale_backend_config_changed diag, got %+v", tc.name, res.Diagnostics)
+			}
+			for _, d := range res.Diagnostics {
+				for _, leak := range []string{beANew.wsAddr, "PROXY_SECRET_999", "tok-a-rotated-SECRET", "other.example.invalid"} {
+					if strings.Contains(d.Message, leak) {
+						t.Fatalf("%s: diagnostic leaked sensitive endpoint/secret %q: %+v", tc.name, leak, d)
+					}
+				}
+			}
+			if h.beA.dialCount() != 0 || beANew.dialCount() != 0 || h.beB.dialCount() != 0 {
+				t.Fatalf("%s: stale plan must produce ZERO dials everywhere: origA=%d newA=%d B=%d",
+					tc.name, h.beA.dialCount(), beANew.dialCount(), h.beB.dialCount())
+			}
+			qd, err := h.st.GetQuotaDaily(ctx, pp.Preview().OwnerID, utcDay)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if qd.NodesUsed != 0 || qd.NodesReserved != 0 || qd.WorkUsed != 0 || qd.WorkReserved != 0 {
+				t.Fatalf("%s: stale plan must reserve/use 0 quota, got %+v", tc.name, qd)
+			}
+		})
+	}
+
+	// Control: unchanged Registry 1 succeeds normally (6/54), AND replaying that already-committed task
+	// even on a relocated Registry 2 still returns the original task without dialing beANew!
+	const okKey = "r2-r02-unchanged-ok-01"
+	okRes, err := h.admitter.Admit(ctx, AdmitPlanInput{Prepared: pp, Actor: actorA, IdempotencyKey: okKey})
+	if err != nil || okRes.TotalNodeUnits != 6 || okRes.TotalWorkUnits != 54 {
+		t.Fatalf("unchanged registry Admit failed: res=%+v err=%v", okRes, err)
+	}
+	snap := waitForTaskTerminal(t, h.st, pp.Preview().OwnerID, okRes.Task.ID, 5*time.Second)
+	if snap.Status != store.TaskSucceeded {
+		t.Fatalf("unchanged task failed: %+v", snap)
+	}
+	specAReloc := baseSpecA()
+	specAReloc.Endpoint.Address = beANew.wsAddr
+	schedReloc, err := scheduler.New(h.st, events.NewBroker(16), health.NewTracker(3, 2), 3, []scheduler.BackendSpec{specAReloc, baseSpecB()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	admitterReloc, err := NewAdmitter(h.catalog, h.tgAuth, h.keys, schedReloc, h.st, h.admitter.idemSecret, admitPol)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replayRes, err := admitterReloc.Admit(ctx, AdmitPlanInput{Prepared: pp, Actor: actorA, IdempotencyKey: okKey})
+	if err != nil || !replayRes.Replayed || replayRes.Task.ID != okRes.Task.ID || beANew.dialCount() != 0 {
+		t.Fatalf("committed replay should succeed without dialing relocated endpoint: res=%+v err=%v newADials=%d", replayRes, err, beANew.dialCount())
+	}
+}
+
+// TestV033_R2_R03Residual_CrossSnapshotReplayRecoversPersistedCostsAndHonestSummary reproduces Astra Round-2 R03 residual:
+// Compares all 3 paths for the exact same private-rule `/speed_ab probe` task (6 node units / 54 work units):
+//  1. Initial execution -> 6/54, 2 UnitPlans, fixed URL on beA, effective DNS 2/3.
+//  2. Snapshot retained, beB disabled, replay -> 6/54, settled 6/54, replay_added 0/0, 2 UnitPlans, 0 dials.
+//  3. Snapshot cleared via ClearSensitive(), re-run Resolve -> Admitter.Prepare -> Admit ->
+//     MUST report consistent 6/54 planned, 6/54 settled, 0/0 replay_added, 2 historical UnitPlans (3/24 + 3/30),
+//     Preview.Quota.Status == "replayed_committed" (NOT "unknown_before_prepare"), unpersisted download/DNS
+//     explicitly marked HistoricalUnavailable (NEVER masquerading candidate speed_files_pool or DNS 1/2),
+//     0 extra HTTP GETs, 0 extra dials, and unchanged SQLite quota_daily!
+//
+// Also verifies partial settlement separation (beA used 3/24, beB released 3/30 -> planned 6/54, settled 3/24, replay_added 0/0).
+func TestV033_R2_R03Residual_CrossSnapshotReplayRecoversPersistedCostsAndHonestSummary(t *testing.T) {
+	ctx := context.Background()
+	h := newM11Harness(t, "pipeline", 3, 3, standardSuccessBehavior, standardSuccessBehavior, standardSuccessBehavior, func(pol *access.TelegramPolicy) {
+		pol.AllowSubscriptionImport = true
+	})
+	actorA := dmActor(m09UserAUID)
+
+	fiveNodes := []byte(`dns:
+  nameserver:
+    - "9.9.9.9"
+proxies:
+  - name: "HK Alpha 1"
+    type: ss
+    server: 1.1.1.1
+    port: 443
+    cipher: aes-128-gcm
+    password: "SYNTH_R2_PASS_1"
+  - name: "HK Relay 1"
+    type: ss
+    server: 1.0.0.1
+    port: 443
+    cipher: aes-128-gcm
+    password: "SYNTH_R2_PASS_2"
+  - name: "HK Alpha 2"
+    type: ss
+    server: 8.8.8.8
+    port: 443
+    cipher: aes-128-gcm
+    password: "SYNTH_R2_PASS_3"
+  - name: "JP Direct"
+    type: ss
+    server: 8.8.4.4
+    port: 443
+    cipher: aes-128-gcm
+    password: "SYNTH_R2_PASS_4"
+  - name: "HK Beta"
+    type: ss
+    server: 9.9.9.9
+    port: 443
+    cipher: aes-128-gcm
+    password: "SYNTH_R2_PASS_5"
+`)
+
+	var srvHits atomic.Int64
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srvHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(fiveNodes)
+	}))
+	defer srv.Close()
+
+	impSvc, err := importer.New(importer.Options{
+		Subscription: config.SubscriptionImportConfig{
+			AllowedNodeDomainSuffixes: []string{"example.invalid"},
+			MaxNodes:                  100,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader := &countableLoopbackReader{
+		svc:             impSvc,
+		httpClient:      srv.Client(),
+		routeHostToBase: map[string]string{"sub.example.invalid": srv.URL},
+	}
+
+	const key1 = "r2-r03-speed-priv-01"
+	const cmd1 = "/speed_ab probe HK Relay"
+
+	// --- Path 1: Initial execution ---
+	rp1 := h.resolver.Resolve(ctx, ResolveInput{Actor: actorA, RawText: cmd1})
+	if rp1.Status() != StatusCandidateReady {
+		t.Fatalf("Resolve path 1 failed: %+v", rp1.Preview())
+	}
+	pp1 := h.admitter.Prepare(ctx, h.resolver, PrepareInput{
+		Plan:           rp1,
+		Actor:          actorA,
+		Reader:         reader,
+		IdempotencyKey: key1,
+	})
+	if pp1.Status() != StatusReady || pp1.IsReplayed() || srvHits.Load() != 1 {
+		t.Fatalf("Path 1 Prepare mismatch: status=%s replayed=%v hits=%d", pp1.Status(), pp1.IsReplayed(), srvHits.Load())
+	}
+	admit1, err := h.admitter.Admit(ctx, AdmitPlanInput{Prepared: pp1, Actor: actorA, IdempotencyKey: key1})
+	if err != nil || admit1.Replayed || admit1.TotalNodeUnits != 6 || admit1.TotalWorkUnits != 54 || len(admit1.UnitPlans) != 2 {
+		t.Fatalf("Path 1 Admit mismatch: res=%+v err=%v", admit1, err)
+	}
+	snap1 := waitForTaskTerminal(t, h.st, pp1.Preview().OwnerID, admit1.Task.ID, 5*time.Second)
+	if snap1.Status != store.TaskSucceeded {
+		t.Fatalf("Path 1 task failed: %+v", snap1)
+	}
+	dialsA1, dialsB1 := h.beA.dialCount(), h.beB.dialCount()
+
+	// --- Path 2: Snapshot retained, beB disabled, replay ---
+	h.tracker.SetAdminEnabled("beB", false)
+	admit2, err := h.admitter.Admit(ctx, AdmitPlanInput{Prepared: pp1, Actor: actorA, IdempotencyKey: key1})
+	if err != nil || !admit2.Replayed || admit2.Task.ID != admit1.Task.ID {
+		t.Fatalf("Path 2 replay failed: res=%+v err=%v", admit2, err)
+	}
+	if admit2.TotalNodeUnits != 6 || admit2.TotalWorkUnits != 54 || len(admit2.UnitPlans) != 2 ||
+		admit2.SettledNodeUnits == nil || *admit2.SettledNodeUnits != 6 ||
+		admit2.SettledWorkUnits == nil || *admit2.SettledWorkUnits != 54 ||
+		admit2.ReplayAddedNodeUnits == nil || *admit2.ReplayAddedNodeUnits != 0 ||
+		admit2.ReplayAddedWorkUnits == nil || *admit2.ReplayAddedWorkUnits != 0 {
+		t.Fatalf("Path 2 replay cost/summary mismatch: %+v", admit2)
+	}
+	if admit2.UnitPlans[0].DownloadTargetKind != "backend_fixed_url" || admit2.UnitPlans[0].HistoricalSummaryOnly {
+		t.Fatalf("Path 2 in-memory replay should retain compiled unit plan: %+v", admit2.UnitPlans[0])
+	}
+
+	// --- Path 3: Restore beB, clear snapshot, re-run Resolve -> Admitter.Prepare -> Admit ---
+	h.tracker.SetAdminEnabled("beB", true)
+	pp1.ClearSensitive()
+
+	rp3 := h.resolver.Resolve(ctx, ResolveInput{Actor: actorA, RawText: cmd1})
+	if rp3.Status() != StatusCandidateReady {
+		t.Fatalf("Resolve path 3 failed: %+v", rp3.Preview())
+	}
+	pp3 := h.admitter.Prepare(ctx, h.resolver, PrepareInput{
+		Plan:           rp3,
+		Actor:          actorA,
+		Reader:         reader,
+		IdempotencyKey: key1,
+	})
+	if pp3.Status() != StatusReady || !pp3.IsReplayed() {
+		t.Fatalf("Path 3 Prepare must recognize historical replay before fetch: status=%s replayed=%v", pp3.Status(), pp3.IsReplayed())
+	}
+	if srvHits.Load() != 1 {
+		t.Fatalf("Path 3 MUST NOT re-fetch subscription: hits=%d", srvHits.Load())
+	}
+
+	// Inspect pp3.Preview() BEFORE Admit!
+	pv3 := pp3.Preview()
+	if pv3.Quota.Status != "replayed_committed" ||
+		pv3.Quota.NodeCount == nil || *pv3.Quota.NodeCount != 3 ||
+		pv3.Quota.NodeUnits == nil || *pv3.Quota.NodeUnits != 6 ||
+		pv3.Quota.WorkUnits == nil || *pv3.Quota.WorkUnits != 54 ||
+		pv3.Quota.SettledNodeUnits == nil || *pv3.Quota.SettledNodeUnits != 6 ||
+		pv3.Quota.SettledWorkUnits == nil || *pv3.Quota.SettledWorkUnits != 54 ||
+		pv3.Quota.ReplayAddedNodeUnits == nil || *pv3.Quota.ReplayAddedNodeUnits != 0 ||
+		pv3.Quota.ReplayAddedWorkUnits == nil || *pv3.Quota.ReplayAddedWorkUnits != 0 {
+		t.Fatalf("Path 3 Prepare Preview quota MUST recover exact 6/54 planned, 6/54 settled, 0/0 added: %+v", pv3.Quota)
+	}
+	if len(pv3.Backends.Selected) != 2 || len(pv3.UnitPlans) != 2 {
+		t.Fatalf("Path 3 Preview must carry 2 historical backends & UnitPlans: sel=%d up=%d", len(pv3.Backends.Selected), len(pv3.UnitPlans))
+	}
+	for i, pb := range pv3.Backends.Selected {
+		if pb.DownloadTargetKind != HistoricalUnavailable || pb.DNSSource != HistoricalUnavailable || pb.DNSCount != 0 || pb.ConfiguredDNSCount != 0 {
+			t.Fatalf("Path 3 Preview backend[%d] MUST mark unpersisted download/DNS unavailable (never masquerade candidate): %+v", i, pb)
+		}
+	}
+
+	admit3, err := h.admitter.Admit(ctx, AdmitPlanInput{Prepared: pp3, Actor: actorA, IdempotencyKey: key1})
+	if err != nil || !admit3.Replayed || admit3.Task.ID != admit1.Task.ID {
+		t.Fatalf("Path 3 Admit failed: res=%+v err=%v", admit3, err)
+	}
+	if admit3.TotalNodeUnits != 6 || admit3.TotalWorkUnits != 54 ||
+		admit3.SettledNodeUnits == nil || *admit3.SettledNodeUnits != 6 ||
+		admit3.SettledWorkUnits == nil || *admit3.SettledWorkUnits != 54 ||
+		admit3.ReplayAddedNodeUnits == nil || *admit3.ReplayAddedNodeUnits != 0 ||
+		admit3.ReplayAddedWorkUnits == nil || *admit3.ReplayAddedWorkUnits != 0 {
+		t.Fatalf("Path 3 Admit MUST match Path 1 & 2 exact 6/54 cost with 0/0 replay added: %+v", admit3)
+	}
+	if len(admit3.UnitPlans) != 2 ||
+		admit3.UnitPlans[0].BackendAlias != "beA" || admit3.UnitPlans[0].NodeCost != 3 || admit3.UnitPlans[0].WorkCost != 24 || !admit3.UnitPlans[0].HistoricalSummaryOnly || admit3.UnitPlans[0].DownloadTargetKind != HistoricalUnavailable ||
+		admit3.UnitPlans[1].BackendAlias != "beB" || admit3.UnitPlans[1].NodeCost != 3 || admit3.UnitPlans[1].WorkCost != 30 || !admit3.UnitPlans[1].HistoricalSummaryOnly || admit3.UnitPlans[1].DownloadTargetKind != HistoricalUnavailable {
+		t.Fatalf("Path 3 Admit UnitPlans must recover persisted 3/24 + 3/30 with honest unavailable markers: %+v", admit3.UnitPlans)
+	}
+	if h.beA.dialCount() != dialsA1 || h.beB.dialCount() != dialsB1 || srvHits.Load() != 1 {
+		t.Fatalf("Path 3 must perform 0 new dials and 0 new GETs: A=%d->%d B=%d->%d hits=%d",
+			dialsA1, h.beA.dialCount(), dialsB1, h.beB.dialCount(), srvHits.Load())
+	}
+	utcDay := time.Now().UTC().Format("2006-01-02")
+	qd, err := h.st.GetQuotaDaily(ctx, pv3.OwnerID, utcDay)
+	if err != nil || qd.NodesUsed != 6 || qd.NodesReserved != 0 || qd.WorkUsed != 54 || qd.WorkReserved != 0 {
+		t.Fatalf("SQLite quota_daily must remain exactly 6/54 with 0 reserved: %+v err=%v", qd, err)
+	}
+
+	// --- Bonus: Partial settlement distinction (beA used 3/24, beB disabled before Claim -> released 3/30) ---
+	const keyPart = "r2-r03-partial-settle-01"
+	h.beA.setBehavior(func(conn *websocket.Conn, _ []byte, reqObj map[string]any, _ int) {
+		h.tracker.SetAdminEnabled("beB", false)
+		standardSuccessBehavior(conn, nil, reqObj, 0)
+	})
+	rpPart := h.resolver.Resolve(ctx, ResolveInput{Actor: actorA, RawText: cmd1})
+	ppPart := h.admitter.Prepare(ctx, h.resolver, PrepareInput{Plan: rpPart, Actor: actorA, Reader: reader, IdempotencyKey: keyPart})
+	admitPart, err := h.admitter.Admit(ctx, AdmitPlanInput{Prepared: ppPart, Actor: actorA, IdempotencyKey: keyPart})
+	if err != nil {
+		t.Fatalf("partial task Admit failed: %v", err)
+	}
+	snapPart := waitForTaskTerminal(t, h.st, ppPart.Preview().OwnerID, admitPart.Task.ID, 5*time.Second)
+	if snapPart.Status != store.TaskPartial {
+		t.Fatalf("expected partial task, got %+v", snapPart)
+	}
+	ppPart.ClearSensitive()
+	h.tracker.SetAdminEnabled("beB", true)
+
+	rpPartRetry := h.resolver.Resolve(ctx, ResolveInput{Actor: actorA, RawText: cmd1})
+	ppPartRetry := h.admitter.Prepare(ctx, h.resolver, PrepareInput{Plan: rpPartRetry, Actor: actorA, Reader: reader, IdempotencyKey: keyPart})
+	admitPartReplay, err := h.admitter.Admit(ctx, AdmitPlanInput{Prepared: ppPartRetry, Actor: actorA, IdempotencyKey: keyPart})
+	if err != nil || !admitPartReplay.Replayed {
+		t.Fatalf("partial task cross-snapshot replay failed: res=%+v err=%v", admitPartReplay, err)
+	}
+	if admitPartReplay.TotalNodeUnits != 6 || admitPartReplay.TotalWorkUnits != 54 ||
+		*admitPartReplay.SettledNodeUnits != 3 || *admitPartReplay.SettledWorkUnits != 24 ||
+		*admitPartReplay.ReplayAddedNodeUnits != 0 || *admitPartReplay.ReplayAddedWorkUnits != 0 ||
+		admitPartReplay.UnitPlans[0].QuotaState != "used" || admitPartReplay.UnitPlans[1].QuotaState != "released" {
+		t.Fatalf("partial settlement replay MUST distinguish planned 6/54 vs settled 3/24 vs replay_added 0/0: %+v", admitPartReplay)
 	}
 }

@@ -53,39 +53,45 @@ func cloneAdmitPolicy(p AdmitPolicy) AdmitPolicy {
 	return cp
 }
 
+// HistoricalUnavailable explicitly labels unpersisted runtime execution details on a cross-snapshot
+// historical replay so current candidate config values NEVER masquerade as historical execution values (R03).
+const HistoricalUnavailable = "unavailable_historical_replay"
+
 // UnitPlanSummary is the strictly sanitized per-backend execution plan summary safe for Preview/audit.
 // It NEVER exposes raw DNS IP addresses, raw download/ping/STUN URLs, credentials, or raw nodes.
 type UnitPlanSummary struct {
-	BackendAlias        string   `json:"backend_alias"`
-	BackendRef          string   `json:"backend_ref"`
-	APIVersion          int      `json:"api_version"`
-	Mode                string   `json:"mode"`
-	Matrices            []string `json:"matrices"`
-	DurationS           int64    `json:"duration_s"`
-	DurationSource      string   `json:"duration_source"`
-	Threads             uint     `json:"threads"`
-	ThreadsSource       string   `json:"threads_source"`
-	DownloadTargetKind  string   `json:"download_target_kind"`
-	DownloadSource      string   `json:"download_source"`
-	PingTargetSource    string   `json:"ping_target_source"`
-	PingAverageOver     uint16   `json:"ping_average_over"`
-	PingAverageSource   string   `json:"ping_average_source"`
-	STUNSource          string   `json:"stun_source"`
-	STUNConfigured      bool     `json:"stun_configured"`
-	TaskRetry           uint     `json:"task_retry"`
-	TaskRetrySource     string   `json:"task_retry_source"`
-	TaskTimeoutMs       uint     `json:"task_timeout_ms"`
-	TaskTimeoutSource   string   `json:"task_timeout_source"`
-	ConfiguredDNSCount  int      `json:"configured_dns_count"` // baseline backend/config DNS count before injection
-	DNSCount            int      `json:"dns_count"`            // effective wire DNS count
-	DNSSource           string   `json:"dns_source"`
-	DNSExplicitEmpty    bool     `json:"dns_explicit_empty"`
-	DNSInjectionApplied bool     `json:"dns_injection_applied"`
-	NodeCost            int      `json:"node_cost"`
-	WorkCost            int      `json:"work_cost"`
-	SortMode            string   `json:"sort_mode"`
-	SortSource          string   `json:"sort_source"`
-	DispatchMode        string   `json:"dispatch_mode"`
+	BackendAlias          string   `json:"backend_alias"`
+	BackendRef            string   `json:"backend_ref"`
+	APIVersion            int      `json:"api_version,omitempty"`
+	Mode                  string   `json:"mode"`
+	Matrices              []string `json:"matrices,omitempty"`
+	DurationS             int64    `json:"duration_s,omitempty"`
+	DurationSource        string   `json:"duration_source"`
+	Threads               uint     `json:"threads,omitempty"`
+	ThreadsSource         string   `json:"threads_source"`
+	DownloadTargetKind    string   `json:"download_target_kind"`
+	DownloadSource        string   `json:"download_source"`
+	PingTargetSource      string   `json:"ping_target_source"`
+	PingAverageOver       uint16   `json:"ping_average_over,omitempty"`
+	PingAverageSource     string   `json:"ping_average_source"`
+	STUNSource            string   `json:"stun_source"`
+	STUNConfigured        bool     `json:"stun_configured"`
+	TaskRetry             uint     `json:"task_retry,omitempty"`
+	TaskRetrySource       string   `json:"task_retry_source"`
+	TaskTimeoutMs         uint     `json:"task_timeout_ms,omitempty"`
+	TaskTimeoutSource     string   `json:"task_timeout_source"`
+	ConfiguredDNSCount    int      `json:"configured_dns_count,omitempty"` // baseline backend/config DNS count before injection
+	DNSCount              int      `json:"dns_count,omitempty"`            // effective wire DNS count
+	DNSSource             string   `json:"dns_source"`
+	DNSExplicitEmpty      bool     `json:"dns_explicit_empty,omitempty"`
+	DNSInjectionApplied   bool     `json:"dns_injection_applied,omitempty"`
+	NodeCost              int      `json:"node_cost"`
+	WorkCost              int      `json:"work_cost"`
+	QuotaState            string   `json:"quota_state,omitempty"` // reserved | used | released (populated on historical replay)
+	SortMode              string   `json:"sort_mode,omitempty"`
+	SortSource            string   `json:"sort_source"`
+	DispatchMode          string   `json:"dispatch_mode"`
+	HistoricalSummaryOnly bool     `json:"historical_summary_only,omitempty"` // true when recovered from SQLite after snapshot clear
 }
 
 // AdmitPlanInput submits an internally constructed M10 PreparedPlan to the shared Scheduler/Store.
@@ -98,16 +104,22 @@ type AdmitPlanInput struct {
 }
 
 // AdmitPlanResult is the sanitized admission response linking Preview, UnitPlans, and SQLite Task/Units.
+// TotalNodeUnits/TotalWorkUnits always report the task's original planned cost; on replay,
+// Settled* report persisted used cost and ReplayAdded* explicitly report 0/0.
 type AdmitPlanResult struct {
-	Replayed       bool              `json:"replayed"`
-	Task           store.TaskBrief   `json:"task"`
-	UnitIDs        []string          `json:"unit_ids,omitempty"`
-	DispatchMode   string            `json:"dispatch_mode"`
-	TotalNodeUnits int               `json:"total_node_units"`
-	TotalWorkUnits int               `json:"total_work_units"`
-	UnitPlans      []UnitPlanSummary `json:"unit_plans"`
-	Diagnostics    []Diagnostic      `json:"diagnostics,omitempty"`
-	Preview        PlanPreview       `json:"preview"`
+	Replayed             bool              `json:"replayed"`
+	Task                 store.TaskBrief   `json:"task"`
+	UnitIDs              []string          `json:"unit_ids,omitempty"`
+	DispatchMode         string            `json:"dispatch_mode"`
+	TotalNodeUnits       int               `json:"total_node_units"`
+	TotalWorkUnits       int               `json:"total_work_units"`
+	SettledNodeUnits     *int              `json:"settled_node_units,omitempty"`
+	SettledWorkUnits     *int              `json:"settled_work_units,omitempty"`
+	ReplayAddedNodeUnits *int              `json:"replay_added_node_units,omitempty"`
+	ReplayAddedWorkUnits *int              `json:"replay_added_work_units,omitempty"`
+	UnitPlans            []UnitPlanSummary `json:"unit_plans"`
+	Diagnostics          []Diagnostic      `json:"diagnostics,omitempty"`
+	Preview              PlanPreview       `json:"preview"`
 }
 
 // Admitter verifies compiled M10 PreparedPlans against live M07 policy/auth and live backend configs,
@@ -574,7 +586,7 @@ func (a *Admitter) Admit(ctx context.Context, in AdmitPlanInput) (AdmitPlanResul
 	if brief, found, lErr := a.store.LookupIdempotency(ctx, ownerID, idemHash, requestHash, nil); lErr != nil {
 		return AdmitPlanResult{}, lErr
 	} else if found {
-		return a.buildReplayedAdmitResult(ctx, ownerID, brief, in.Prepared), nil
+		return a.buildReplayedAdmitResult(ctx, ownerID, brief, in.Prepared)
 	}
 
 	// If Prepare returned a pre-fetch replayed placeholder (zero fetched nodes) and the caller supplied
@@ -697,32 +709,223 @@ func (a *Admitter) Admit(ctx context.Context, in AdmitPlanInput) (AdmitPlanResul
 	}, nil
 }
 
-func (a *Admitter) buildReplayedAdmitResult(ctx context.Context, ownerID string, brief store.TaskBrief, prepared *PreparedPlan) AdmitPlanResult {
-	var summaries []UnitPlanSummary
-	var totalNodes, totalWork int
-	if prepared.private.compiled && len(prepared.private.compiledSummaries) > 0 {
+func (a *Admitter) buildReplayedAdmitResult(ctx context.Context, ownerID string, brief store.TaskBrief, prepared *PreparedPlan) (AdmitPlanResult, error) {
+	costSum, err := a.store.GetTaskCostSummary(ctx, ownerID, brief.ID)
+	if err != nil {
+		return AdmitPlanResult{}, err
+	}
+
+	unitIDs := make([]string, len(costSum.Units))
+	for i, u := range costSum.Units {
+		unitIDs[i] = u.UnitID
+	}
+
+	settledNodes := costSum.SettledNodeUnits
+	settledWork := costSum.SettledWorkUnits
+	zeroNodes := 0
+	zeroWork := 0
+
+	var (
+		summaries    []UnitPlanSummary
+		dispatchMode string
+		preview      PlanPreview
+	)
+
+	if prepared.private.compiled && len(prepared.private.compiledSummaries) == len(costSum.Units) {
+		// Snapshot still in memory: retain full verified compiled UnitPlans & enrich with persisted settlement!
 		summaries = cloneUnitSummaries(prepared.private.compiledSummaries)
-		totalNodes, totalWork = sumUnitCosts(summaries)
-	}
-	var unitIDs []string
-	if snap, err := a.store.GetTaskSnapshot(ctx, ownerID, brief.ID); err == nil && snap != nil {
-		unitIDs = make([]string, len(snap.Units))
-		for i, u := range snap.Units {
-			unitIDs[i] = u.ID
+		for i, u := range costSum.Units {
+			summaries[i].NodeCost = u.NodeCost
+			summaries[i].WorkCost = u.WorkCost
+			summaries[i].QuotaState = u.QuotaState
 		}
-		if totalNodes == 0 {
-			totalNodes = snap.Summary.Total
-		}
+		dispatchMode = prepared.private.dispatchMode
+		preview = prepared.Preview()
+		sw64 := int64(settledWork)
+		zw64 := int64(0)
+		preview.Quota.SettledNodeUnits = &settledNodes
+		preview.Quota.SettledWorkUnits = &sw64
+		preview.Quota.ReplayAddedNodeUnits = &zeroNodes
+		preview.Quota.ReplayAddedWorkUnits = &zw64
+	} else {
+		// Cross-snapshot replay (snapshot cleared): recover real planned/settled costs from SQLite quota_units
+		// and explicitly mark unpersisted historical execution details unavailable (never masquerading current candidates!).
+		summaries = buildHistoricalReplayUnitSummaries(a.catalog, costSum)
+		dispatchMode = HistoricalUnavailable
+		preview = buildHistoricalReplayPreview(prepared.Preview(), a.catalog, costSum)
 	}
+
 	return AdmitPlanResult{
-		Replayed:       true,
-		Task:           brief,
-		UnitIDs:        unitIDs,
-		DispatchMode:   prepared.private.dispatchMode,
-		TotalNodeUnits: totalNodes,
-		TotalWorkUnits: totalWork,
-		UnitPlans:      summaries,
-		Preview:        prepared.Preview(),
+		Replayed:             true,
+		Task:                 brief,
+		UnitIDs:              unitIDs,
+		DispatchMode:         dispatchMode,
+		TotalNodeUnits:       costSum.PlannedNodeUnits,
+		TotalWorkUnits:       costSum.PlannedWorkUnits,
+		SettledNodeUnits:     &settledNodes,
+		SettledWorkUnits:     &settledWork,
+		ReplayAddedNodeUnits: &zeroNodes,
+		ReplayAddedWorkUnits: &zeroWork,
+		UnitPlans:            summaries,
+		Preview:              preview,
+	}, nil
+}
+
+func buildHistoricalReplayUnitSummaries(catalog *migrate.StaticCatalog, costSum *store.TaskCostSummary) []UnitPlanSummary {
+	refByAlias := make(map[string]string)
+	if catalog != nil {
+		for _, b := range catalog.Backends {
+			refByAlias[b.ID] = b.Ref
+		}
+	}
+	out := make([]UnitPlanSummary, 0, len(costSum.Units))
+	for _, u := range costSum.Units {
+		ref := refByAlias[u.BackendID]
+		if ref == "" {
+			ref = fmt.Sprintf("backend#%d", u.Ordinal)
+		}
+		out = append(out, UnitPlanSummary{
+			BackendAlias:          u.BackendID,
+			BackendRef:            ref,
+			Mode:                  costSum.Mode,
+			DurationSource:        HistoricalUnavailable,
+			ThreadsSource:         HistoricalUnavailable,
+			DownloadTargetKind:    HistoricalUnavailable,
+			DownloadSource:        HistoricalUnavailable,
+			PingTargetSource:      HistoricalUnavailable,
+			PingAverageSource:     HistoricalUnavailable,
+			STUNSource:            HistoricalUnavailable,
+			TaskRetrySource:       HistoricalUnavailable,
+			TaskTimeoutSource:     HistoricalUnavailable,
+			DNSSource:             HistoricalUnavailable,
+			NodeCost:              u.NodeCost,
+			WorkCost:              u.WorkCost,
+			QuotaState:            u.QuotaState,
+			SortSource:            HistoricalUnavailable,
+			DispatchMode:          HistoricalUnavailable,
+			HistoricalSummaryOnly: true,
+		})
+	}
+	return out
+}
+
+func buildHistoricalReplayPreview(base PlanPreview, catalog *migrate.StaticCatalog, costSum *store.TaskCostSummary) PlanPreview {
+	unitSummaries := buildHistoricalReplayUnitSummaries(catalog, costSum)
+	selected := make([]PreviewBackend, 0, len(unitSummaries))
+	isSpeed := costSum.Mode == task.ModeSpeed
+	for _, us := range unitSummaries {
+		pb := PreviewBackend{
+			Alias:              us.BackendAlias,
+			Ref:                us.BackendRef,
+			Mode:               costSum.Mode,
+			DownloadTargetKind: HistoricalUnavailable,
+			DNSSource:          HistoricalUnavailable,
+			Duration: &IntParamView{
+				Source:     HistoricalUnavailable,
+				Applicable: isSpeed,
+				Diagnostic: "historical_effective_config_unavailable",
+			},
+			Threads: &IntParamView{
+				Source:     HistoricalUnavailable,
+				Applicable: isSpeed,
+				Diagnostic: "historical_effective_config_unavailable",
+			},
+			Constraints: []string{"historical_effective_config_unavailable_after_snapshot_clear"},
+		}
+		selected = append(selected, pb)
+	}
+
+	nodeCount := costSum.NodeCount
+	plannedNodes := costSum.PlannedNodeUnits
+	plannedWork64 := int64(costSum.PlannedWorkUnits)
+	settledNodes := costSum.SettledNodeUnits
+	settledWork64 := int64(costSum.SettledWorkUnits)
+	zeroNodes := 0
+	zeroWork64 := int64(0)
+
+	src := base.Source
+	if costSum.SourceKind != "" {
+		src.Category = costSum.SourceKind
+	}
+	src.Status = "replayed_committed"
+	src.Resolved = true
+
+	return PlanPreview{
+		SchemaVersion: PreviewSchemaVersion,
+		Status:        StatusReady,
+		MissingItems:  []string{},
+		OwnerID:       costSum.OwnerID,
+		AuthRevision:  base.AuthRevision,
+		CommandKind:   base.CommandKind,
+		CommandRef:    base.CommandRef,
+		TemplateRef:   base.TemplateRef,
+		Source:        src,
+		Backends: PreviewBackends{
+			Status:       "replayed_committed",
+			Source:       "persisted_task",
+			DispatchMode: HistoricalUnavailable,
+			Selected:     selected,
+		},
+		UnitPlans: unitSummaries,
+		Checks: PreviewChecks{
+			Status: "replayed_committed",
+			Source: HistoricalUnavailable,
+			Mode:   costSum.Mode,
+			Items:  []PreviewCheck{},
+		},
+		Sort: PreviewSort{
+			Status: HistoricalUnavailable,
+			Source: HistoricalUnavailable,
+		},
+		Filters: base.Filters,
+		Parameters: PreviewParameters{
+			Duration: IntParamView{
+				Source:     HistoricalUnavailable,
+				Applicable: isSpeed,
+				Diagnostic: "historical_effective_config_unavailable",
+			},
+			Threads: IntParamView{
+				Source:     HistoricalUnavailable,
+				Applicable: isSpeed,
+				Diagnostic: "historical_effective_config_unavailable",
+			},
+			Output:        StringParamView{Source: HistoricalUnavailable, Applicable: true, Diagnostic: "historical_effective_config_unavailable"},
+			Realtime:      BoolParamView{Source: HistoricalUnavailable, Applicable: true, Diagnostic: "historical_effective_config_unavailable"},
+			DisableSubCvt: BoolParamView{Source: HistoricalUnavailable, Applicable: true, Diagnostic: "historical_effective_config_unavailable"},
+			DNSInject:     BoolParamView{Source: HistoricalUnavailable, Applicable: true, Diagnostic: "historical_effective_config_unavailable"},
+		},
+		FullIP: base.FullIP,
+		Quota: PreviewQuota{
+			Status:               "replayed_committed",
+			NodeCount:            &nodeCount,
+			NodeUnits:            &plannedNodes,
+			WorkUnits:            &plannedWork64,
+			SettledNodeUnits:     &settledNodes,
+			SettledWorkUnits:     &settledWork64,
+			ReplayAddedNodeUnits: &zeroNodes,
+			ReplayAddedWorkUnits: &zeroWork64,
+			Conditions: []string{
+				"replayed_from_persisted_task",
+				"planned_and_settled_cost_recovered_from_quota_units",
+				"replay_adds_zero_quota",
+				"historical_effective_config_unavailable_after_snapshot_clear",
+			},
+		},
+		Capabilities: base.Capabilities,
+		Diagnostics: []Diagnostic{
+			{
+				Code:     "idempotency_replay_before_fetch",
+				Severity: "info",
+				Scope:    "idempotency",
+				Message:  "命中本人已提交的同语义幂等请求，直接复用原任务且未发起外部读取",
+			},
+			{
+				Code:     "historical_effective_config_unavailable",
+				Severity: "info",
+				Scope:    "idempotency",
+				Message:  "原快照已释放，已从持久化记录恢复原任务计划成本与结算摘要；未持久化的历史下载目标、DNS 与运行参数已标为不可用",
+			},
+		},
 	}
 }
 
@@ -854,6 +1057,39 @@ func checkPreviewMatchesCompiled(preview PlanPreview, compiled []UnitPlanSummary
 	return Diagnostic{}, true
 }
 
+func sha256HexString(s string) string {
+	if s == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
+func hashEndpointHeaders(h map[string][]string) string {
+	if len(h) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(h))
+	for k := range h {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	hasher := sha256.New()
+	for _, k := range keys {
+		vals := append([]string(nil), h[k]...)
+		sort.Strings(vals)
+		_, _ = hasher.Write([]byte(strings.ToLower(k) + ":"))
+		for _, v := range vals {
+			_, _ = hasher.Write([]byte(v + "\x00"))
+		}
+		_, _ = hasher.Write([]byte("\n"))
+	}
+	return hex.EncodeToString(hasher.Sum(nil))
+}
+
+// backendConfigFingerprint computes an internal-only SHA-256 digest binding EVERY execution,
+// destination, identity, TLS, proxy, credential, timeout, and AdmitPolicy setting for a backend.
+// Raw addresses, proxy credentials, and signing tokens NEVER leave this internal hash (R02).
 func backendConfigFingerprint(spec scheduler.BackendSpec, policy AdmitPolicy) string {
 	modes := append([]string(nil), spec.AllowedModes...)
 	sort.Strings(modes)
@@ -864,33 +1100,80 @@ func backendConfigFingerprint(spec scheduler.BackendSpec, policy AdmitPolicy) st
 	dlList := append([]string(nil), policy.ApprovedDownloadURLs...)
 	sort.Strings(dlList)
 
+	resolvedWSURL := ""
+	if u, err := miaospeed.BuildWSURL(spec.Endpoint); err == nil && u != nil {
+		resolvedWSURL = u.String()
+	}
+
 	payload := struct {
-		ID                   string   `json:"id"`
-		APIVersion           int      `json:"api_version"`
-		Modes                []string `json:"modes"`
-		SupportsUDP          bool     `json:"supports_udp"`
-		PingAddress          string   `json:"ping_address"`
-		PingAverageOver      uint16   `json:"ping_average_over"`
-		STUNURL              string   `json:"stun_url"`
-		DownloadURL          string   `json:"download_url"`
-		HasFixedDownloadURL  bool     `json:"has_fixed_download_url"`
-		DNSServers           []string `json:"dns_servers"`
-		HasExplicitDNS       bool     `json:"has_explicit_dns"`
-		MaxDownloadDurationS int64    `json:"max_download_duration_s"`
-		MaxDownloadThreads   uint     `json:"max_download_threads"`
-		TaskRetry            uint     `json:"task_retry"`
-		TaskTimeoutMs        uint     `json:"task_timeout_ms"`
-		ApprovedPing         []string `json:"approved_ping"`
-		ApprovedSTUN         []string `json:"approved_stun"`
-		ApprovedDL           []string `json:"approved_dl"`
-		AllowDynamicAll      bool     `json:"allow_dynamic_all"`
-		DefaultPing          string   `json:"default_ping"`
-		DefaultDL            string   `json:"default_dl"`
+		ID                   string                    `json:"id"`
+		Name                 string                    `json:"name"`
+		Invoker              string                    `json:"invoker"`
+		APIVersion           int                       `json:"api_version"`
+		Modes                []string                  `json:"modes"`
+		SupportsUDP          bool                      `json:"supports_udp"`
+		EndpointURLDigest    string                    `json:"endpoint_url_digest"`
+		EndpointAddrDigest   string                    `json:"endpoint_addr_digest"`
+		EndpointPath         string                    `json:"endpoint_path"`
+		EndpointTLS          bool                      `json:"endpoint_tls"`
+		TLSServerName        string                    `json:"tls_server_name"`
+		TLSCACertPath        string                    `json:"tls_ca_cert_path"`
+		TLSClientCertPath    string                    `json:"tls_client_cert_path"`
+		TLSClientKeyPath     string                    `json:"tls_client_key_path"`
+		TLSInsecureSkip      bool                      `json:"tls_insecure_skip"`
+		HTTPProxyDigest      string                    `json:"http_proxy_digest"`
+		TokenDigest          string                    `json:"token_digest"`
+		BuildTokenDigest     string                    `json:"build_token_digest"`
+		HeadersDigest        string                    `json:"headers_digest"`
+		MarshalOpts          miaospeed.MarshalOptions  `json:"marshal_opts"`
+		Preflight            miaospeed.PreflightPolicy `json:"preflight"`
+		DialTimeoutNs        int64                     `json:"dial_timeout_ns"`
+		WriteTimeoutNs       int64                     `json:"write_timeout_ns"`
+		IdleTimeoutNs        int64                     `json:"idle_timeout_ns"`
+		TotalTimeoutNs       int64                     `json:"total_timeout_ns"`
+		PingAddress          string                    `json:"ping_address"`
+		PingAverageOver      uint16                    `json:"ping_average_over"`
+		STUNURL              string                    `json:"stun_url"`
+		DownloadURL          string                    `json:"download_url"`
+		HasFixedDownloadURL  bool                      `json:"has_fixed_download_url"`
+		DNSServers           []string                  `json:"dns_servers"`
+		HasExplicitDNS       bool                      `json:"has_explicit_dns"`
+		MaxDownloadDurationS int64                     `json:"max_download_duration_s"`
+		MaxDownloadThreads   uint                      `json:"max_download_threads"`
+		TaskRetry            uint                      `json:"task_retry"`
+		TaskTimeoutMs        uint                      `json:"task_timeout_ms"`
+		ApprovedPing         []string                  `json:"approved_ping"`
+		ApprovedSTUN         []string                  `json:"approved_stun"`
+		ApprovedDL           []string                  `json:"approved_dl"`
+		AllowDynamicAll      bool                      `json:"allow_dynamic_all"`
+		DefaultPing          string                    `json:"default_ping"`
+		DefaultDL            string                    `json:"default_dl"`
 	}{
 		ID:                   spec.ID,
+		Name:                 strings.TrimSpace(spec.Name),
+		Invoker:              strings.TrimSpace(spec.Invoker),
 		APIVersion:           int(spec.APIVersion),
 		Modes:                modes,
 		SupportsUDP:          spec.SupportsUDP,
+		EndpointURLDigest:    sha256HexString(resolvedWSURL),
+		EndpointAddrDigest:   sha256HexString(strings.TrimSpace(spec.Endpoint.Address)),
+		EndpointPath:         strings.TrimSpace(spec.Endpoint.Path),
+		EndpointTLS:          spec.Endpoint.TLS,
+		TLSServerName:        strings.TrimSpace(spec.Endpoint.ServerName),
+		TLSCACertPath:        strings.TrimSpace(spec.Endpoint.CACertPath),
+		TLSClientCertPath:    strings.TrimSpace(spec.Endpoint.ClientCertPath),
+		TLSClientKeyPath:     strings.TrimSpace(spec.Endpoint.ClientKeyPath),
+		TLSInsecureSkip:      spec.Endpoint.InsecureSkipVerify,
+		HTTPProxyDigest:      sha256HexString(strings.TrimSpace(spec.Endpoint.HTTPProxy)),
+		TokenDigest:          sha256HexString(spec.Endpoint.Token),
+		BuildTokenDigest:     sha256HexString(spec.Endpoint.BuildToken),
+		HeadersDigest:        hashEndpointHeaders(spec.Endpoint.Headers),
+		MarshalOpts:          spec.Endpoint.MarshalOptions,
+		Preflight:            spec.Endpoint.Preflight,
+		DialTimeoutNs:        int64(spec.Endpoint.DialTimeout),
+		WriteTimeoutNs:       int64(spec.Endpoint.WriteTimeout),
+		IdleTimeoutNs:        int64(spec.Endpoint.IdleTimeout),
+		TotalTimeoutNs:       int64(spec.Endpoint.TotalTimeout),
 		PingAddress:          strings.TrimSpace(spec.PingAddress),
 		PingAverageOver:      spec.PingAverageOver,
 		STUNURL:              strings.TrimSpace(spec.STUNURL),

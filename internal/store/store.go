@@ -1470,6 +1470,80 @@ func (s *Store) GetTaskSnapshot(ctx context.Context, ownerID, taskID string) (*T
 	return &snap, nil
 }
 
+// GetTaskCostSummary recovers the owner-scoped persisted planned, settled, reserved, and released
+// unit quota costs and non-sensitive task metadata strictly from SQLite in one read-only transaction.
+func (s *Store) GetTaskCostSummary(ctx context.Context, ownerID, taskID string) (*TaskCostSummary, error) {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var (
+		sum       TaskCostSummary
+		statusStr string
+		pubOptStr string
+	)
+	err = tx.QueryRowContext(ctx,
+		`SELECT id, owner_id, mode, status, public_options_json
+		 FROM tasks WHERE id = ? AND owner_id = ?`,
+		taskID, ownerID,
+	).Scan(&sum.TaskID, &sum.OwnerID, &sum.Mode, &statusStr, &pubOptStr)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	sum.Status = TaskStatus(statusStr)
+	var pubOpts PublicTaskOptions
+	if pubOptStr != "" {
+		_ = json.Unmarshal([]byte(pubOptStr), &pubOpts)
+	}
+	sum.NodeCount = pubOpts.NodeCount
+	sum.SourceKind = pubOpts.SourceKind
+
+	rows, err := tx.QueryContext(ctx,
+		`SELECT u.id, u.backend_id, u.ordinal, u.status, q.node_cost, q.work_cost, q.state
+		 FROM units u
+		 JOIN quota_units q ON q.unit_id = u.id
+		 WHERE u.task_id = ? AND q.owner_id = ?
+		 ORDER BY u.ordinal ASC`,
+		taskID, ownerID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var rec TaskQuotaUnitRecord
+		var uStatusStr string
+		if err := rows.Scan(&rec.UnitID, &rec.BackendID, &rec.Ordinal, &uStatusStr, &rec.NodeCost, &rec.WorkCost, &rec.QuotaState); err != nil {
+			return nil, err
+		}
+		rec.UnitStatus = TaskStatus(uStatusStr)
+		sum.PlannedNodeUnits += rec.NodeCost
+		sum.PlannedWorkUnits += rec.WorkCost
+		switch rec.QuotaState {
+		case "used":
+			sum.SettledNodeUnits += rec.NodeCost
+			sum.SettledWorkUnits += rec.WorkCost
+		case "reserved":
+			sum.ReservedNodeUnits += rec.NodeCost
+			sum.ReservedWorkUnits += rec.WorkCost
+		case "released":
+			sum.ReleasedNodeUnits += rec.NodeCost
+			sum.ReleasedWorkUnits += rec.WorkCost
+		}
+		sum.Units = append(sum.Units, rec)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return &sum, nil
+}
+
 // GetTaskMeta returns owner-verified task status, current seq, and earliest retained event seq.
 func (s *Store) GetTaskMeta(ctx context.Context, ownerID, taskID string) (TaskStatus, int64, int64, error) {
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
