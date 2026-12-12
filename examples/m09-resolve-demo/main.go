@@ -291,17 +291,24 @@ func run(cfgPath string) error {
 			},
 		},
 		{
-			Name: "A08_speed_6_items_with_d61_ignored_falling_back_to_personal_rule",
+			Name: "A08_speed_respects_personal_rule_matrix_no_silent_download_upgrade",
 			Input: command.ResolveInput{
 				Actor:   userA,
-				RawText: "/speed?d=61&s=west&sort=ras probe",
+				RawText: "/speed?s=west&sort=o probe",
+			},
+		},
+		{
+			Name: "A08_speed_6_items_entry_default_with_d61_ignored_falling_back_to_backend_option",
+			Input: command.ResolveInput{
+				Actor:   userB,
+				RawText: "/speed?d=61&s=west&sort=ras probe_b",
 			},
 		},
 		{
 			Name: "A08_speed_d45_blocked_not_silently_truncated",
 			Input: command.ResolveInput{
 				Actor:   userA,
-				RawText: "/speed?d=45&s=east&sort=ras probe",
+				RawText: "/speed?d=45&s=east&sort=ras https://sub.example.invalid/speed-feed",
 			},
 		},
 		{
@@ -347,6 +354,12 @@ func run(cfgPath string) error {
 		if _, err := json.Marshal(plan); err == nil {
 			return fmt.Errorf("case %s: direct json.Marshal(plan) unexpectedly succeeded", tc.Name)
 		}
+		// Verify text_only business body is accessible via TextReplyContent() without leaking into Preview().
+		if plan.Status() == command.StatusTextOnly {
+			if body, ok := plan.TextReplyContent(); !ok || body == "" {
+				return fmt.Errorf("case %s: text_only plan missing business TextReplyContent", tc.Name)
+			}
+		}
 		out.Cases = append(out.Cases, demoCaseResult{
 			CaseName: tc.Name,
 			Preview:  plan.Preview(),
@@ -359,15 +372,16 @@ func run(cfgPath string) error {
 		return fmt.Errorf("marshal sanitized preview output: %w", err)
 	}
 
-	// Final self-check: zero sensitive markers may ever appear in the demo stdout!
+	// Final self-check (both exact and case-normalized): zero sensitive markers or raw text bodies in stdout!
 	s := string(encoded)
+	sLower := strings.ToLower(s)
 	for _, forbidden := range []string{
 		"9007199254741001", "9007199254741002", "9007199254741003", "9007199254741004", "9007199254749999",
 		"SYNTHETIC_SECRET_ALPHA", "SYNTHETIC_REVOKED_XYZ", "URL_SECRET_999",
 		"SYNTHETIC_JS_SOURCE_DO_NOT_LEAK", "synthetic-only-east-token", "synthetic-nodes.yaml",
-		"https://sub.example.invalid",
+		"https://sub.example.invalid", "Synthetic notice response only",
 	} {
-		if strings.Contains(s, forbidden) {
+		if strings.Contains(s, forbidden) || strings.Contains(sLower, strings.ToLower(forbidden)) {
 			return fmt.Errorf("sanitization self-check failed: output leaked sensitive marker %q", forbidden)
 		}
 	}

@@ -248,9 +248,18 @@ type PreviewQuota struct {
 	Conditions []string `json:"conditions,omitempty"`
 }
 
+// PreviewTextReply summarizes a `text_only` command's static reply without echoing raw config text
+// (which might contain URLs or sensitive strings) into loggable sanitized PlanPreview JSON.
+// Business adapters retrieve the actual reply text via ResolvedPlan.TextReplyContent().
+type PreviewTextReply struct {
+	Configured bool `json:"configured"`
+	ByteLength int  `json:"byte_length"`
+}
+
 // PlanPreview is the strictly sanitized public projection returned by ResolvedPlan.Preview().
 // It NEVER contains raw Telegram UIDs, private rule names, raw user commands, subscription URLs,
-// regex patterns, node plaintexts, IPs, DNS server addresses, credentials, or JS script source code.
+// raw static text bodies, unknown config values, regex patterns, node plaintexts, IPs, DNS server
+// addresses, credentials, or JS script source code.
 type PlanPreview struct {
 	SchemaVersion int               `json:"schema_version"`
 	Status        ResolveStatus     `json:"status"`
@@ -270,7 +279,7 @@ type PlanPreview struct {
 	Quota         PreviewQuota      `json:"quota"`
 	Capabilities  CapabilitySummary `json:"capabilities"`
 	Diagnostics   []Diagnostic      `json:"diagnostics"`
-	TextResponse  string            `json:"text_response,omitempty"`
+	TextReply     *PreviewTextReply `json:"text_reply,omitempty"`
 }
 
 // resolvedPrivateData holds sensitive execution-only fields strictly inside ResolvedPlan.
@@ -278,6 +287,8 @@ type PlanPreview struct {
 type resolvedPrivateData struct {
 	rawText          string
 	rawCommand       string
+	hasTextReply     bool
+	textReplyBody    string
 	sourceCategory   string
 	sourceURL        string
 	privateRule      *store.OwnedPrivateRule
@@ -340,6 +351,10 @@ func (p *ResolvedPlan) Preview() PlanPreview {
 	cp.Capabilities.ExecuteReasons = append([]string{}, p.preview.Capabilities.ExecuteReasons...)
 	cp.Capabilities.RenderReasons = append([]string{}, p.preview.Capabilities.RenderReasons...)
 	cp.Diagnostics = append([]Diagnostic{}, p.preview.Diagnostics...)
+	if p.preview.TextReply != nil {
+		tr := *p.preview.TextReply
+		cp.TextReply = &tr
+	}
 	if cp.MissingItems == nil {
 		cp.MissingItems = []string{}
 	}
@@ -423,6 +438,16 @@ func (p *ResolvedPlan) Status() ResolveStatus {
 		return StatusBlocked
 	}
 	return p.preview.Status
+}
+
+// TextReplyContent returns the configured static reply text for a `text_only` command
+// for direct chat delivery, strictly separated from the loggable sanitized PlanPreview.
+// Returns ("", false) for all non-text_only plans or after ClearSensitive().
+func (p *ResolvedPlan) TextReplyContent() (string, bool) {
+	if p == nil || p.preview.Status != StatusTextOnly || !p.private.hasTextReply {
+		return "", false
+	}
+	return p.private.textReplyBody, true
 }
 
 // ClearSensitive wipes private execution references when a plan is cancelled, expired, or finalized (Spec §2).

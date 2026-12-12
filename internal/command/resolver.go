@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"regexp"
 	"strings"
 
@@ -297,15 +298,22 @@ func (r *Resolver) Resolve(ctx context.Context, in ResolveInput) *ResolvedPlan {
 					return plan
 				}
 				// Plain unbound text command -> NEVER upgraded to a test command even if a rule shares the name!
+				// Business reply text is kept strictly inside ResolvedPlan.private (accessed via TextReplyContent()),
+				// while sanitized PlanPreview exposes ONLY non-sensitive metadata (configured + byte_length).
 				plan.preview.CommandKind = CommandKindTextOnly
 				plan.preview.Status = StatusTextOnly
 				plan.preview.Source = PreviewSource{Category: "none", Status: "not_applicable"}
-				plan.preview.TextResponse = sc.Text
+				plan.preview.TextReply = &PreviewTextReply{
+					Configured: sc.HasText,
+					ByteLength: len(sc.Text),
+				}
+				plan.private.hasTextReply = sc.HasText
+				plan.private.textReplyBody = sc.Text
 				plan.preview.Capabilities.Previewable = true
 				plan.preview.Capabilities.Executable = false
 				plan.preview.Capabilities.Renderable = true
 				addReason(&plan.preview.Capabilities.ExecuteReasons, "text_only_not_a_test_command")
-				addDiag("command_text_only", "info", "command", "未绑定 rule 的普通文本指令不作为测速指令，不触发规则或来源读取")
+				addDiag("command_text_only", "info", "command", "未绑定 rule 的普通文本指令不作为测速指令，不触发规则或来源读取（正文与脱敏预览分离）")
 				return plan
 			}
 		} else {
@@ -475,144 +483,95 @@ func (r *Resolver) Resolve(ctx context.Context, in ResolveInput) *ResolvedPlan {
 		addDiag("dispatch_mode_unrecognized_conservative_pipeline", "warning", "backend", "slaveConfig.speedScheduling 拼写未识别，已保守保持 pipeline，不扩大并发")
 	}
 
-	// Step 3: Positional arguments, Reply handling, and Source classification (ZERO network/disk I/O!).
+	// Step 3: Positional arguments, Reply handling, and STRICT Source Selection Validation (ZERO network/disk I/O!).
+	// Distinguish clearly between:
+	//   - No explicit source selection (`!hasSourceSelection`): auto-select ONLY when there is a single unambiguous source.
+	//   - Explicit source selection (`hasSourceSelection`): strictly validate (SourceKind, SourceRef) against the exact
+	//     current candidate set (even when len(Reply.Candidates) == 1 or 0), NEVER silently falling back to another
+	//     reply attachment, URL, or personal private rule.
 	var (
-		posSource     string
 		posInclude    string
 		hasPosInclude bool
 		posExclude    string
 		hasPosExclude bool
 		ownedRule     *store.OwnedPrivateRule
-		useReply      bool
+		chosenReply   *ReplyAttachment
+		selectedPos   string
+		selectedKind  string
 	)
 
 	hasReplyCandidates := in.Reply.Present && len(in.Reply.Candidates) > 0
 	posArgs := parsed.PositionalArgs
+	selKind := strings.TrimSpace(in.Selection.SourceKind)
+	selRef := strings.TrimSpace(in.Selection.SourceRef)
+	hasSourceSelection := selKind != "" || selRef != ""
 
-	switch {
-	case hasReplyCandidates && in.Reply.UseAsSource:
-		// Spec §3.2: adapter explicitly selected reply as source -> pos[0] is any non-empty placeholder, pos[1..2] are filters.
-		useReply = true
-		if len(posArgs) >= 1 {
-			plan.preview.Source.PlaceholderUsed = true
-		}
-		if len(posArgs) >= 2 {
-			posInclude = posArgs[1]
-			hasPosInclude = true
-		}
-		if len(posArgs) >= 3 {
-			posExclude = posArgs[2]
-			hasPosExclude = true
-		}
+	if len(posArgs) >= 2 {
+		posInclude = posArgs[1]
+		hasPosInclude = true
+	}
+	if len(posArgs) >= 3 {
+		posExclude = posArgs[2]
+		hasPosExclude = true
+	}
 
-	case hasReplyCandidates && !in.Reply.UseAsSource:
-		if len(posArgs) == 0 {
-			useReply = true
-		} else if in.Selection.SourceKind == "reply_candidate" {
-			useReply = true
-			plan.preview.Source.PlaceholderUsed = true
-			if len(posArgs) >= 2 {
-				posInclude = posArgs[1]
-				hasPosInclude = true
-			}
-			if len(posArgs) >= 3 {
-				posExclude = posArgs[2]
-				hasPosExclude = true
-			}
-		} else if in.Selection.SourceKind != "" {
-			// Caller explicitly disambiguated non-reply source via Selection.
-			posSource = posArgs[0]
-			if len(posArgs) >= 2 {
-				posInclude = posArgs[1]
-				hasPosInclude = true
-			}
-			if len(posArgs) >= 3 {
-				posExclude = posArgs[2]
-				hasPosExclude = true
-			}
-		} else if looksLikeExplicitSourceToken(posArgs[0]) {
-			// Competing reply candidate AND inline URL without explicit selection -> ask user to choose!
-			plan.preview.Source = PreviewSource{
-				Category:       "ambiguous",
-				Resolved:       false,
-				CandidateCount: len(in.Reply.Candidates) + 1,
-				Status:         "needs_source",
-			}
-			markMissing(MissingSource)
-			addDiag("multiple_source_candidates_ambiguous", "warning", "source", "同时存在回复候选内容与显式来源参数，未明确选中前拒绝拼接或猜测")
-		} else {
-			// Check if posArgs[0] matches an owned active private rule -> if yes, competing with reply; else arbitrary placeholder!
-			probeRule, probeErr := r.tgAuth.GetOwnedPrivateRule(ctx, in.Actor, posArgs[0], in.Now)
-			if probeErr == nil && probeRule != nil {
-				plan.preview.Source = PreviewSource{
-					Category:       "ambiguous",
-					Resolved:       false,
-					CandidateCount: len(in.Reply.Candidates) + 1,
-					Status:         "needs_source",
-				}
-				markMissing(MissingSource)
-				addDiag("multiple_source_candidates_ambiguous", "warning", "source", "同时存在回复候选内容与本人私人规则名称，请明确选择单一来源")
-			} else if probeErr != nil && !errors.Is(probeErr, store.ErrNotFound) {
-				if errors.Is(probeErr, access.ErrForbidden) {
-					blocked = true
-					addReason(&plan.preview.Capabilities.ExecuteReasons, "actor_use_not_authorized")
-					addDiag("actor_use_not_authorized", "blocker", "auth", "实时复核权限已失效，拒绝读取私人规则")
-				} else {
-					blocked = true
-					addReason(&plan.preview.Capabilities.ExecuteReasons, "auth_storage_error")
-					addDiag("auth_storage_error", "blocker", "auth", "读取私人规则时发生存储异常")
-				}
-			} else {
-				useReply = true
-				plan.preview.Source.PlaceholderUsed = true
-				if len(posArgs) >= 2 {
-					posInclude = posArgs[1]
-					hasPosInclude = true
-				}
-				if len(posArgs) >= 3 {
-					posExclude = posArgs[2]
-					hasPosExclude = true
-				}
-			}
+	rejectSourceSelection := func(category, code, msg string) {
+		blocked = true
+		plan.preview.Source = PreviewSource{
+			Category: category,
+			Resolved: false,
+			Status:   "blocked",
 		}
+		addReason(&plan.preview.Capabilities.ExecuteReasons, code)
+		addDiag(code, "blocker", "source", msg)
+	}
 
-	default:
-		if len(posArgs) >= 1 {
-			posSource = posArgs[0]
+	validateReplySelection := func() *ReplyAttachment {
+		if selKind != "reply_candidate" {
+			rejectSourceSelection("none", "selection_source_not_in_candidates", "显式来源选择种类与当前回复候选集合不匹配，拒绝静默替换来源")
+			return nil
 		}
-		if len(posArgs) >= 2 {
-			posInclude = posArgs[1]
-			hasPosInclude = true
+		if selRef == "" {
+			rejectSourceSelection("reply_candidate", "selection_source_ref_missing", "显式选择回复候选时必须提供候选标识")
+			return nil
 		}
-		if len(posArgs) >= 3 {
-			posExclude = posArgs[2]
-			hasPosExclude = true
+		found, dup := findReplyCandidate(in.Reply.Candidates, selRef)
+		if dup {
+			rejectSourceSelection("reply_candidate", "reply_candidate_ambiguous", "回复候选列表中存在重复标识，拒绝猜测选取")
+			return nil
+		}
+		if found == nil {
+			rejectSourceSelection("reply_candidate", "reply_candidate_not_found", "所选回复候选标识不存在于当前回复候选集合中，拒绝静默改选其他候选")
+			return nil
+		}
+		return found
+	}
+
+	// Reject malformed explicit source selection immediately (kind without ref or ref without kind, or unknown kind).
+	if hasSourceSelection {
+		switch {
+		case selKind == "":
+			rejectSourceSelection("none", "selection_source_kind_missing", "显式来源选择缺少来源种类（source_kind），拒绝猜测")
+		case selRef == "":
+			rejectSourceSelection(selKind, "selection_source_ref_missing", "显式来源选择缺少来源引用（source_ref），拒绝猜测")
+		case selKind != "reply_candidate" && selKind != "https_url" && selKind != "private_rule" && selKind != "substore_alias":
+			rejectSourceSelection("none", "selection_source_kind_invalid", "显式来源选择包含未识别的来源种类，拒绝静默回退")
 		}
 	}
 
-	// Resolve source if not already marked ambiguous/blocked above.
-	if !blocked && plan.preview.Source.Category != "ambiguous" {
+	if !blocked {
 		switch {
-		case useReply:
+		case hasReplyCandidates && in.Reply.UseAsSource:
+			// Spec §3.2: adapter explicitly selected reply as source -> pos[0] is any non-empty placeholder, pos[1..2] are filters.
+			if len(posArgs) >= 1 {
+				plan.preview.Source.PlaceholderUsed = true
+			}
 			plan.preview.Source.CandidateCount = len(in.Reply.Candidates)
-			var chosen *ReplyAttachment
-			if len(in.Reply.Candidates) == 1 {
+			if hasSourceSelection {
+				chosenReply = validateReplySelection()
+			} else if len(in.Reply.Candidates) == 1 {
 				c := in.Reply.Candidates[0]
-				chosen = &c
-			} else if in.Selection.SourceKind == "reply_candidate" && strings.TrimSpace(in.Selection.SourceRef) != "" {
-				for i := range in.Reply.Candidates {
-					if in.Reply.Candidates[i].ID == in.Selection.SourceRef {
-						c := in.Reply.Candidates[i]
-						chosen = &c
-						break
-					}
-				}
-				if chosen == nil {
-					blocked = true
-					plan.preview.Source.Status = "blocked"
-					addReason(&plan.preview.Capabilities.ExecuteReasons, "reply_candidate_not_found")
-					addDiag("reply_candidate_not_found", "blocker", "source", "所选回复候选标识不存在")
-				}
+				chosenReply = &c
 			} else {
 				plan.preview.Source.Category = "ambiguous"
 				plan.preview.Source.Status = "needs_source"
@@ -620,83 +579,170 @@ func (r *Resolver) Resolve(ctx context.Context, in ResolveInput) *ResolvedPlan {
 				addDiag("reply_multiple_candidates_ambiguous", "warning", "source", "回复消息包含多个候选内容，请明确选择单一来源，禁止拼接或猜测")
 			}
 
-			if chosen != nil {
-				plan.private.replyAttachment = chosen
-				plan.preview.Source.ReplyRef = chosen.ID
-				switch {
-				case chosen.HasAgeArmor:
-					plan.preview.Source.Category = "age_encrypted"
-					plan.preview.Source.Status = "unsupported"
-					unsupportedExec = true
-					addReason(&plan.preview.Capabilities.ExecuteReasons, "source_age_encrypted_unsupported")
-					addDiag("source_age_encrypted_unsupported", "unsupported", "source", "已识别 age 加密订阅内容，当前阶段不支持解密且禁止转发给外部转换器")
-				case chosen.HasPlainHTTP:
-					plan.preview.Source.Category = "plaintext_http_url"
-					plan.preview.Source.Status = "unsupported"
-					unsupportedExec = true
-					addReason(&plan.preview.Capabilities.ExecuteReasons, "source_plaintext_http_unsupported")
-					addDiag("source_plaintext_http_unsupported", "unsupported", "source", "已识别明文 HTTP 来源，当前安全策略不支持读取且禁止猜测转换")
-				case chosen.HasDirectURI:
-					plan.preview.Source.Category = "direct_proxy_uri"
-					plan.preview.Source.Status = "unsupported"
-					unsupportedExec = true
-					addReason(&plan.preview.Capabilities.ExecuteReasons, "source_direct_uri_unsupported")
-					addDiag("source_direct_uri_unsupported", "unsupported", "source", "已识别直连协议 URI，当前阶段不支持直接解析或发往第三方猜测转换")
-				case chosen.Kind == "text_url" && chosen.URLCount > 1:
+		case hasReplyCandidates && !in.Reply.UseAsSource:
+			if len(posArgs) == 0 {
+				plan.preview.Source.CandidateCount = len(in.Reply.Candidates)
+				if hasSourceSelection {
+					chosenReply = validateReplySelection()
+				} else if len(in.Reply.Candidates) == 1 {
+					c := in.Reply.Candidates[0]
+					chosenReply = &c
+				} else {
 					plan.preview.Source.Category = "ambiguous"
 					plan.preview.Source.Status = "needs_source"
 					markMissing(MissingSource)
-					addDiag("reply_multiple_urls_ambiguous", "warning", "source", "回复文本包含多个 URL，无法自动猜测唯一订阅来源")
-				case chosen.Kind == "document":
-					plan.preview.Source.Category = "reply_document"
-					plan.preview.Source.Resolved = true
-					plan.preview.Source.Status = "resolved"
-					plan.private.sourceCategory = "reply_document"
-				case chosen.Kind == "text_url" && chosen.URLCount == 1:
-					if strings.HasPrefix(strings.ToLower(strings.TrimSpace(chosen.RawURL)), "https://") {
-						plan.preview.Source.Category = "reply_https_url"
-						plan.preview.Source.Resolved = true
-						plan.preview.Source.Status = "resolved"
-						plan.private.sourceCategory = "reply_https_url"
-						plan.private.sourceURL = chosen.RawURL
-					} else {
-						plan.preview.Source.Category = "plaintext_http_url"
-						plan.preview.Source.Status = "unsupported"
-						unsupportedExec = true
-						addReason(&plan.preview.Capabilities.ExecuteReasons, "source_plaintext_http_unsupported")
-						addDiag("source_plaintext_http_unsupported", "unsupported", "source", "回复文本中的链接不是受控 HTTPS 地址")
+					addDiag("reply_multiple_candidates_ambiguous", "warning", "source", "回复消息包含多个候选内容，请明确选择单一来源，禁止拼接或猜测")
+				}
+			} else {
+				// Determine whether posArgs[0] is a competing explicit source (URL/URI or owned active private rule)
+				// or an arbitrary non-empty placeholder for the reply attachment(s).
+				posToken := strings.TrimSpace(posArgs[0])
+				posIsExplicitToken := looksLikeExplicitSourceToken(posToken)
+				var probedRule *store.OwnedPrivateRule
+				if !posIsExplicitToken {
+					pr, probeErr := r.tgAuth.GetOwnedPrivateRule(ctx, in.Actor, posToken, in.Now)
+					if probeErr == nil && pr != nil {
+						probedRule = pr
+					} else if probeErr != nil && !errors.Is(probeErr, store.ErrNotFound) {
+						if errors.Is(probeErr, access.ErrForbidden) {
+							blocked = true
+							plan.preview.Source = PreviewSource{Category: "private_rule", Status: "blocked"}
+							addReason(&plan.preview.Capabilities.ExecuteReasons, "actor_use_not_authorized")
+							addDiag("actor_use_not_authorized", "blocker", "auth", "实时复核权限已失效，拒绝读取私人规则")
+						} else {
+							blocked = true
+							plan.preview.Source = PreviewSource{Category: "private_rule", Status: "blocked"}
+							addReason(&plan.preview.Capabilities.ExecuteReasons, "auth_storage_error")
+							addDiag("auth_storage_error", "blocker", "auth", "读取私人规则时发生存储异常")
+						}
 					}
-				default:
-					plan.preview.Source.Category = "none"
-					plan.preview.Source.Status = "needs_source"
-					markMissing(MissingSource)
-					addDiag("reply_candidate_unusable", "warning", "source", "回复消息不含可用的文档或唯一 HTTPS 订阅链接")
+				}
+
+				if !blocked {
+					posCompeting := posIsExplicitToken || probedRule != nil
+					if !posCompeting {
+						// posArgs[0] is an arbitrary placeholder; ONLY in.Reply.Candidates are current candidates!
+						plan.preview.Source.PlaceholderUsed = true
+						plan.preview.Source.CandidateCount = len(in.Reply.Candidates)
+						if hasSourceSelection {
+							chosenReply = validateReplySelection()
+						} else if len(in.Reply.Candidates) == 1 {
+							c := in.Reply.Candidates[0]
+							chosenReply = &c
+						} else {
+							plan.preview.Source.Category = "ambiguous"
+							plan.preview.Source.Status = "needs_source"
+							markMissing(MissingSource)
+							addDiag("reply_multiple_candidates_ambiguous", "warning", "source", "回复消息包含多个候选内容，请明确选择单一来源，禁止拼接或猜测")
+						}
+					} else if !hasSourceSelection {
+						// Competing reply candidate(s) AND explicit positional source without selection -> ask user to choose!
+						plan.preview.Source = PreviewSource{
+							Category:       "ambiguous",
+							Resolved:       false,
+							CandidateCount: len(in.Reply.Candidates) + 1,
+							Status:         "needs_source",
+						}
+						markMissing(MissingSource)
+						if probedRule != nil {
+							addDiag("multiple_source_candidates_ambiguous", "warning", "source", "同时存在回复候选内容与本人私人规则名称，请明确选择单一来源")
+						} else {
+							addDiag("multiple_source_candidates_ambiguous", "warning", "source", "同时存在回复候选内容与显式来源参数，未明确选中前拒绝拼接或猜测")
+						}
+					} else {
+						// Explicit selection against current competing candidates: {in.Reply.Candidates} U {posToken}.
+						switch selKind {
+						case "reply_candidate":
+							plan.preview.Source.CandidateCount = len(in.Reply.Candidates) + 1
+							chosenReply = validateReplySelection()
+						case "https_url":
+							if !posIsExplicitToken || !strings.HasPrefix(strings.ToLower(posToken), "https://") || selRef != posToken {
+								rejectSourceSelection("none", "selection_source_not_in_candidates", "所选 HTTPS 来源不在当前候选集合中，拒绝静默改选其他候选")
+							} else {
+								selectedPos = posToken
+								selectedKind = "https_url"
+							}
+						case "private_rule":
+							if probedRule == nil || selRef != posToken {
+								rejectSourceSelection("none", "selection_source_not_in_candidates", "所选私人规则不在当前候选集合中，拒绝静默改选其他候选")
+							} else {
+								applyOwnedRuleSource(probedRule, plan, &ownedRule, &blocked, &unsupportedExec, addDiag, addReason)
+							}
+						default:
+							rejectSourceSelection("none", "selection_source_not_in_candidates", "显式来源选择不在当前候选集合中，拒绝静默改选其他候选")
+						}
+					}
 				}
 			}
 
-		case posSource != "":
-			resolveExplicitSource(ctx, r, in, posSource, "", plan, &ownedRule, &blocked, &unsupportedExec, addDiag, addReason)
-
-		case in.Selection.SourceKind != "" && strings.TrimSpace(in.Selection.SourceRef) != "":
-			resolveExplicitSource(ctx, r, in, in.Selection.SourceRef, in.Selection.SourceKind, plan, &ownedRule, &blocked, &unsupportedExec, addDiag, addReason)
-
 		default:
-			plan.preview.Source = PreviewSource{
-				Category: "none",
-				Resolved: false,
-				Status:   "needs_source",
+			// NO reply candidates at all!
+			if len(posArgs) >= 1 {
+				posToken := strings.TrimSpace(posArgs[0])
+				if hasSourceSelection {
+					// If caller supplied an explicit source selection alongside a positional source,
+					// it MUST match the positional source strictly (never silently fall back or switch kind).
+					switch selKind {
+					case "reply_candidate":
+						rejectSourceSelection("reply_candidate", "reply_candidate_not_found", "当前不存在任何回复候选附件，所选回复候选无效，拒绝静默改选其他来源")
+					case "https_url":
+						if !strings.HasPrefix(strings.ToLower(posToken), "https://") || selRef != posToken {
+							rejectSourceSelection("none", "selection_source_not_in_candidates", "显式 HTTPS 来源选择与当前指令位置来源不一致，拒绝静默替换")
+						} else {
+							selectedPos = posToken
+							selectedKind = "https_url"
+						}
+					case "private_rule":
+						if looksLikeExplicitSourceToken(posToken) || selRef != posToken {
+							rejectSourceSelection("none", "selection_source_not_in_candidates", "显式私人规则选择与当前指令位置来源不一致，拒绝静默替换")
+						} else {
+							selectedPos = posToken
+							selectedKind = "private_rule"
+						}
+					default:
+						rejectSourceSelection("none", "selection_source_not_in_candidates", "显式来源选择与当前指令位置来源不匹配，拒绝静默替换")
+					}
+				} else {
+					selectedPos = posToken
+					selectedKind = ""
+				}
+			} else if hasSourceSelection {
+				// No positional source and zero reply candidates -> dispatch STRICTLY by selKind (zero cross-kind fallback!).
+				switch selKind {
+				case "reply_candidate":
+					rejectSourceSelection("reply_candidate", "reply_candidate_not_found", "当前不存在任何回复候选附件，所选回复候选无效，拒绝回退为私人规则或其他来源")
+				case "https_url", "private_rule", "substore_alias":
+					selectedPos = selRef
+					selectedKind = selKind
+				default:
+					rejectSourceSelection("none", "selection_source_kind_invalid", "未识别的显式来源种类")
+				}
+			} else {
+				plan.preview.Source = PreviewSource{
+					Category: "none",
+					Resolved: false,
+					Status:   "needs_source",
+				}
+				markMissing(MissingSource)
+				addDiag("source_required", "info", "source", "缺少订阅或文档来源，请提供本人规则名、唯一 HTTPS 链接或回复文档")
 			}
-			markMissing(MissingSource)
-			addDiag("source_required", "info", "source", "缺少订阅或文档来源，请提供本人规则名、唯一 HTTPS 链接或回复文档")
+		}
+	}
+
+	// Finalize chosen reply attachment or explicit non-reply source.
+	if !blocked {
+		if chosenReply != nil {
+			applyReplyAttachmentSource(chosenReply, plan, &blocked, &unsupportedExec, markMissing, addDiag, addReason)
+		} else if selectedPos != "" {
+			resolveExplicitSource(ctx, r, in, selectedPos, selectedKind, plan, &ownedRule, &blocked, &unsupportedExec, addDiag, addReason)
 		}
 	}
 
 	// Step 4: Resolve Checks (Matrix) via shared M04 registry + unified stable rank sorting.
-	// Spec §3.1:
-	//   - Explicit query `script=` always overrides entry/template/rule defaults.
-	//   - Custom commands with a template prioritize template.Scripts > personalRule.Scripts.
-	//   - Specialized built-in entries `/speed` (6 items incl. UDP_TYPE) and `/topo`/`/analyze` (separate GEOIP_INBOUND/OUTBOUND)
-	//     define what to test (personal subscription provides the nodes, never silently stripping UDP_TYPE or GEO checks).
+	// Spec §5.1 precedence: explicit query > command template > personal rule > entry default or selection.
+	//   - `/topo` / `/analyze` preserve their dedicated separate GEOIP_INBOUND/GEOIP_OUTBOUND & privacy constraints.
+	//   - `/speed` preserves the native 6-item matrix (including UDP_TYPE) whenever entry default is used (e.g. URL
+	//     source or personal rule without explicit scripts), while respecting explicit scripts saved on a personal rule.
 	//   - Generic `/test` uses personalRule.Scripts directly when present, otherwise requires Selection.Checks (`needs_checks`).
 	var (
 		rawChecks   []string
@@ -709,15 +755,15 @@ func (r *Resolver) Resolve(ctx context.Context, in ResolveInput) *ResolvedPlan {
 	case boundTemplate != nil && boundTemplate.HasScripts && len(boundTemplate.Scripts) > 0:
 		rawChecks = boundTemplate.Scripts
 		checkSource = "template"
-	case plan.preview.CommandKind == CommandKindSpeed:
-		rawChecks = DefaultSpeedChecks
-		checkSource = "entry_default"
 	case plan.preview.CommandKind == CommandKindTopo:
 		rawChecks = DefaultTopoChecks
 		checkSource = "entry_default"
 	case ownedRule != nil && len(ownedRule.Payload.Scripts) > 0:
 		rawChecks = ownedRule.Payload.Scripts
 		checkSource = "personal_rule"
+	case plan.preview.CommandKind == CommandKindSpeed:
+		rawChecks = DefaultSpeedChecks
+		checkSource = "entry_default"
 	case len(in.Selection.Checks) > 0:
 		rawChecks = in.Selection.Checks
 		checkSource = "selection"
@@ -1417,40 +1463,60 @@ func (r *Resolver) Resolve(ctx context.Context, in ResolveInput) *ResolvedPlan {
 	}
 
 	// Output / Realtime / NoCvt / DNSInject preferences (query > template > personal_rule > global > default).
+	// R02: Validate `output` against the exact recognized enum allowlist BEFORE projecting into PlanPreview,
+	// so arbitrary/malformed config values (including URLs or markers) are NEVER echoed even in lowercased form.
 	effOut, outSrc := resolveStringPref(parsed.Query.HasOutput, parsed.Query.Output,
 		optStrPtr(boundTemplate, func(rt *store.PrivateRuleRuntime) *string { return rt.Output }),
 		optRuleStrPtr(ownedRule, func(rt *store.PrivateRuleRuntime) *string { return rt.Output }),
 		optCatalogStrPtr(r.catalog.GlobalRuntime, func(rt *store.PrivateRuleRuntime) *string { return rt.Output }),
 		"image")
 	effOut = strings.ToLower(strings.TrimSpace(effOut))
-	plan.preview.Parameters.Output = StringParamView{
-		Requested:  effOut,
-		Effective:  effOut,
-		Source:     outSrc,
-		Applicable: true,
-	}
 	switch effOut {
 	case "video":
 		unsupportedExec = true
-		plan.preview.Parameters.Output.Diagnostic = "output_video_unsupported"
+		plan.preview.Parameters.Output = StringParamView{
+			Requested:  "video",
+			Effective:  "video",
+			Source:     outSrc,
+			Applicable: true,
+			Diagnostic: "output_video_unsupported",
+		}
 		plan.preview.Capabilities.Renderable = false
 		addReason(&plan.preview.Capabilities.ExecuteReasons, "output_video_unsupported")
 		addReason(&plan.preview.Capabilities.RenderReasons, "output_video_unsupported")
 		addDiag("output_video_unsupported", "unsupported", "runtime", "不支持 video 视频输出，不会假装成功或静默降级")
 	case "json":
+		plan.preview.Parameters.Output = StringParamView{
+			Requested:  "json",
+			Effective:  "json",
+			Source:     outSrc,
+			Applicable: true,
+		}
 		plan.preview.Capabilities.Renderable = len(plan.preview.Capabilities.RenderReasons) == 0
 	case "image":
-		plan.preview.Parameters.Output.Diagnostic = "output_image_render_deferred"
+		plan.preview.Parameters.Output = StringParamView{
+			Requested:  "image",
+			Effective:  "image",
+			Source:     outSrc,
+			Applicable: true,
+			Diagnostic: "output_image_render_deferred",
+		}
 		plan.preview.Capabilities.Renderable = false
 		addReason(&plan.preview.Capabilities.RenderReasons, "output_image_render_deferred")
 		addDiag("output_image_render_deferred", "info", "runtime", "已保留 image 输出偏好；结果绘图渲染属后续阶段，当前不承诺实际出图")
 	default:
 		unsupportedExec = true
-		plan.preview.Parameters.Output.Diagnostic = "output_format_unsupported"
+		plan.preview.Parameters.Output = StringParamView{
+			Requested:  "unsupported_value",
+			Effective:  "",
+			Source:     outSrc,
+			Applicable: true,
+			Diagnostic: "output_format_unsupported",
+		}
 		plan.preview.Capabilities.Renderable = false
 		addReason(&plan.preview.Capabilities.ExecuteReasons, "output_format_unsupported")
 		addReason(&plan.preview.Capabilities.RenderReasons, "output_format_unsupported")
-		addDiag("output_format_unsupported", "unsupported", "runtime", "配置或模板中的输出格式未受支持，不会静默降级为 image")
+		addDiag("output_format_unsupported", "unsupported", "runtime", "配置或模板中的输出格式未受支持，原始值已脱敏且不会静默降级为 image")
 	}
 
 	effRT, rtSrc := resolveBoolPref(parsed.Query.HasRealtime, parsed.Query.Realtime,
@@ -1567,6 +1633,169 @@ func (r *Resolver) Resolve(ctx context.Context, in ResolveInput) *ResolvedPlan {
 	return plan
 }
 
+func findReplyCandidate(candidates []ReplyAttachment, id string) (*ReplyAttachment, bool) {
+	if id == "" {
+		return nil, false
+	}
+	var matched *ReplyAttachment
+	for i := range candidates {
+		if candidates[i].ID == id {
+			if matched != nil {
+				return nil, true
+			}
+			c := candidates[i]
+			matched = &c
+		}
+	}
+	return matched, false
+}
+
+func validateHTTPSURLSyntax(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	if !strings.EqualFold(u.Scheme, "https") {
+		return false
+	}
+	return strings.TrimSpace(u.Hostname()) != ""
+}
+
+func applyReplyAttachmentSource(
+	chosen *ReplyAttachment,
+	plan *ResolvedPlan,
+	blocked *bool,
+	unsupportedExec *bool,
+	markMissing func(string),
+	addDiag func(code, severity, scope, msg string),
+	addReason func(dst *[]string, code string),
+) {
+	plan.private.replyAttachment = chosen
+	plan.preview.Source.ReplyRef = chosen.ID
+	switch {
+	case chosen.HasAgeArmor:
+		plan.preview.Source.Category = "age_encrypted"
+		plan.preview.Source.Status = "unsupported"
+		*unsupportedExec = true
+		addReason(&plan.preview.Capabilities.ExecuteReasons, "source_age_encrypted_unsupported")
+		addDiag("source_age_encrypted_unsupported", "unsupported", "source", "已识别 age 加密订阅内容，当前阶段不支持解密且禁止转发给外部转换器")
+	case chosen.HasPlainHTTP:
+		plan.preview.Source.Category = "plaintext_http_url"
+		plan.preview.Source.Status = "unsupported"
+		*unsupportedExec = true
+		addReason(&plan.preview.Capabilities.ExecuteReasons, "source_plaintext_http_unsupported")
+		addDiag("source_plaintext_http_unsupported", "unsupported", "source", "已识别明文 HTTP 来源，当前安全策略不支持读取且禁止猜测转换")
+	case chosen.HasDirectURI:
+		plan.preview.Source.Category = "direct_proxy_uri"
+		plan.preview.Source.Status = "unsupported"
+		*unsupportedExec = true
+		addReason(&plan.preview.Capabilities.ExecuteReasons, "source_direct_uri_unsupported")
+		addDiag("source_direct_uri_unsupported", "unsupported", "source", "已识别直连协议 URI，当前阶段不支持直接解析或发往第三方猜测转换")
+	case chosen.Kind == "text_url" && chosen.URLCount > 1:
+		plan.preview.Source.Category = "ambiguous"
+		plan.preview.Source.Status = "needs_source"
+		markMissing(MissingSource)
+		addDiag("reply_multiple_urls_ambiguous", "warning", "source", "回复文本包含多个 URL，无法自动猜测唯一订阅来源")
+	case chosen.Kind == "document":
+		plan.preview.Source.Category = "reply_document"
+		plan.preview.Source.Resolved = true
+		plan.preview.Source.Status = "resolved"
+		plan.private.sourceCategory = "reply_document"
+	case chosen.Kind == "text_url" && chosen.URLCount == 1:
+		raw := strings.TrimSpace(chosen.RawURL)
+		if strings.HasPrefix(strings.ToLower(raw), "https://") {
+			if !validateHTTPSURLSyntax(raw) {
+				*blocked = true
+				plan.preview.Source.Category = "reply_https_url"
+				plan.preview.Source.Status = "blocked"
+				addReason(&plan.preview.Capabilities.ExecuteReasons, "source_https_url_invalid")
+				addDiag("source_https_url_invalid", "blocker", "source", "回复文本中的 HTTPS 链接缺少有效主机名")
+				return
+			}
+			plan.preview.Source.Category = "reply_https_url"
+			plan.preview.Source.Resolved = true
+			plan.preview.Source.Status = "resolved"
+			plan.private.sourceCategory = "reply_https_url"
+			plan.private.sourceURL = raw
+		} else {
+			plan.preview.Source.Category = "plaintext_http_url"
+			plan.preview.Source.Status = "unsupported"
+			*unsupportedExec = true
+			addReason(&plan.preview.Capabilities.ExecuteReasons, "source_plaintext_http_unsupported")
+			addDiag("source_plaintext_http_unsupported", "unsupported", "source", "回复文本中的链接不是受控 HTTPS 地址")
+		}
+	default:
+		plan.preview.Source.Category = "none"
+		plan.preview.Source.Status = "needs_source"
+		markMissing(MissingSource)
+		addDiag("reply_candidate_unusable", "warning", "source", "回复消息不含可用的文档或唯一 HTTPS 订阅链接")
+	}
+}
+
+func applyOwnedRuleSource(
+	rule *store.OwnedPrivateRule,
+	plan *ResolvedPlan,
+	ownedRule **store.OwnedPrivateRule,
+	blocked *bool,
+	unsupportedExec *bool,
+	addDiag func(code, severity, scope, msg string),
+	addReason func(dst *[]string, code string),
+) {
+	*ownedRule = rule
+	plan.private.privateRule = rule
+	plan.private.sourceCategory = "private_rule"
+	plan.private.sourceURL = rule.Payload.URL
+
+	ruleURLLower := strings.ToLower(strings.TrimSpace(rule.Payload.URL))
+	if strings.HasPrefix(ruleURLLower, "http://") {
+		*unsupportedExec = true
+		plan.preview.Source = PreviewSource{
+			Category:       "private_rule",
+			Resolved:       false,
+			CandidateCount: 1,
+			PrivateRuleRef: "private_rule:" + rule.ID,
+			Status:         "unsupported",
+		}
+		addReason(&plan.preview.Capabilities.ExecuteReasons, "source_plaintext_http_unsupported")
+		addDiag("source_plaintext_http_unsupported", "unsupported", "source", "本人私人规则指向明文 HTTP 地址，当前安全策略不支持读取")
+		return
+	}
+	if isDirectProxyURI(ruleURLLower) {
+		*unsupportedExec = true
+		plan.preview.Source = PreviewSource{
+			Category:       "private_rule",
+			Resolved:       false,
+			CandidateCount: 1,
+			PrivateRuleRef: "private_rule:" + rule.ID,
+			Status:         "unsupported",
+		}
+		addReason(&plan.preview.Capabilities.ExecuteReasons, "source_direct_uri_unsupported")
+		addDiag("source_direct_uri_unsupported", "unsupported", "source", "本人私人规则指向直连协议 URI，当前阶段不支持直接解析")
+		return
+	}
+	if strings.HasPrefix(ruleURLLower, "https://") && !validateHTTPSURLSyntax(rule.Payload.URL) {
+		*blocked = true
+		plan.preview.Source = PreviewSource{
+			Category:       "private_rule",
+			Resolved:       false,
+			CandidateCount: 1,
+			PrivateRuleRef: "private_rule:" + rule.ID,
+			Status:         "blocked",
+		}
+		addReason(&plan.preview.Capabilities.ExecuteReasons, "source_https_url_invalid")
+		addDiag("source_https_url_invalid", "blocker", "source", "本人私人规则中的 HTTPS 地址缺少有效主机名")
+		return
+	}
+
+	plan.preview.Source = PreviewSource{
+		Category:       "private_rule",
+		Resolved:       true,
+		CandidateCount: 1,
+		PrivateRuleRef: "private_rule:" + rule.ID,
+		Status:         "resolved",
+	}
+}
+
 func resolveExplicitSource(
 	ctx context.Context,
 	r *Resolver,
@@ -1583,7 +1812,8 @@ func resolveExplicitSource(
 	trimmed := strings.TrimSpace(rawRef)
 	lower := strings.ToLower(trimmed)
 
-	if explicitKind == "substore_alias" {
+	switch explicitKind {
+	case "substore_alias":
 		if plan.private.principal == nil || !plan.private.principal.CanUseSubStoreResource(trimmed) {
 			*blocked = true
 			plan.preview.Source = PreviewSource{Category: "substore_alias", Status: "blocked"}
@@ -1601,10 +1831,52 @@ func resolveExplicitSource(
 		plan.private.sourceCategory = "substore_alias"
 		plan.private.subStoreAlias = trimmed
 		return
-	}
 
-	if explicitKind == "" || explicitKind == "https_url" {
+	case "https_url":
+		if strings.HasPrefix(lower, "http://") {
+			*unsupportedExec = true
+			plan.preview.Source = PreviewSource{Category: "plaintext_http_url", Resolved: false, CandidateCount: 1, Status: "unsupported"}
+			addReason(&plan.preview.Capabilities.ExecuteReasons, "source_plaintext_http_unsupported")
+			addDiag("source_plaintext_http_unsupported", "unsupported", "source", "已识别明文 HTTP 订阅链接，当前安全策略不支持读取且禁止转发给外部猜测转换")
+			return
+		}
+		if !validateHTTPSURLSyntax(trimmed) {
+			*blocked = true
+			plan.preview.Source = PreviewSource{Category: "https_url", Status: "blocked"}
+			addReason(&plan.preview.Capabilities.ExecuteReasons, "source_https_url_invalid")
+			addDiag("source_https_url_invalid", "blocker", "source", "所选来源不是包含有效主机名的 HTTPS 订阅地址")
+			return
+		}
+		plan.preview.Source = PreviewSource{
+			Category:       "https_url",
+			Resolved:       true,
+			CandidateCount: 1,
+			Status:         "resolved",
+		}
+		plan.private.sourceCategory = "https_url"
+		plan.private.sourceURL = trimmed
+		return
+
+	case "private_rule":
+		// Strictly look up owned active private rule ONLY (never interpret as URL or fallback).
+		rule, err := r.tgAuth.GetOwnedPrivateRule(ctx, in.Actor, trimmed, in.Now)
+		if err != nil {
+			handleOwnedRuleLookupErr(err, plan, blocked, addDiag, addReason)
+			return
+		}
+		applyOwnedRuleSource(rule, plan, ownedRule, blocked, unsupportedExec, addDiag, addReason)
+		return
+
+	case "":
+		// Auto-classify an explicit positional source token (https / http / direct URI / owned private rule).
 		if strings.HasPrefix(lower, "https://") {
+			if !validateHTTPSURLSyntax(trimmed) {
+				*blocked = true
+				plan.preview.Source = PreviewSource{Category: "https_url", Status: "blocked"}
+				addReason(&plan.preview.Capabilities.ExecuteReasons, "source_https_url_invalid")
+				addDiag("source_https_url_invalid", "blocker", "source", "指令中的 HTTPS 订阅地址缺少有效主机名")
+				return
+			}
 			plan.preview.Source = PreviewSource{
 				Category:       "https_url",
 				Resolved:       true,
@@ -1639,80 +1911,48 @@ func resolveExplicitSource(
 			addDiag("source_direct_uri_unsupported", "unsupported", "source", "已识别直连协议 URI，当前阶段不支持直接解析或转发给外部猜测转换")
 			return
 		}
-		if explicitKind == "https_url" {
-			*blocked = true
-			plan.preview.Source = PreviewSource{Category: "none", Status: "blocked"}
-			addReason(&plan.preview.Capabilities.ExecuteReasons, "source_https_url_invalid")
-			addDiag("source_https_url_invalid", "blocker", "source", "所选来源不是有效的 HTTPS 订阅地址")
+		rule, err := r.tgAuth.GetOwnedPrivateRule(ctx, in.Actor, trimmed, in.Now)
+		if err != nil {
+			handleOwnedRuleLookupErr(err, plan, blocked, addDiag, addReason)
 			return
 		}
-	}
+		applyOwnedRuleSource(rule, plan, ownedRule, blocked, unsupportedExec, addDiag, addReason)
+		return
 
-	// Non-URL string -> strict exact case-sensitive owner-only private rule lookup via M07!
-	// Pass in.Now as-is (zero in production -> live in-tx UTC clock inside store!).
-	rule, err := r.tgAuth.GetOwnedPrivateRule(ctx, in.Actor, trimmed, in.Now)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			*blocked = true
-			plan.preview.Source = PreviewSource{Category: "private_rule", Status: "blocked"}
-			addReason(&plan.preview.Capabilities.ExecuteReasons, "source_private_rule_not_found")
-			addDiag("source_private_rule_not_found", "blocker", "source", "未找到当前本人名下已启用的同名私人规则（严格区分大小写，他人及隔离规则不可见）")
-			return
-		}
-		if errors.Is(err, access.ErrForbidden) {
-			*blocked = true
-			plan.preview.Source = PreviewSource{Category: "private_rule", Status: "blocked"}
-			addReason(&plan.preview.Capabilities.ExecuteReasons, "actor_use_not_authorized")
-			addDiag("actor_use_not_authorized", "blocker", "auth", "实时复核权限已失效，拒绝读取本人私人规则")
-			return
-		}
+	default:
+		*blocked = true
+		plan.preview.Source = PreviewSource{Category: "none", Status: "blocked"}
+		addReason(&plan.preview.Capabilities.ExecuteReasons, "selection_source_kind_invalid")
+		addDiag("selection_source_kind_invalid", "blocker", "source", "显式来源选择种类无效，拒绝静默回退")
+		return
+	}
+}
+
+func handleOwnedRuleLookupErr(
+	err error,
+	plan *ResolvedPlan,
+	blocked *bool,
+	addDiag func(code, severity, scope, msg string),
+	addReason func(dst *[]string, code string),
+) {
+	if errors.Is(err, store.ErrNotFound) {
 		*blocked = true
 		plan.preview.Source = PreviewSource{Category: "private_rule", Status: "blocked"}
-		addReason(&plan.preview.Capabilities.ExecuteReasons, "auth_storage_error")
-		addDiag("auth_storage_error", "blocker", "auth", "读取加密私人规则时发生存储异常")
+		addReason(&plan.preview.Capabilities.ExecuteReasons, "source_private_rule_not_found")
+		addDiag("source_private_rule_not_found", "blocker", "source", "未找到当前本人名下已启用的同名私人规则（严格区分大小写，他人及隔离规则不可见）")
 		return
 	}
-
-	*ownedRule = rule
-	plan.private.privateRule = rule
-	plan.private.sourceCategory = "private_rule"
-	plan.private.sourceURL = rule.Payload.URL
-
-	ruleURLLower := strings.ToLower(strings.TrimSpace(rule.Payload.URL))
-	if strings.HasPrefix(ruleURLLower, "http://") {
-		*unsupportedExec = true
-		plan.preview.Source = PreviewSource{
-			Category:       "private_rule",
-			Resolved:       false,
-			CandidateCount: 1,
-			PrivateRuleRef: "private_rule:" + rule.ID,
-			Status:         "unsupported",
-		}
-		addReason(&plan.preview.Capabilities.ExecuteReasons, "source_plaintext_http_unsupported")
-		addDiag("source_plaintext_http_unsupported", "unsupported", "source", "本人私人规则指向明文 HTTP 地址，当前安全策略不支持读取")
+	if errors.Is(err, access.ErrForbidden) {
+		*blocked = true
+		plan.preview.Source = PreviewSource{Category: "private_rule", Status: "blocked"}
+		addReason(&plan.preview.Capabilities.ExecuteReasons, "actor_use_not_authorized")
+		addDiag("actor_use_not_authorized", "blocker", "auth", "实时复核权限已失效，拒绝读取本人私人规则")
 		return
 	}
-	if isDirectProxyURI(ruleURLLower) {
-		*unsupportedExec = true
-		plan.preview.Source = PreviewSource{
-			Category:       "private_rule",
-			Resolved:       false,
-			CandidateCount: 1,
-			PrivateRuleRef: "private_rule:" + rule.ID,
-			Status:         "unsupported",
-		}
-		addReason(&plan.preview.Capabilities.ExecuteReasons, "source_direct_uri_unsupported")
-		addDiag("source_direct_uri_unsupported", "unsupported", "source", "本人私人规则指向直连协议 URI，当前阶段不支持直接解析")
-		return
-	}
-
-	plan.preview.Source = PreviewSource{
-		Category:       "private_rule",
-		Resolved:       true,
-		CandidateCount: 1,
-		PrivateRuleRef: "private_rule:" + rule.ID,
-		Status:         "resolved",
-	}
+	*blocked = true
+	plan.preview.Source = PreviewSource{Category: "private_rule", Status: "blocked"}
+	addReason(&plan.preview.Capabilities.ExecuteReasons, "auth_storage_error")
+	addDiag("auth_storage_error", "blocker", "auth", "读取加密私人规则时发生存储异常")
 }
 
 func looksLikeExplicitSourceToken(s string) bool {

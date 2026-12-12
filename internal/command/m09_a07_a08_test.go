@@ -256,6 +256,8 @@ slaveConfig:
 	durA := int64(7)
 	thrA := int64(2)
 	sortA := "rtt"
+	sortO := "o"
+	sortRas := "ras"
 	limUserThr := int64(4)
 
 	// Seed encrypted SQLite with User A, User B, Admin, Revoked User, and Invite Group!
@@ -337,6 +339,27 @@ slaveConfig:
 					PayloadVersion: store.TrialPayloadFormatVersion,
 					Name:           m09SecretRuleMark,
 					URL:            "https://sub.example.invalid/" + m09SecretURLMark + "?token=abc&x=1+2%203",
+				},
+			},
+			{
+				OwnerKey: "userA", ExactName: "ping_only_sub", Status: store.PrivateRuleStatusActive,
+				Payload: store.PrivateRulePayload{
+					PayloadVersion: store.TrialPayloadFormatVersion,
+					Name:           "ping_only_sub",
+					URL:            "https://sub.example.invalid/r03-ping-only",
+					SlaveIDs:       []string{"east"},
+					Scripts:        []string{"TEST_PING_RTT", "TEST_PING_CONN"},
+					Runtime:        &store.PrivateRuleRuntime{Sort: &sortO},
+				},
+			},
+			{
+				OwnerKey: "userA", ExactName: "no_scripts_sub", Status: store.PrivateRuleStatusActive,
+				Payload: store.PrivateRulePayload{
+					PayloadVersion: store.TrialPayloadFormatVersion,
+					Name:           "no_scripts_sub",
+					URL:            "https://sub.example.invalid/r03-no-scripts",
+					SlaveIDs:       []string{"east"},
+					Runtime:        &store.PrivateRuleRuntime{Sort: &sortRas},
 				},
 			},
 			{
@@ -544,8 +567,13 @@ func TestM09_A07_RegistrationCaseIsolationPermissionsAndLiveClock(t *testing.T) 
 
 	// 7. Plain text commands, unbound command sharing template name (`Probe`), disabled command, invite buttons, deferred built-ins.
 	pText := env.res.Resolve(ctx, ResolveInput{Actor: dmActor(m09UserAUID), RawText: "/notice", Now: env.now})
-	if pText.Status() != StatusTextOnly || pText.Preview().TextResponse != "Synthetic plain notice text" {
-		t.Fatalf("plain text command mismatch: %+v", pText.Preview())
+	textBody, textOK := pText.TextReplyContent()
+	if pText.Status() != StatusTextOnly || !textOK || textBody != "Synthetic plain notice text" ||
+		pText.Preview().TextReply == nil || !pText.Preview().TextReply.Configured || pText.Preview().TextReply.ByteLength != len("Synthetic plain notice text") {
+		t.Fatalf("plain text command mismatch: prev=%+v body=%q ok=%v", pText.Preview(), textBody, textOK)
+	}
+	if pTextJSON, err := json.Marshal(pText.Preview()); err != nil || strings.Contains(strings.ToLower(string(pTextJSON)), "synthetic plain notice text") {
+		t.Fatalf("sanitized PlanPreview MUST NOT echo raw text_only body: err=%v json=%s", err, string(pTextJSON))
 	}
 	pUnboundSameName := env.res.Resolve(ctx, ResolveInput{Actor: dmActor(m09UserAUID), RawText: "/Probe probe", Now: env.now})
 	if pUnboundSameName.Status() != StatusTextOnly {
@@ -701,9 +729,10 @@ func TestM09_A08_SyntaxPrecedenceSortingSanitizationAndCapabilities(t *testing.T
 	ctx := context.Background()
 
 	// 1. Mixed & repeated backend params preserve exact appearance order & exact dedup (no Go map randomization!).
+	//    Use URL source (no personal-rule scripts) so `/speed` exercises its native 6-item entry_default matrix.
 	pMix := env.res.Resolve(ctx, ResolveInput{
 		Actor:   dmActor(m09UserAUID),
-		RawText: "/speed?s=west&sg=north,west&slaves=east,north&slave=west&sort=平均速度降序&d=8&t=2 probe",
+		RawText: "/speed?s=west&sg=north,west&slaves=east,north&slave=west&sort=平均速度降序&d=8&t=2 https://sub.example.invalid/feed",
 		Now:     env.now,
 	})
 	prevMix := pMix.Preview()
@@ -1173,7 +1202,7 @@ func TestM09_PreviewImmutabilitySinglePassDecodeSelectionsAndExampleConfig(t *te
 	// 1. Preview() deep-copy immutability: mutating returned nested pointers/slices MUST NOT alter internal plan preview.
 	pImm := env.res.Resolve(ctx, ResolveInput{
 		Actor:   dmActor(m09UserAUID),
-		RawText: "/speed?s=east&sort=ras probe",
+		RawText: "/speed?s=east&sort=ras https://sub.example.invalid/imm",
 		Now:     env.now,
 	})
 	if pImm.Status() != StatusCandidateReady {
@@ -1309,5 +1338,441 @@ func TestM09_PreviewImmutabilitySinglePassDecodeSelectionsAndExampleConfig(t *te
 	if len(exCat.Commands) != 6 || len(exCat.Templates) != 2 || len(exCat.Backends) != 4 {
 		t.Fatalf("unexpected example catalog counts: cmds=%d tpls=%d backends=%d",
 			len(exCat.Commands), len(exCat.Templates), len(exCat.Backends))
+	}
+}
+
+func TestM09_R01_StrictExplicitSourceSelectionAndHTTPSHostValidation(t *testing.T) {
+	ctx := context.Background()
+	env := newM09Env(t, "")
+	actor := dmActor(m09UserAUID)
+
+	oneDoc := ReplyContext{
+		Present:     true,
+		UseAsSource: false,
+		Candidates: []ReplyAttachment{
+			{ID: "att#1", Kind: "document", Filename: "doc1.yaml", SizeBytes: 256, HasContent: true},
+		},
+	}
+	twoDocs := ReplyContext{
+		Present:     true,
+		UseAsSource: false,
+		Candidates: []ReplyAttachment{
+			{ID: "att#1", Kind: "document", Filename: "doc1.yaml", SizeBytes: 256, HasContent: true},
+			{ID: "att#2", Kind: "document", Filename: "doc2.yaml", SizeBytes: 512, HasContent: true},
+		},
+	}
+
+	// --- Astra R01 Repro 1: `/scan https://example.invalid/in` + 1 reply doc `att#1` ---
+	// 1a. No explicit selection -> ambiguous `needs_source` (2 candidates).
+	pAmb := env.res.Resolve(ctx, ResolveInput{
+		Actor:   actor,
+		RawText: "/scan https://example.invalid/in",
+		Reply:   oneDoc,
+		Now:     env.now,
+	})
+	if pAmb.Status() != StatusNeedsSelection || !reflect.DeepEqual(pAmb.Preview().MissingItems, []string{MissingSource}) ||
+		pAmb.Preview().Source.CandidateCount != 2 || pAmb.Preview().Capabilities.Executable {
+		t.Fatalf("competing URL + 1 reply doc without selection must require selection: %+v", pAmb.Preview())
+	}
+
+	// 1b. Invalid reply candidate ID `att#missing` MUST BLOCK (NEVER silently pick `att#1`!).
+	pBadID := env.res.Resolve(ctx, ResolveInput{
+		Actor:     actor,
+		RawText:   "/scan https://example.invalid/in",
+		Reply:     oneDoc,
+		Selection: SelectionOverrides{SourceKind: "reply_candidate", SourceRef: "att#missing"},
+		Now:       env.now,
+	})
+	if pBadID.Status() != StatusBlocked || pBadID.Preview().Capabilities.Executable ||
+		!hasDiagCode(pBadID.Preview().Diagnostics, "reply_candidate_not_found") || pBadID.Preview().Source.ReplyRef != "" {
+		t.Fatalf("invalid reply_candidate ID with 1 reply doc MUST block, NEVER pick att#1: %+v", pBadID.Preview())
+	}
+
+	// 1c. Exact valid reply candidate ID `att#1` succeeds.
+	pGoodDoc := env.res.Resolve(ctx, ResolveInput{
+		Actor:     actor,
+		RawText:   "/scan https://example.invalid/in",
+		Reply:     oneDoc,
+		Selection: SelectionOverrides{SourceKind: "reply_candidate", SourceRef: "att#1"},
+		Now:       env.now,
+	})
+	if pGoodDoc.Status() != StatusCandidateReady || pGoodDoc.Preview().Source.Category != "reply_document" || pGoodDoc.Preview().Source.ReplyRef != "att#1" {
+		t.Fatalf("valid reply_candidate ID att#1 must succeed: %+v", pGoodDoc.Preview())
+	}
+
+	// 1d. Exact valid HTTPS URL candidate succeeds; mismatched HTTPS URL MUST BLOCK.
+	pGoodURL := env.res.Resolve(ctx, ResolveInput{
+		Actor:     actor,
+		RawText:   "/scan https://example.invalid/in",
+		Reply:     oneDoc,
+		Selection: SelectionOverrides{SourceKind: "https_url", SourceRef: "https://example.invalid/in"},
+		Now:       env.now,
+	})
+	if pGoodURL.Status() != StatusCandidateReady || pGoodURL.Preview().Source.Category != "https_url" {
+		t.Fatalf("exact matching https_url selection must succeed: %+v", pGoodURL.Preview())
+	}
+	pWrongURL := env.res.Resolve(ctx, ResolveInput{
+		Actor:     actor,
+		RawText:   "/scan https://example.invalid/in",
+		Reply:     oneDoc,
+		Selection: SelectionOverrides{SourceKind: "https_url", SourceRef: "https://example.invalid/different"},
+		Now:       env.now,
+	})
+	if pWrongURL.Status() != StatusBlocked || pWrongURL.Preview().Capabilities.Executable ||
+		!hasDiagCode(pWrongURL.Preview().Diagnostics, "selection_source_not_in_candidates") {
+		t.Fatalf("mismatched https_url ref MUST block: %+v", pWrongURL.Preview())
+	}
+
+	// --- Astra R01 Repro 2: Same URL + reply doc, Selection `{private_rule, probe}` NOT in current candidates ---
+	pOutOfSet := env.res.Resolve(ctx, ResolveInput{
+		Actor:     actor,
+		RawText:   "/scan https://example.invalid/in",
+		Reply:     oneDoc,
+		Selection: SelectionOverrides{SourceKind: "private_rule", SourceRef: "probe"},
+		Now:       env.now,
+	})
+	if pOutOfSet.Status() != StatusBlocked || pOutOfSet.Preview().Capabilities.Executable ||
+		!hasDiagCode(pOutOfSet.Preview().Diagnostics, "selection_source_not_in_candidates") ||
+		pOutOfSet.Preview().Source.Category == "https_url" {
+		t.Fatalf("out-of-set private_rule selection MUST block (NEVER silently pick https_url): %+v", pOutOfSet.Preview())
+	}
+
+	// --- Astra R01 Repro 3: `/scan` with ZERO reply attachments, Selection `{reply_candidate, probe}` ---
+	pNoReply := env.res.Resolve(ctx, ResolveInput{
+		Actor:     actor,
+		RawText:   "/scan",
+		Selection: SelectionOverrides{SourceKind: "reply_candidate", SourceRef: "probe"},
+		Now:       env.now,
+	})
+	if pNoReply.Status() != StatusBlocked || pNoReply.Preview().Capabilities.Executable ||
+		!hasDiagCode(pNoReply.Preview().Diagnostics, "reply_candidate_not_found") ||
+		pNoReply.Preview().Source.Category == "private_rule" {
+		t.Fatalf("reply_candidate selection with 0 reply attachments MUST block (NEVER fall back to private_rule): %+v", pNoReply.Preview())
+	}
+
+	// --- Zero / Single / Multi candidate controls & placeholder preservation ---
+	// 0 reply candidates + valid explicit private_rule selection -> succeeds; https_url selection with rule name -> blocks!
+	pZeroValidRule := env.res.Resolve(ctx, ResolveInput{
+		Actor:     actor,
+		RawText:   "/scan",
+		Selection: SelectionOverrides{SourceKind: "private_rule", SourceRef: "probe"},
+		Now:       env.now,
+	})
+	if pZeroValidRule.Status() != StatusCandidateReady || pZeroValidRule.Preview().Source.Category != "private_rule" {
+		t.Fatalf("0 candidates + explicit private_rule=probe must succeed: %+v", pZeroValidRule.Preview())
+	}
+	pZeroWrongKind := env.res.Resolve(ctx, ResolveInput{
+		Actor:     actor,
+		RawText:   "/scan",
+		Selection: SelectionOverrides{SourceKind: "https_url", SourceRef: "probe"},
+		Now:       env.now,
+	})
+	if pZeroWrongKind.Status() != StatusBlocked || !hasDiagCode(pZeroWrongKind.Preview().Diagnostics, "source_https_url_invalid") {
+		t.Fatalf("https_url selection with non-URL ref MUST block (never fall back to private_rule): %+v", pZeroWrongKind.Preview())
+	}
+	for _, badSel := range []SelectionOverrides{
+		{SourceKind: "unknown_kind", SourceRef: "probe"},
+		{SourceKind: "private_rule", SourceRef: ""},
+		{SourceKind: "", SourceRef: "probe"},
+	} {
+		pBad := env.res.Resolve(ctx, ResolveInput{Actor: actor, RawText: "/scan", Selection: badSel, Now: env.now})
+		if pBad.Status() != StatusBlocked || pBad.Preview().Capabilities.Executable {
+			t.Fatalf("malformed selection %+v MUST block: %+v", badSel, pBad.Preview())
+		}
+	}
+
+	// Single reply candidate with UseAsSource=true: no selection keeps arbitrary placeholder; bad ID blocks!
+	oneDocAsSource := ReplyContext{Present: true, UseAsSource: true, Candidates: oneDoc.Candidates}
+	pSingleAuto := env.res.Resolve(ctx, ResolveInput{
+		Actor:   actor,
+		RawText: "/scan × HK",
+		Reply:   oneDocAsSource,
+		Now:     env.now,
+	})
+	if pSingleAuto.Status() != StatusCandidateReady || !pSingleAuto.Preview().Source.PlaceholderUsed ||
+		pSingleAuto.Preview().Source.ReplyRef != "att#1" || pSingleAuto.private.includePattern != "HK" {
+		t.Fatalf("single UseAsSource reply with arbitrary placeholder must auto-select att#1: %+v", pSingleAuto.Preview())
+	}
+	pSingleBadID := env.res.Resolve(ctx, ResolveInput{
+		Actor:     actor,
+		RawText:   "/scan × HK",
+		Reply:     oneDocAsSource,
+		Selection: SelectionOverrides{SourceKind: "reply_candidate", SourceRef: "att#missing"},
+		Now:       env.now,
+	})
+	if pSingleBadID.Status() != StatusBlocked || !hasDiagCode(pSingleBadID.Preview().Diagnostics, "reply_candidate_not_found") {
+		t.Fatalf("single UseAsSource reply with invalid ID MUST block: %+v", pSingleBadID.Preview())
+	}
+
+	// Two reply candidates: no selection -> needs_source; valid ID `att#2` -> ready; invalid ID -> blocked!
+	pMultiNone := env.res.Resolve(ctx, ResolveInput{Actor: actor, RawText: "/scan", Reply: twoDocs, Now: env.now})
+	if pMultiNone.Status() != StatusNeedsSelection || !reflect.DeepEqual(pMultiNone.Preview().MissingItems, []string{MissingSource}) {
+		t.Fatalf("2 reply candidates without selection must return needs_source: %+v", pMultiNone.Preview())
+	}
+	pMultiOK := env.res.Resolve(ctx, ResolveInput{
+		Actor:     actor,
+		RawText:   "/scan",
+		Reply:     twoDocs,
+		Selection: SelectionOverrides{SourceKind: "reply_candidate", SourceRef: "att#2"},
+		Now:       env.now,
+	})
+	if pMultiOK.Status() != StatusCandidateReady || pMultiOK.Preview().Source.ReplyRef != "att#2" {
+		t.Fatalf("2 reply candidates + valid att#2 must succeed: %+v", pMultiOK.Preview())
+	}
+	pMultiBad := env.res.Resolve(ctx, ResolveInput{
+		Actor:     actor,
+		RawText:   "/scan",
+		Reply:     twoDocs,
+		Selection: SelectionOverrides{SourceKind: "reply_candidate", SourceRef: "att#missing"},
+		Now:       env.now,
+	})
+	if pMultiBad.Status() != StatusBlocked || !hasDiagCode(pMultiBad.Preview().Diagnostics, "reply_candidate_not_found") {
+		t.Fatalf("2 reply candidates + missing ID MUST block: %+v", pMultiBad.Preview())
+	}
+
+	// Competing private_rule `probe` + reply doc `att#1`: exact private_rule succeeds; other rule blocks!
+	pCompRuleOK := env.res.Resolve(ctx, ResolveInput{
+		Actor:     actor,
+		RawText:   "/scan probe",
+		Reply:     oneDoc,
+		Selection: SelectionOverrides{SourceKind: "private_rule", SourceRef: "probe"},
+		Now:       env.now,
+	})
+	if pCompRuleOK.Status() != StatusCandidateReady || pCompRuleOK.Preview().Source.Category != "private_rule" {
+		t.Fatalf("competing probe + att#1 with exact private_rule=probe must succeed: %+v", pCompRuleOK.Preview())
+	}
+	pCompRuleWrong := env.res.Resolve(ctx, ResolveInput{
+		Actor:     actor,
+		RawText:   "/scan probe",
+		Reply:     oneDoc,
+		Selection: SelectionOverrides{SourceKind: "private_rule", SourceRef: "other_rule"},
+		Now:       env.now,
+	})
+	if pCompRuleWrong.Status() != StatusBlocked || !hasDiagCode(pCompRuleWrong.Preview().Diagnostics, "selection_source_not_in_candidates") {
+		t.Fatalf("competing probe + att#1 with wrong private_rule MUST block: %+v", pCompRuleWrong.Preview())
+	}
+
+	// --- Empty-host HTTPS URL rejection ---
+	for _, emptyHostCmd := range []string{
+		"/scan https://",
+		"/scan https:///path-only",
+		"/scan https://:443/no-host",
+	} {
+		pEmpty := env.res.Resolve(ctx, ResolveInput{Actor: actor, RawText: emptyHostCmd, Now: env.now})
+		if pEmpty.Status() != StatusBlocked || pEmpty.Preview().Capabilities.Executable ||
+			!hasDiagCode(pEmpty.Preview().Diagnostics, "source_https_url_invalid") {
+			t.Fatalf("empty-host HTTPS URL %q MUST block: %+v", emptyHostCmd, pEmpty.Preview())
+		}
+	}
+	pEmptyReplyURL := env.res.Resolve(ctx, ResolveInput{
+		Actor:   actor,
+		RawText: "/scan",
+		Reply: ReplyContext{
+			Present:     true,
+			UseAsSource: true,
+			Candidates:  []ReplyAttachment{{ID: "att#empty", Kind: "text_url", URLCount: 1, RawURL: "https://"}},
+		},
+		Now: env.now,
+	})
+	if pEmptyReplyURL.Status() != StatusBlocked || !hasDiagCode(pEmptyReplyURL.Preview().Diagnostics, "source_https_url_invalid") {
+		t.Fatalf("reply text_url with empty HTTPS host MUST block: %+v", pEmptyReplyURL.Preview())
+	}
+}
+
+func TestM09_R02_PlanPreviewSanitizationTextReplyAndUnknownOutput(t *testing.T) {
+	ctx := context.Background()
+	env := newM09Env(t, "")
+	actor := dmActor(m09UserAUID)
+
+	const (
+		textMarker   = "R02_SYNTH_TEXT_URL_AbCdEf77"
+		outputMarker = "R02_SYNTH_OUTPUT_URL_XyZ889"
+	)
+
+	r02YAML := `log-level: info
+bot:
+  bot-token: "9988776655:SYNTH_R02_TOKEN"
+  commands:
+    - name: notice
+      text: "Check https://example.invalid/` + textMarker + `?tok=secret"
+      enable: true
+    - name: plain_ok
+      text: "Ordinary harmless notice"
+      enable: true
+    - name: bad_out_scan
+      rule: BadOutTpl
+      enable: true
+    - name: good_scan
+      rule: GoodTpl
+      enable: true
+rules:
+  - name: BadOutTpl
+    slaveid: "east"
+    script:
+      - TEST_PING_RTT
+    runtime:
+      sort: "rtt"
+      output: "https://example.invalid/` + outputMarker + `?k=1"
+  - name: GoodTpl
+    slaveid: "east"
+    script:
+      - TEST_PING_RTT
+    runtime:
+      sort: "rtt"
+      output: "json"
+slaveConfig:
+  slaves:
+    - id: "east"
+      type: miaospeed
+      address: "east.example.invalid:443"
+      tls: true
+      invoker: "100001"
+      token: "synth-r02-east-tok"
+`
+	cat, err := migrate.LoadStaticCatalogBytes([]byte(r02YAML), "")
+	if err != nil {
+		t.Fatalf("LoadStaticCatalogBytes: %v", err)
+	}
+	res, err := NewResolver(cat, env.tgAuth)
+	if err != nil {
+		t.Fatalf("NewResolver: %v", err)
+	}
+
+	assertNoCaseNormalizedLeak := func(label string, p *ResolvedPlan, markers ...string) {
+		t.Helper()
+		b, err := json.Marshal(p.Preview())
+		if err != nil {
+			t.Fatalf("%s: json.Marshal(Preview): %v", label, err)
+		}
+		raw := string(b)
+		lower := strings.ToLower(raw)
+		for _, m := range markers {
+			if strings.Contains(raw, m) || strings.Contains(lower, strings.ToLower(m)) {
+				t.Fatalf("%s: PlanPreview JSON leaked marker %q (case-insensitive check failed):\n%s", label, m, raw)
+			}
+		}
+	}
+
+	// 1. Text command containing URL marker -> status=text_only, actual text accessible via TextReplyContent(),
+	//    sanitized PlanPreview JSON contains ZERO raw URL or marker (exact or lowercased)!
+	pNotice := res.Resolve(ctx, ResolveInput{Actor: actor, RawText: "/notice", Now: env.now})
+	if pNotice.Status() != StatusTextOnly || pNotice.Preview().TextReply == nil || !pNotice.Preview().TextReply.Configured {
+		t.Fatalf("/notice must remain text_only with metadata: %+v", pNotice.Preview())
+	}
+	body, ok := pNotice.TextReplyContent()
+	if !ok || !strings.Contains(body, textMarker) {
+		t.Fatalf("TextReplyContent must deliver actual reply text for chat adapter: ok=%v body=%q", ok, body)
+	}
+	assertNoCaseNormalizedLeak("text_only_with_url", pNotice, textMarker, "example.invalid")
+	pNotice.ClearSensitive()
+	if cleared, ok := pNotice.TextReplyContent(); ok || cleared != "" {
+		t.Fatalf("ClearSensitive must wipe TextReplyContent: ok=%v body=%q", ok, cleared)
+	}
+
+	// Ordinary harmless text command stays usable via TextReplyContent() while keeping PlanPreview sanitized.
+	pPlain := res.Resolve(ctx, ResolveInput{Actor: actor, RawText: "/plain_ok", Now: env.now})
+	plainBody, plainOK := pPlain.TextReplyContent()
+	if pPlain.Status() != StatusTextOnly || !plainOK || plainBody != "Ordinary harmless notice" {
+		t.Fatalf("/plain_ok must remain usable: status=%s ok=%v body=%q", pPlain.Status(), plainOK, plainBody)
+	}
+	assertNoCaseNormalizedLeak("text_only_plain", pPlain, "Ordinary harmless notice")
+
+	// 2. Unknown runtime.output containing URL marker -> status=unsupported, output.requested="unsupported_value",
+	//    output.effective="", and ZERO case-normalized leak of marker or URL!
+	pBadOut := res.Resolve(ctx, ResolveInput{Actor: actor, RawText: "/bad_out_scan probe", Now: env.now})
+	pvBad := pBadOut.Preview()
+	if pvBad.Status != StatusUnsupported || !hasDiagCode(pvBad.Diagnostics, "output_format_unsupported") ||
+		pvBad.Parameters.Output.Requested != "unsupported_value" || pvBad.Parameters.Output.Effective != "" ||
+		pvBad.Parameters.Output.Source != "template" {
+		t.Fatalf("unknown runtime.output must report unsupported_value without echoing raw config: %+v", pvBad)
+	}
+	assertNoCaseNormalizedLeak("unsupported_output", pBadOut, outputMarker, "example.invalid", m09UserAUIDStr, m09SecretURLMark)
+
+	// 3. Success (candidate_ready) & Blocked JSON checks with case-normalized leak assertions!
+	pOK := res.Resolve(ctx, ResolveInput{Actor: actor, RawText: "/good_scan probe", Now: env.now})
+	if pOK.Status() != StatusCandidateReady {
+		t.Fatalf("expected candidate_ready: %+v", pOK.Preview())
+	}
+	assertNoCaseNormalizedLeak("candidate_ready", pOK, m09UserAUIDStr, m09SecretURLMark, "probe")
+
+	pBlk := res.Resolve(ctx, ResolveInput{Actor: actor, RawText: "/good_scan https://example.invalid/" + outputMarker, Selection: SelectionOverrides{SourceKind: "reply_candidate", SourceRef: "att#missing"}, Now: env.now})
+	if pBlk.Status() != StatusBlocked {
+		t.Fatalf("expected blocked: %+v", pBlk.Preview())
+	}
+	assertNoCaseNormalizedLeak("blocked", pBlk, outputMarker, "example.invalid", m09UserAUIDStr)
+}
+
+func TestM09_R03_SpeedCheckPrecedenceAndTopoPreservation(t *testing.T) {
+	ctx := context.Background()
+	env := newM09Env(t, "")
+	actor := dmActor(m09UserAUID)
+
+	// 1. Control: `/test ping_only_sub` -> personal_rule, 2 items, mode=ping.
+	pTest := env.res.Resolve(ctx, ResolveInput{Actor: actor, RawText: "/test ping_only_sub", Now: env.now})
+	if pTest.Status() != StatusCandidateReady || pTest.Preview().Checks.Source != "personal_rule" ||
+		len(pTest.Preview().Checks.Items) != 2 || pTest.Preview().Checks.Mode != "ping" {
+		t.Fatalf("/test ping_only_sub expected personal_rule/2/ping: %+v", pTest.Preview().Checks)
+	}
+
+	// 2. R03 Core Fix: `/speed ping_only_sub` MUST respect personal_rule's explicit 2-item latency matrix (NO silent download upgrade!).
+	pSpeedRule := env.res.Resolve(ctx, ResolveInput{Actor: actor, RawText: "/speed ping_only_sub", Now: env.now})
+	if pSpeedRule.Status() != StatusCandidateReady || pSpeedRule.Preview().Checks.Source != "personal_rule" ||
+		len(pSpeedRule.Preview().Checks.Items) != 2 || pSpeedRule.Preview().Checks.Mode != "ping" {
+		t.Fatalf("/speed ping_only_sub MUST inherit personal_rule (2 items, ping) instead of entry_default: %+v", pSpeedRule.Preview().Checks)
+	}
+
+	// 3. Control (no personal rule scripts - URL): `/speed` uses full native 6-item entry_default incl. UDP_TYPE!
+	pSpeedURL := env.res.Resolve(ctx, ResolveInput{
+		Actor:   actor,
+		RawText: "/speed?s=east&sort=o https://sub.example.invalid/sub",
+		Now:     env.now,
+	})
+	if pSpeedURL.Status() != StatusCandidateReady || pSpeedURL.Preview().Checks.Source != "entry_default" ||
+		len(pSpeedURL.Preview().Checks.Items) != 6 || pSpeedURL.Preview().Checks.Mode != "speed" {
+		t.Fatalf("/speed with URL must use 6-item entry_default: %+v", pSpeedURL.Preview().Checks)
+	}
+	foundUDP := false
+	for _, it := range pSpeedURL.Preview().Checks.Items {
+		if it.Identifier == "builtin:UDP_TYPE" {
+			foundUDP = true
+		}
+	}
+	if !foundUDP {
+		t.Fatalf("/speed entry_default MUST retain UDP_TYPE: %+v", pSpeedURL.Preview().Checks.Items)
+	}
+
+	// 4. Control (personal rule WITHOUT scripts): `/speed no_scripts_sub` falls through to 6-item entry_default!
+	pSpeedNoScripts := env.res.Resolve(ctx, ResolveInput{Actor: actor, RawText: "/speed no_scripts_sub", Now: env.now})
+	if pSpeedNoScripts.Status() != StatusCandidateReady || pSpeedNoScripts.Preview().Checks.Source != "entry_default" ||
+		len(pSpeedNoScripts.Preview().Checks.Items) != 6 || pSpeedNoScripts.Preview().Checks.Mode != "speed" {
+		t.Fatalf("/speed with personal rule lacking scripts must use 6-item entry_default: %+v", pSpeedNoScripts.Preview().Checks)
+	}
+
+	// 5. Control (explicit query override): `/speed?script=TEST_PING_RTT&sort=o ping_only_sub` -> query, 1 item, ping!
+	pSpeedQuery := env.res.Resolve(ctx, ResolveInput{
+		Actor:   actor,
+		RawText: "/speed?script=TEST_PING_RTT&sort=o ping_only_sub",
+		Now:     env.now,
+	})
+	if pSpeedQuery.Status() != StatusCandidateReady || pSpeedQuery.Preview().Checks.Source != "query" ||
+		len(pSpeedQuery.Preview().Checks.Items) != 1 || pSpeedQuery.Preview().Checks.Mode != "ping" {
+		t.Fatalf("/speed explicit query script must win: %+v", pSpeedQuery.Preview().Checks)
+	}
+
+	// 6. Control (template over personal rule): `/scan probe` -> template overrides personal rule's scripts!
+	pTplOverRule := env.res.Resolve(ctx, ResolveInput{Actor: actor, RawText: "/scan probe", Now: env.now})
+	if pTplOverRule.Status() != StatusCandidateReady || pTplOverRule.Preview().Checks.Source != "template" {
+		t.Fatalf("/scan probe must prefer template scripts over personal_rule: %+v", pTplOverRule.Preview().Checks)
+	}
+
+	// 7. Control (`/topo` / `/analyze` preservation): separate GEOIP_INBOUND + GEOIP_OUTBOUND & privacy constraints remain intact!
+	for _, topoCmd := range []string{"/topo?s=east ping_only_sub", "/analyze?s=east ping_only_sub"} {
+		pTopo := env.res.Resolve(ctx, ResolveInput{Actor: actor, RawText: topoCmd, Now: env.now})
+		pv := pTopo.Preview()
+		if pv.Status != StatusUnsupported || pv.Checks.Source != "entry_default" || len(pv.Checks.Items) != 2 ||
+			pv.Checks.Items[0].Identifier != "builtin:GEOIP_INBOUND" || pv.Checks.Items[1].Identifier != "builtin:GEOIP_OUTBOUND" ||
+			pv.Sort.Effective != string(SortTopoInternal) {
+			t.Fatalf("%q must preserve separate GEOIP_INBOUND/OUTBOUND and topo_internal sort: %+v", topoCmd, pv)
+		}
 	}
 }

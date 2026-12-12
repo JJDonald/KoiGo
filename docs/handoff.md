@@ -4,9 +4,10 @@
 
 先读 [v0.3.3 开发与验收规范](v0.3.3-spec.md)、[M09 指令解析与预览使用说明](v0.3.3-m09-usage.md)，结合 [Koipy 指令与规则](koipy-inventory.md)、[预检说明](v0.3.1-usage.md) 和 [M07 权限接口](v0.3.2-management-api.md) 核对。已验收代码基线为 `dcfa15a`（规范提交 `8fd7c9f`）。
 
-1. **M09（Issue #22，已完成，等待 Astra 中期独立验收）**：
+1. **M09（Issue #22，已完成第一轮 R01–R03 修复，等待 Astra 第二轮中期独立验收）**：
    - `internal/migrate/static_catalog.go`：从 M01–M04 抽取只读静态目录 `LoadStaticCatalog` / `LoadStaticCatalogBytes` 与共享 `ResolveChecks`（排除 `admin`/`user`/`inviteGroup` 与全部私人 URL，保留 20 项官方预留检测项与 M04 统一 `rank` 稳定混排、`topo`/`analyze` 同族状态及保守 `pipeline` 调度解析）。
-   - `internal/command`（`types.go`、`sort.go`、`parser.go`、`resolver.go`、`m09_a07_a08_test.go`）：交付完全配置驱动的 `bot.commands[]` 注册（零硬编码）、静态模板与本人加密私人规则双路径精确区分大小写隔离、M07 零时间透传实时鉴权（含受控锁等待跨到期回归与 `DecideFullIP` 独立裁决）、Koipy 原生查询/位置参数单次解码与别名保序去重、`d=61` 越界忽略告警 / `d=45` 及线程超限阻断（绝不静默截断）、9 种排序别名/中文名及纯结果视图稳定排序、`CapabilitySummary` 四维能力区分、`PlanPreview` 严格脱敏与深拷贝隔离（禁止对 `ResolvedPlan` 直接 JSON 序列化）。
+   - `internal/command`（`types.go`、`sort.go`、`parser.go`、`resolver.go`、`m09_a07_a08_test.go`）：交付完全配置驱动的 `bot.commands[]` 注册（零硬编码）、静态模板与本人加密私人规则双路径精确区分大小写隔离、M07 零时间透传实时鉴权（含受控锁等待跨到期回归与 `DecideFullIP` 独立裁决）、严格区分无选择与显式来源选择并逐项核对当前候选集合（含空主机 `https://` 拒绝，R01）、`PlanPreview` 与 `TextReplyContent()` 业务正文分离且 `output` 白名单先行校验防配置原文/大小写归一化泄露（R02）、按规范 §5.1 修正 `/speed` 矩阵继承顺序为 `query > template > personal_rule > entry_default` 并保留无矩阵完整 6 项含 `UDP_TYPE` 及 `/topo` 独立方向与隐私约束（R03）、Koipy 原生查询/位置参数单次解码与别名保序去重、`d=61` 越界忽略告警 / `d=45` 及线程超限阻断（绝不静默截断）、9 种排序别名/中文名及纯结果视图稳定排序、`CapabilitySummary` 四维能力区分与深拷贝隔离。
+   - **留待 M17 衔接记录（自定义完整 IP 拓扑指令）**：M09 仅对内置 `CommandKindTopo`（`/topo`、`/analyze`）触发 M07 `DecideFullIP`，显式绑定双 GEO 的自定义模板指令当前保守按普通命令拒绝完整 IP；M17 接入前须定义受信的专用拓扑指令分类并与 M07 `AllowedFullIPCommands` 严格对齐，严禁放宽普通拓扑权限或仅按指令名/任意 GEO 检测项/白名单外别名直接放行。
    - 离线合成交付：[examples/koipy-m09-resolve.synthetic.yaml](../examples/koipy-m09-resolve.synthetic.yaml)、[examples/m09-resolve-demo/main.go](../examples/m09-resolve-demo/main.go) 与 [docs/v0.3.3-m09-usage.md](v0.3.3-m09-usage.md)。未拉取订阅、未修改调度器、未启动 Telegram 机器人、未触碰生产环境。
 2. **M10 → M11（暂未开始，等待 M09 中期验收通过后推进）**：中期验收通过后，依次交付受控输入与过滤（A09–A10）、逐后端任务计划和三种调度模式（A11–A14）。分别提交，完成后等待综合验收，不提前进入 v0.3.4。
 3. 仅使用合成配置、临时隔离库与本机回环，不启用真实 Bot，不接入生产或真实订阅。交付边界是任务构建与执行，不是机器人交互或绘图。
