@@ -1,11 +1,19 @@
-# 开发交接：v0.3.2 · 隔离试迁移与授权
+# 开发交接：v0.3.3 · 指令、订阅与多后端任务构建
 
-**Neon 已完成 v0.3.2 全部阶段（M06 #19、M07 #20、M08 #21），停下等待 Astra 综合独立验收，未提前进入 v0.3.3。** 详见 [v0.3.2 开发规范](v0.3.2-spec.md)、[M06 使用、迁移与恢复说明](v0.3.2-m06-usage.md)、[M07/M08 身份与门户管理 API 说明](v0.3.2-management-api.md)、[存储契约](v0.2-storage.md) 和 [迁移差异](migration.md)。基线 `2c43050` 已通过 v0.3.1 第二轮独立只读验收，M06 提交 `1b77f05` 已通过 Astra 第二轮中期独立验收（A01–A04 全通过）。本阶段全部验收仅使用合成输入、临时隔离库与本机回环，**不代表已批准导入生产或真实门户已无缝接入**。
+**Neon 当前只做 M09。** 先读 [v0.3.3 开发与验收规范](v0.3.3-spec.md) 第 1–3、6 节，结合 [Koipy 指令与规则](koipy-inventory.md)、[预检说明](v0.3.1-usage.md) 和 [M07 权限接口](v0.3.2-management-api.md) 开发。已验收代码基线为 `dcfa15a`，开发从包含本规范的最新 main 开始。
+
+1. **M09**：交付可离线运行的命令解析、模板与本人订阅组合、参数来源和脱敏选择预览。用合成数据提交 A07–A08 的可复现证据和提交号，**停止，等待 Astra 中期独立验收**。不拉取订阅，不改调度器。
+2. **M10 → M11**：中期验收通过后，依次交付受控输入与过滤（A09–A10）、逐后端任务计划和三种调度模式（A11–A14）。分别提交，完成后等待综合验收，不提前进入 v0.3.4。
+3. 仅使用合成配置、临时隔离库与本机回环，不启用真实 Bot，不接入生产或真实订阅。交付边界是任务构建与执行，不是机器人交互或绘图。
+
+## v0.3.2 历史交接（M06–M08 已通过综合独立验收）
+
+**`dcfa15a` 已通过 Astra 第四轮综合独立验收，A01–A06 全部通过。** 详见 [v0.3.2 开发规范](v0.3.2-spec.md)、[M06 使用、迁移与恢复说明](v0.3.2-m06-usage.md)、[M07/M08 身份与门户管理 API 说明](v0.3.2-management-api.md)、[存储契约](v0.2-storage.md) 和 [迁移差异](migration.md)。基线 `2c43050` 已通过 v0.3.1 第二轮独立只读验收，M06 提交 `1b77f05` 已通过 Astra 第二轮中期独立验收（A01–A04 全通过）。本阶段全部验收仅使用合成输入、临时隔离库与本机回环，**不代表已批准导入生产或真实门户已无缝接入**。
 
 1. **M06（Issue #19，已通过 Astra 中期独立验收，基线 `1b77f05`）**：已交付 `koigo migrate plan` / `koigo migrate apply`、独立双密钥 AES-256-GCM 加密与分域 HMAC、schema v2 → v3 增量事务升级（兼容原生 v0.2 且不向 `serve` 新增强制密钥）、全派生路径（含 `-journal`/`.lock`/`-wal`/`-shm` 及硬软链接别名与游离侧车文件）冲突保护、35 项规则 `RuntimeConfig` 全量无损映射与 `legacy_limits` 隔离、`m06-v2`/`format_version=2` 旧有损批次版本隔离、独占锁与单事务回滚/可识别空库安全续跑/`commit_unknown` 核对指引，A01–A04 全部通过。
-2. **M07（Issue #20，已完成并修复 R01，待第二轮综合验收）**：已交付 `internal/store/grants.go`（零缓存实时只读授权查询、单事务单主体授权变更、区分有效期内续期与失效/自然到期后重授并在失效重授或撤权时同事务清除残留 `full_ip`、仅本人活跃私人规则解密、加密元数据校验）与 `internal/access/telegram.go`（无损 64 位个人 UID/负群 ID 解析、四类身份隔离、`TelegramPolicy` 默认拒绝不放宽、完整 IP 独立 Fail-Closed 判定含 UTC `now >= expires_at` 边界与默认关闭管理员豁免）；配套 A05 及 R01 自然到期/续期/旧收据重放/重启回归测试。
-3. **M08（Issue #21，已完成并修复 R02，待第二轮综合验收）**：已交付 `internal/management`（独立本机回环监听器、默认关闭、独立环境 Bearer 令牌与 6 项细粒度 scope、严格禁止复用任务 API 令牌/旧管理密码/查询参数、无 CORS、`Cache-Control: no-store`、零敏感日志）并接入 `internal/config/serve.go` 与 `cmd/koigo/serve.go`（显式绑定已初始化隔离库、启动前只读预检与加锁后复检、单实例独占 `.lock`、协调优雅停机）；提供 `POST /management/v1/grants/{lookup,change,receipt}`、无阻断试迁移合成样例 [examples/koipy-trial-migrate.synthetic.yaml](../examples/koipy-trial-migrate.synthetic.yaml)、服务管理合成示例 [examples/serve-management.synthetic.yaml](../examples/serve-management.synthetic.yaml)、已在干净临时目录端到端实跑通过的演示文档与完整 A06/R01/R02 回归测试。明确声明新接口需门户侧适配，不模拟旧门户整份配置读写。
-4. 全程仅用合成输入、临时隔离库与本机回环。不连接生产、不改旧门户、不启动机器人、不使用真实数据，不进入 v0.3.3。
+2. **M07（Issue #20，已通过 A05，含排队跨到期首次读取）**：已交付 `internal/store/grants.go`（零缓存实时只读授权查询、单事务单主体授权变更、区分有效期内续期与失效/自然到期后重授并在失效重授或撤权时同事务清除残留 `full_ip`、仅本人活跃私人规则解密、加密元数据校验）与 `internal/access/telegram.go`（无损 64 位个人 UID/负群 ID 解析、四类身份隔离、`TelegramPolicy` 默认拒绝不放宽、完整 IP 独立 Fail-Closed 判定含 UTC `now >= expires_at` 边界与默认关闭管理员豁免）；配套 A05 及 R01 自然到期/续期/旧收据重放/重启回归测试。
+3. **M08（Issue #21，已通过 A06，含事务内到期判定）**：已交付 `internal/management`（独立本机回环监听器、默认关闭、独立环境 Bearer 令牌与 6 项细粒度 scope、严格禁止复用任务 API 令牌/旧管理密码/查询参数、无 CORS、`Cache-Control: no-store`、零敏感日志）并接入 `internal/config/serve.go` 与 `cmd/koigo/serve.go`（显式绑定已初始化隔离库、启动前只读预检与加锁后复检、单实例独占 `.lock`、协调优雅停机）；提供 `POST /management/v1/grants/{lookup,change,receipt}`、无阻断试迁移合成样例 [examples/koipy-trial-migrate.synthetic.yaml](../examples/koipy-trial-migrate.synthetic.yaml)、服务管理合成示例 [examples/serve-management.synthetic.yaml](../examples/serve-management.synthetic.yaml)、已在干净临时目录端到端实跑通过的演示文档与完整 A06/R01/R02 回归测试。明确声明新接口需门户侧适配，不模拟旧门户整份配置读写。
+4. 全程仅用合成输入、临时隔离库与本机回环。不连接生产、不改旧门户、不启动机器人、不使用真实数据。
 
 ## v0.3.1 历史交接（M01–M05 已通过独立只读验收）
 
