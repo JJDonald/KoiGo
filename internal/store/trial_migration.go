@@ -18,9 +18,10 @@ import (
 )
 
 const (
-	DBPurposeTrialMigration = "trial_migration"
-	MigrateToolVersion      = "koigo-migrate-v1"
-	MigrateAuditCallerID    = "koigo-migrate"
+	DBPurposeTrialMigration   = "trial_migration"
+	MigrateToolVersion        = "koigo-migrate-v2"
+	TrialPayloadFormatVersion = 2
+	MigrateAuditCallerID      = "koigo-migrate"
 
 	IdentityKindTelegramUID       = "tg_uid"
 	IdentityKindTelegramGroup     = "tg_group"
@@ -36,18 +37,25 @@ const (
 )
 
 var (
-	ErrTargetSameAsSource       = errors.New("store: migration target must not be the same path as source config")
-	ErrTargetNotRegularFile     = errors.New("store: migration target path must be a regular file (not directory or symlink)")
-	ErrTargetPermissionsInvalid = errors.New("store: migration target or directory permissions are too permissive")
-	ErrTargetNotTrialDB         = errors.New("store: existing target file is not a recognized KoiGo trial migration database")
-	ErrTargetForeignDB          = errors.New("store: existing SQLite target belongs to another application")
-	ErrTargetExistingNonTrialDB = errors.New("store: existing KoiGo database is not an isolated trial migration target")
-	ErrTargetKeyMismatch        = errors.New("store: provided data or index keys do not match target database key checks")
-	ErrTargetDifferentPlan      = errors.New("store: target trial database already contains a different migration batch")
-	ErrTargetInconsistentState  = errors.New("store: target trial database has business rows without a migration run record")
+	ErrTargetSameAsSource        = errors.New("store: migration target or its SQLite/lock derived path conflicts with source config")
+	ErrTargetNotRegularFile      = errors.New("store: migration target path must be a regular file (not directory or symlink)")
+	ErrTargetPermissionsInvalid  = errors.New("store: migration target or directory permissions are too permissive")
+	ErrTargetStraySidecar        = errors.New("store: unexpected pre-existing SQLite journal/WAL/SHM/lock sidecar file exists at target")
+	ErrTargetNotTrialDB          = errors.New("store: existing target file is not a recognized KoiGo trial migration database")
+	ErrTargetForeignDB           = errors.New("store: existing SQLite target belongs to another application")
+	ErrTargetExistingNonTrialDB  = errors.New("store: existing KoiGo database is not an isolated trial migration target")
+	ErrTargetKeyMismatch         = errors.New("store: provided data or index keys do not match target database key checks")
+	ErrTargetLegacyPolicyVersion = errors.New("store: target trial database contains an older migration policy/format batch that cannot be replayed as lossless or overwritten")
+	ErrTargetDifferentPlan       = errors.New("store: target trial database already contains a different migration batch")
+	ErrTargetInconsistentState   = errors.New("store: target trial database has business rows without a migration run record")
 )
 
-var sqliteHeaderMagic = []byte("SQLite format 3\x00")
+var (
+	sqliteHeaderMagic      = []byte("SQLite format 3\x00")
+	targetReservedSuffixes = []string{"", ".lock", "-wal", "-shm", "-journal"}
+	targetSidecarSuffixes  = []string{".lock", "-wal", "-shm", "-journal"}
+	newTargetUnsafeSidecar = []string{"-journal", "-wal", "-shm"}
+)
 
 // IdentityProfile is the structured identity material encrypted inside identities.profile_enc.
 // Numeric IDs are stored as lossless decimal strings.
@@ -58,44 +66,66 @@ type IdentityProfile struct {
 	Username    string `json:"username,omitempty"`
 }
 
-// PrivateRuleRuntime stores structured, explicitly configured rule-level runtime overrides
-// inside private_rules.payload_enc without retaining raw legacy YAML text.
+// LegacyRuleLimits preserves explicit per-rule duration/thread upper bounds declared in legacy
+// Koipy configurations strictly as non-authoritative migration metadata. They are explicitly
+// separated from default request values and MUST NOT be treated as active KoiGo service
+// authorization or used to bypass target service principal quotas/limits.
+type LegacyRuleLimits struct {
+	UserMaxDuration  *int64 `json:"user_max_duration,omitempty"`
+	AdminMaxDuration *int64 `json:"admin_max_duration,omitempty"`
+	UserMaxThreads   *int64 `json:"user_max_threads,omitempty"`
+	AdminMaxThreads  *int64 `json:"admin_max_threads,omitempty"`
+}
+
+// PrivateRuleRuntime stores ALL 35 rule-applicable RuntimeConfig fields losslessly inside
+// private_rules.payload_enc without retaining raw legacy YAML text.
+// Pointer fields distinguish explicit false / 0 / "" / empty list from absent (nil).
 type PrivateRuleRuntime struct {
-	PingURL         *string  `json:"ping_url,omitempty"`
-	DownloadURL     *string  `json:"download_url,omitempty"`
-	SpeedFiles      []string `json:"speed_files,omitempty"`
-	SpeedNodes      *int64   `json:"speed_nodes,omitempty"`
-	SpeedThreads    *int64   `json:"speed_threads,omitempty"`
-	Duration        *int64   `json:"duration,omitempty"`
-	Sort            *string  `json:"sort,omitempty"`
-	IncludeFilter   *string  `json:"include_filter,omitempty"`
-	ExcludeFilter   *string  `json:"exclude_filter,omitempty"`
-	Output          *string  `json:"output,omitempty"`
-	Realtime        *bool    `json:"realtime,omitempty"`
-	DisableSubCvt   *bool    `json:"disable_subconverter,omitempty"`
-	ProtectContent  *bool    `json:"protect_content,omitempty"`
-	EnableDNSInject *bool    `json:"enable_dns_inject,omitempty"`
-	DNSServers      []string `json:"dns_servers,omitempty"`
-	STUNURL         *string  `json:"stun_url,omitempty"`
-	PingAverageOver *int64   `json:"ping_average_over,omitempty"`
-	TaskRetry       *int64   `json:"task_retry,omitempty"`
-	TaskTimeout     *int64   `json:"task_timeout,omitempty"`
-	UseClashPing    *bool    `json:"use_clash_ping,omitempty"`
-	Entrance        *string  `json:"entrance,omitempty"`
-	EntranceBool    *bool    `json:"entrance_bool,omitempty"`
-	IPStack         *string  `json:"ipstack,omitempty"`
-	IPStackBool     *bool    `json:"ipstack_bool,omitempty"`
+	PingURL         *string           `json:"ping_url,omitempty"`
+	SpeedFiles      *[]string         `json:"speed_files,omitempty"`
+	DownloadURL     *string           `json:"download_url,omitempty"`
+	UploadURL       *string           `json:"upload_url,omitempty"`
+	UploadDuration  *int64            `json:"upload_duration,omitempty"`
+	UploadThreading *int64            `json:"upload_threading,omitempty"`
+	SpeedNodes      *int64            `json:"speed_nodes,omitempty"`
+	SpeedThreads    *int64            `json:"speed_threads,omitempty"`
+	Duration        *int64            `json:"duration,omitempty"`
+	LegacyLimits    *LegacyRuleLimits `json:"legacy_limits,omitempty"`
+	Entrance        *string           `json:"entrance,omitempty"`
+	EntranceBool    *bool             `json:"entrance_bool,omitempty"`
+	IPStack         *string           `json:"ipstack,omitempty"`
+	IPStackBool     *bool             `json:"ipstack_bool,omitempty"`
+	LocalIP         *bool             `json:"local_ip,omitempty"`
+	NoSpeed         *bool             `json:"no_speed,omitempty"`
+	Sort            *string           `json:"sort,omitempty"`
+	IncludeFilter   *string           `json:"include_filter,omitempty"`
+	ExcludeFilter   *string           `json:"exclude_filter,omitempty"`
+	Output          *string           `json:"output,omitempty"`
+	Realtime        *bool             `json:"realtime,omitempty"`
+	DisableSubCvt   *bool             `json:"disable_subconverter,omitempty"`
+	ProtectContent  *bool             `json:"protect_content,omitempty"`
+	EnableDNSInject *bool             `json:"enable_dns_inject,omitempty"`
+	DNSServers      *[]string         `json:"dns_servers,omitempty"`
+	STUNURL         *string           `json:"stun_url,omitempty"`
+	PingAverageOver *int64            `json:"ping_average_over,omitempty"`
+	TaskRetry       *int64            `json:"task_retry,omitempty"`
+	TaskTimeout     *int64            `json:"task_timeout,omitempty"`
+	EnableUpload    *bool             `json:"enable_upload,omitempty"`
+	GeoClustering   *bool             `json:"geo_clustering,omitempty"`
+	UseClashPing    *bool             `json:"use_clash_ping,omitempty"`
 }
 
 // PrivateRulePayload is the structured private subscription rule encrypted inside private_rules.payload_enc.
 type PrivateRulePayload struct {
-	Name          string              `json:"name"`
-	URL           string              `json:"url"`
-	Scripts       []string            `json:"scripts,omitempty"`
-	SlaveIDs      []string            `json:"slave_ids,omitempty"`
-	Runtime       *PrivateRuleRuntime `json:"runtime,omitempty"`
-	ShareApproved bool                `json:"share_approved"`
-	SourceIndex   int                 `json:"source_index"`
+	PayloadVersion     int                 `json:"payload_version"`
+	Name               string              `json:"name"`
+	URL                string              `json:"url"`
+	Scripts            []string            `json:"scripts,omitempty"`
+	SlaveIDs           []string            `json:"slave_ids,omitempty"`
+	Runtime            *PrivateRuleRuntime `json:"runtime,omitempty"`
+	ShareApproved      bool                `json:"share_approved"`
+	AllowSharedCommand *bool               `json:"allow_shared_command,omitempty"`
+	SourceIndex        int                 `json:"source_index"`
 }
 
 // TrialGrantInput specifies one permission grant to persist for a migrated identity.
@@ -251,28 +281,69 @@ func CanonicalTargetPath(p string) (string, error) {
 	}
 }
 
-// CheckTargetDistinctFromSource verifies strictly read-only that targetPath is not the same path
-// (or auxiliary lock/wal/shm file) as configPath, and is not an existing directory or symlink.
+// CheckTargetDistinctFromSource verifies strictly read-only (never creating files, dirs, or locks)
+// that targetPath and all of its SQLite/lock reserved derived paths (.lock, -wal, -shm, -journal):
+//  1. do not collide with configPath by canonical path, raw path, or os.SameFile (hardlink/symlink alias),
+//  2. are not existing directories, symlinks, or non-regular files, and
+//  3. do not have a pre-existing SQLite rollback journal (-journal) or stray -wal/-shm next to a non-existent target.
 func CheckTargetDistinctFromSource(configPath, targetPath string) error {
 	canonTarget, err := CanonicalTargetPath(targetPath)
 	if err != nil {
 		return err
 	}
+	absTarget, err := filepath.Abs(targetPath)
+	if err != nil {
+		return fmt.Errorf("store: resolve target path: %w", err)
+	}
+	absTarget = filepath.Clean(absTarget)
+
+	targetBases := []string{canonTarget}
+	if !pathsEqual(absTarget, canonTarget) {
+		targetBases = append(targetBases, absTarget)
+	}
+
 	if strings.TrimSpace(configPath) != "" {
-		canonCfg, cfgErr := CanonicalTargetPath(configPath)
-		if cfgErr == nil {
-			if pathsEqual(canonCfg, canonTarget) ||
-				pathsEqual(canonCfg, canonTarget+".lock") ||
-				pathsEqual(canonCfg, canonTarget+"-wal") ||
-				pathsEqual(canonCfg, canonTarget+"-shm") ||
-				pathsEqual(canonTarget, canonCfg+".lock") ||
-				pathsEqual(canonTarget, canonCfg+"-wal") ||
-				pathsEqual(canonTarget, canonCfg+"-shm") {
-				return ErrTargetSameAsSource
+		absCfg, absCfgErr := filepath.Abs(configPath)
+		canonCfg, canonCfgErr := CanonicalTargetPath(configPath)
+		stCfg, stCfgErr := os.Stat(configPath)
+		lstCfg, lstCfgErr := os.Lstat(configPath)
+
+		var cfgBases []string
+		if canonCfgErr == nil {
+			cfgBases = append(cfgBases, canonCfg)
+		}
+		if absCfgErr == nil {
+			absCfg = filepath.Clean(absCfg)
+			if canonCfgErr != nil || !pathsEqual(absCfg, canonCfg) {
+				cfgBases = append(cfgBases, absCfg)
 			}
-			if stCfg, err1 := os.Stat(configPath); err1 == nil {
-				if stTgt, err2 := os.Lstat(targetPath); err2 == nil {
-					if os.SameFile(stCfg, stTgt) {
+		}
+
+		for _, tBase := range targetBases {
+			for _, suf := range targetReservedSuffixes {
+				tCandidate := tBase + suf
+				for _, cBase := range cfgBases {
+					if pathsEqual(cBase, tCandidate) {
+						return ErrTargetSameAsSource
+					}
+					if suf != "" && pathsEqual(tBase, cBase+suf) {
+						return ErrTargetSameAsSource
+					}
+				}
+				// Compare file identity via os.SameFile to catch hardlinks, symlinks, and mount aliases.
+				if stCand, err := os.Stat(tCandidate); err == nil {
+					if stCfgErr == nil && os.SameFile(stCfg, stCand) {
+						return ErrTargetSameAsSource
+					}
+					if lstCfgErr == nil && os.SameFile(lstCfg, stCand) {
+						return ErrTargetSameAsSource
+					}
+				}
+				if lstCand, err := os.Lstat(tCandidate); err == nil {
+					if stCfgErr == nil && os.SameFile(stCfg, lstCand) {
+						return ErrTargetSameAsSource
+					}
+					if lstCfgErr == nil && os.SameFile(lstCfg, lstCand) {
 						return ErrTargetSameAsSource
 					}
 				}
@@ -280,16 +351,74 @@ func CheckTargetDistinctFromSource(configPath, targetPath string) error {
 		}
 	}
 
-	absTarget, err := filepath.Abs(targetPath)
-	if err != nil {
-		return err
-	}
+	// Validate target file itself (if present) is a regular file (never dir/symlink).
+	targetExists := false
 	if info, err := os.Lstat(absTarget); err == nil {
+		targetExists = true
 		if info.IsDir() || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
 			return ErrTargetNotRegularFile
 		}
 	} else if !os.IsNotExist(err) {
 		return fmt.Errorf("store: stat target path: %w", err)
+	}
+
+	// Validate all derived sidecar paths:
+	// - Never accept a symlink/dir at any derived sidecar path.
+	// - Never accept a pre-existing -journal file (a valid WAL-mode KoiGo trial DB never leaves one,
+	//   and opening SQLite would delete or replay it!).
+	// - Never accept pre-existing -wal or -shm when the target DB itself does not exist yet.
+	for _, tBase := range targetBases {
+		for _, suf := range targetSidecarSuffixes {
+			p := tBase + suf
+			info, err := os.Lstat(p)
+			if os.IsNotExist(err) {
+				continue
+			}
+			if err != nil {
+				return fmt.Errorf("store: stat target derived path: %w", err)
+			}
+			if info.IsDir() || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+				return ErrTargetNotRegularFile
+			}
+			if suf == "-journal" {
+				return ErrTargetStraySidecar
+			}
+			if !targetExists && (suf == "-wal" || suf == "-shm") {
+				return ErrTargetStraySidecar
+			}
+		}
+	}
+	return nil
+}
+
+// CheckPlanTargetSidecars performs the read-only pre-flight check for `plan` that detects
+// a pre-existing stray `.lock` file next to a non-existent target DB without acquiring or creating locks.
+func CheckPlanTargetSidecars(targetPath string) error {
+	absTarget, err := filepath.Abs(targetPath)
+	if err != nil {
+		return fmt.Errorf("store: resolve target path: %w", err)
+	}
+	absTarget = filepath.Clean(absTarget)
+	if _, err := os.Lstat(absTarget); err == nil {
+		return nil // Target already exists (normal replay or empty-trial check handled by apply).
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("store: stat target path: %w", err)
+	}
+	if _, err := os.Lstat(absTarget + ".lock"); err == nil {
+		return ErrTargetStraySidecar
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("store: stat target lock path: %w", err)
+	}
+	return nil
+}
+
+func checkNewTargetNoStraySQLiteSidecars(absTarget string) error {
+	for _, suf := range newTargetUnsafeSidecar {
+		if _, err := os.Lstat(absTarget + suf); err == nil {
+			return ErrTargetStraySidecar
+		} else if !os.IsNotExist(err) {
+			return fmt.Errorf("store: stat target sidecar: %w", err)
+		}
 	}
 	return nil
 }
@@ -322,7 +451,7 @@ func sqliteURIPath(absPath string) string {
 	return s
 }
 
-func inspectExistingTrialTargetRO(ctx context.Context, absTarget string, keys *CryptoKeyRing, expectedPlanID string) (existingTargetInspection, error) {
+func inspectExistingTrialTargetRO(ctx context.Context, absTarget string, keys *CryptoKeyRing, expectedPlanID, expectedPolicyVersion string) (existingTargetInspection, error) {
 	// 1. Validate SQLite 3 file magic strictly read-only before opening SQLite.
 	f, err := os.Open(absTarget)
 	if err != nil {
@@ -423,16 +552,23 @@ func inspectExistingTrialTargetRO(ctx context.Context, absTarget string, keys *C
 		}
 		return existingTargetInspection{state: targetStateEmptyTrial}, nil
 	case 1:
-		var runID, planID, dataKID, indexKID, keyCheck, receiptJSON string
+		var runID, planID, policyVer, dataKID, indexKID, keyCheck, receiptJSON string
+		var formatVer int
 		if err := db.QueryRowContext(ctx,
-			`SELECT id, plan_id, data_key_id, index_key_id, key_check_digest, receipt_json FROM migration_runs LIMIT 1`,
-		).Scan(&runID, &planID, &dataKID, &indexKID, &keyCheck, &receiptJSON); err != nil {
+			`SELECT id, plan_id, policy_version, format_version, data_key_id, index_key_id, key_check_digest, receipt_json FROM migration_runs LIMIT 1`,
+		).Scan(&runID, &planID, &policyVer, &formatVer, &dataKID, &indexKID, &keyCheck, &receiptJSON); err != nil {
 			return existingTargetInspection{}, ErrTargetInconsistentState
 		}
 		if subtle.ConstantTimeCompare([]byte(dataKID), []byte(keys.DataKeyID())) != 1 ||
 			subtle.ConstantTimeCompare([]byte(indexKID), []byte(keys.IndexKeyID())) != 1 ||
 			subtle.ConstantTimeCompare([]byte(keyCheck), []byte(keys.CombinedKeyCheck())) != 1 {
 			return existingTargetInspection{}, ErrTargetKeyMismatch
+		}
+		if formatVer > TrialPayloadFormatVersion {
+			return existingTargetInspection{}, fmt.Errorf("%w: format=%d supported=%d", ErrSchemaVersionTooNew, formatVer, TrialPayloadFormatVersion)
+		}
+		if formatVer < TrialPayloadFormatVersion || (expectedPolicyVersion != "" && policyVer != expectedPolicyVersion) {
+			return existingTargetInspection{}, ErrTargetLegacyPolicyVersion
 		}
 		if subtle.ConstantTimeCompare([]byte(planID), []byte(expectedPlanID)) != 1 {
 			return existingTargetInspection{}, ErrTargetDifferentPlan
@@ -749,7 +885,7 @@ func ApplyTrialMigration(ctx context.Context, targetPath, configPath string, key
 		}
 		lock = heldExistingLock
 
-		insp, err := inspectExistingTrialTargetRO(ctx, absTarget, keys, batch.PlanID)
+		insp, err := inspectExistingTrialTargetRO(ctx, absTarget, keys, batch.PlanID, batch.PolicyVersion)
 		if err != nil {
 			return TrialApplyResult{}, err
 		}
@@ -761,7 +897,7 @@ func ApplyTrialMigration(ctx context.Context, targetPath, configPath string, key
 			}
 			lock = newLock
 			// Re-verify inside lock to eliminate any TOCTOU window.
-			insp, err = inspectExistingTrialTargetRO(ctx, absTarget, keys, batch.PlanID)
+			insp, err = inspectExistingTrialTargetRO(ctx, absTarget, keys, batch.PlanID, batch.PolicyVersion)
 			if err != nil {
 				return TrialApplyResult{}, err
 			}
@@ -774,6 +910,10 @@ func ApplyTrialMigration(ctx context.Context, targetPath, configPath string, key
 				ReceiptJSON: insp.receiptJSON,
 			}, nil
 		}
+		// Guard against any pre-existing -journal file before opening SQLite read-write.
+		if _, jErr := os.Lstat(absTarget + "-journal"); jErr == nil {
+			return TrialApplyResult{}, ErrTargetStraySidecar
+		}
 		// Recognizable empty trial DB (e.g. after a previous mid-batch rollback):
 		// safely resume by executing the single atomic import transaction.
 		return commitBatchIntoTrialDB(ctx, absTarget, keys, batch, false)
@@ -782,6 +922,43 @@ func ApplyTrialMigration(ctx context.Context, targetPath, configPath string, key
 	// Target does not exist yet: verify existing parent directory permissions BEFORE mkdir/lock.
 	parentDir := filepath.Dir(absTarget)
 	if err := checkNewTargetParentPermissions(parentDir); err != nil {
+		return TrialApplyResult{}, err
+	}
+
+	// Check for a pre-existing .lock file next to a non-existent target DB BEFORE creating anything:
+	// - If currently held by a concurrent apply -> return ErrDatabaseLocked.
+	// - If unlocked and target STILL does not exist -> stray pre-existing .lock -> reject without modifying/deleting!
+	// - If unlocked and target NOW exists -> concurrent apply just finished -> fall through to replay check!
+	if preLock, preLockErr := tryAcquireExistingFileLock(absTarget + ".lock"); preLockErr != nil {
+		return TrialApplyResult{}, preLockErr
+	} else if preLock != nil {
+		lock = preLock
+		if _, stErr := os.Lstat(absTarget); os.IsNotExist(stErr) {
+			return TrialApplyResult{}, ErrTargetStraySidecar
+		} else if stErr != nil {
+			return TrialApplyResult{}, fmt.Errorf("store: stat target after existing lock: %w", stErr)
+		}
+		if err := checkExistingTargetPermissions(absTarget); err != nil {
+			return TrialApplyResult{}, err
+		}
+		insp, err := inspectExistingTrialTargetRO(ctx, absTarget, keys, batch.PlanID, batch.PolicyVersion)
+		if err != nil {
+			return TrialApplyResult{}, err
+		}
+		if insp.state == targetStateReplay {
+			return TrialApplyResult{
+				Replayed:    true,
+				RunID:       insp.runID,
+				ReceiptJSON: insp.receiptJSON,
+			}, nil
+		}
+		if _, jErr := os.Lstat(absTarget + "-journal"); jErr == nil {
+			return TrialApplyResult{}, ErrTargetStraySidecar
+		}
+		return commitBatchIntoTrialDB(ctx, absTarget, keys, batch, false)
+	}
+
+	if err := checkNewTargetNoStraySQLiteSidecars(absTarget); err != nil {
 		return TrialApplyResult{}, err
 	}
 	if err := preparePrivateDataDir(parentDir); err != nil {
@@ -798,7 +975,7 @@ func ApplyTrialMigration(ctx context.Context, targetPath, configPath string, key
 		if err := checkExistingTargetPermissions(absTarget); err != nil {
 			return TrialApplyResult{}, err
 		}
-		insp, err := inspectExistingTrialTargetRO(ctx, absTarget, keys, batch.PlanID)
+		insp, err := inspectExistingTrialTargetRO(ctx, absTarget, keys, batch.PlanID, batch.PolicyVersion)
 		if err != nil {
 			return TrialApplyResult{}, err
 		}
@@ -809,9 +986,17 @@ func ApplyTrialMigration(ctx context.Context, targetPath, configPath string, key
 				ReceiptJSON: insp.receiptJSON,
 			}, nil
 		}
+		if _, jErr := os.Lstat(absTarget + "-journal"); jErr == nil {
+			return TrialApplyResult{}, ErrTargetStraySidecar
+		}
 		return commitBatchIntoTrialDB(ctx, absTarget, keys, batch, false)
 	} else if !os.IsNotExist(err) {
 		return TrialApplyResult{}, fmt.Errorf("store: stat target inside lock: %w", err)
+	}
+
+	// Re-check no stray -journal/-wal/-shm appeared before creating the new DB file.
+	if err := checkNewTargetNoStraySQLiteSidecars(absTarget); err != nil {
+		return TrialApplyResult{}, err
 	}
 
 	// Create brand-new isolated trial DB file with 0600 permissions, schema v3, and trial_migration metadata.
@@ -873,9 +1058,16 @@ func commitBatchIntoTrialDB(ctx context.Context, absTarget string, keys *CryptoK
 		return TrialApplyResult{}, wrapTxErr(ctx, "trial_migration_apply", err)
 	}
 	if existingRuns > 0 {
-		var runID, planID, receiptJSON string
-		if err := tx.QueryRowContext(ctx, `SELECT id, plan_id, receipt_json FROM migration_runs LIMIT 1`).Scan(&runID, &planID, &receiptJSON); err != nil {
+		var runID, planID, policyVer, receiptJSON string
+		var formatVer int
+		if err := tx.QueryRowContext(ctx, `SELECT id, plan_id, policy_version, format_version, receipt_json FROM migration_runs LIMIT 1`).Scan(&runID, &planID, &policyVer, &formatVer, &receiptJSON); err != nil {
 			return TrialApplyResult{}, ErrTargetInconsistentState
+		}
+		if formatVer > TrialPayloadFormatVersion {
+			return TrialApplyResult{}, fmt.Errorf("%w: format=%d supported=%d", ErrSchemaVersionTooNew, formatVer, TrialPayloadFormatVersion)
+		}
+		if formatVer < TrialPayloadFormatVersion || (batch.PolicyVersion != "" && policyVer != batch.PolicyVersion) {
+			return TrialApplyResult{}, ErrTargetLegacyPolicyVersion
 		}
 		if subtle.ConstantTimeCompare([]byte(planID), []byte(batch.PlanID)) == 1 {
 			return TrialApplyResult{Replayed: true, RunID: runID, ReceiptJSON: receiptJSON}, nil
@@ -887,7 +1079,7 @@ func commitBatchIntoTrialDB(ctx context.Context, absTarget string, keys *CryptoK
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO migration_runs(id, plan_id, policy_version, schema_version, format_version, data_key_id, index_key_id, key_check_digest, source_sha256, counts_json, receipt_json, created_at)
 		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		prep.runID, batch.PlanID, batch.PolicyVersion, CurrentSchemaVersion, CryptoEnvelopeVersion,
+		prep.runID, batch.PlanID, batch.PolicyVersion, CurrentSchemaVersion, TrialPayloadFormatVersion,
 		keys.DataKeyID(), keys.IndexKeyID(), keys.CombinedKeyCheck(), batch.SourceSHA256,
 		batch.CountsJSON, prep.receiptJSON, prep.nowMs,
 	); err != nil {

@@ -22,7 +22,9 @@ const (
 	// ApplySchemaVersion is the output schema version for `koigo migrate apply`.
 	ApplySchemaVersion = 1
 	// MigrationPolicyVersion identifies the M06 dynamic-scope import policy ruleset.
-	MigrationPolicyVersion = "m06-v1"
+	// Bumped to m06-v2 after completing lossless PrivateRuleRuntime extraction & LegacyRuleLimits
+	// so old lossy m06-v1 plans/receipts can never be replayed as lossless success.
+	MigrationPolicyVersion = "m06-v2"
 	// PlanHMACPurpose isolates plan_id HMACs from all other HMAC domains.
 	PlanHMACPurpose = "koigo:migrate:plan:v1"
 )
@@ -235,7 +237,7 @@ func Plan(opts PlanOptions) (report PlanReport, exitCode int) {
 		}
 	}()
 
-	ev := evaluateMigrationPlan(opts)
+	ev := evaluateMigrationPlan(opts, true)
 	return ev.report, ev.exitCode
 }
 
@@ -260,7 +262,7 @@ func Apply(ctx context.Context, opts ApplyOptions) (report ApplyReport, exitCode
 		ResourcesRoot: opts.ResourcesRoot,
 		KeyEnv:        opts.KeyEnv,
 		IndexKeyEnv:   opts.IndexKeyEnv,
-	})
+	}, false)
 
 	if ev.exitCode == ExitError {
 		return ApplyReport{
@@ -323,7 +325,7 @@ func Apply(ctx context.Context, opts ApplyOptions) (report ApplyReport, exitCode
 				PlanID:                  ev.report.PlanID,
 				PolicyVersion:           MigrationPolicyVersion,
 				TargetSchema:            store.CurrentSchemaVersion,
-				FormatVersion:           store.CryptoEnvelopeVersion,
+				FormatVersion:           store.TrialPayloadFormatVersion,
 				DataKeyID:               ev.keys.DataKeyID(),
 				IndexKeyID:              ev.keys.IndexKeyID(),
 				AppliedAt:               appliedAt.UTC().Format(time.RFC3339Nano),
@@ -378,7 +380,7 @@ func Apply(ctx context.Context, opts ApplyOptions) (report ApplyReport, exitCode
 	}, ExitOK
 }
 
-func evaluateMigrationPlan(opts PlanOptions) evaluatedMigrationPlan {
+func evaluateMigrationPlan(opts PlanOptions, forPlan bool) evaluatedMigrationPlan {
 	if strings.TrimSpace(opts.ConfigPath) == "" {
 		return evaluatedMigrationPlan{
 			report:   newPlanErrorReport("cli_config_required", "cli", "--config", "缺少必填参数 --config"),
@@ -487,25 +489,49 @@ func evaluateMigrationPlan(opts PlanOptions) evaluatedMigrationPlan {
 		})
 	}
 
-	// Read-only target-vs-source path safety check (never creates files or opens DB).
-	if targetErr := store.CheckTargetDistinctFromSource(opts.ConfigPath, opts.TargetPath); targetErr != nil {
-		if errors.Is(targetErr, store.ErrTargetSameAsSource) {
+	// Read-only target, derived-path (-journal/-wal/-shm/.lock), alias, and stray-sidecar safety check
+	// (never creates dirs, locks, DBs, or opens SQLite).
+	targetCheckErr := store.CheckTargetDistinctFromSource(opts.ConfigPath, opts.TargetPath)
+	if targetCheckErr == nil && forPlan {
+		targetCheckErr = store.CheckPlanTargetSidecars(opts.TargetPath)
+	}
+	if targetCheckErr != nil {
+		switch {
+		case errors.Is(targetCheckErr, store.ErrTargetSameAsSource):
 			planFindings = append(planFindings, PlanFinding{
 				Code:     "target_same_as_source",
 				Severity: SeverityBlocker,
 				Impact:   ImpactDynamicBlock,
 				Scope:    "target",
 				Path:     "--target",
-				Message:  "目标库路径与源配置文件同址或为源配置派生锁/日志路径，严禁覆盖源文件",
+				Message:  "目标库路径或其 SQLite/锁派生路径（.lock/-wal/-shm/-journal）与源配置文件或其文件别名冲突，严禁覆盖或删除源文件",
 			})
-		} else if errors.Is(targetErr, store.ErrTargetNotRegularFile) {
+		case errors.Is(targetCheckErr, store.ErrTargetNotRegularFile):
 			planFindings = append(planFindings, PlanFinding{
 				Code:     "target_not_regular_file",
 				Severity: SeverityBlocker,
 				Impact:   ImpactDynamicBlock,
 				Scope:    "target",
 				Path:     "--target",
-				Message:  "目标路径已存在且为目录、符号链接或非常规文件，拒绝作为试迁移目标",
+				Message:  "目标路径或其派生路径已存在且为目录、符号链接或非常规文件，拒绝作为试迁移目标",
+			})
+		case errors.Is(targetCheckErr, store.ErrTargetStraySidecar):
+			planFindings = append(planFindings, PlanFinding{
+				Code:     "target_sidecar_exists",
+				Severity: SeverityBlocker,
+				Impact:   ImpactDynamicBlock,
+				Scope:    "target",
+				Path:     "--target",
+				Message:  "目标路径旁已存在非本次创建的 SQLite 回滚日志（-journal）、WAL/SHM 或游离锁文件，拒绝接管或打开 SQLite",
+			})
+		default:
+			planFindings = append(planFindings, PlanFinding{
+				Code:     "target_path_invalid",
+				Severity: SeverityBlocker,
+				Impact:   ImpactDynamicBlock,
+				Scope:    "target",
+				Path:     "--target",
+				Message:  "目标路径安全核验失败（细节已脱敏）",
 			})
 		}
 	}
@@ -1061,9 +1087,18 @@ func buildDynamicPlan(
 		ar := m02.Rules[i]
 		ref := ar.Ref
 		nameInvalid := !r.Name.Present || r.Name.Null || !r.Name.Valid || r.Name.Value == ""
+		urlInvalid := r.URL.Present && !r.URL.Null && !r.URL.Valid
 		hasDynamicRuleBlocker := hasDynamicBlockerUnderPrefix(r.Path, col, doc, m02)
 		ownerUnparseable := r.OwnerPresent && !r.OwnerNull &&
 			(r.Owner.Kind == IdentityInvalid || r.Owner.Kind == IdentityIntOverflow || r.Owner.Kind == IdentityZero)
+
+		// For private subscription rules (HasURL), strictly validate lossless preservation of
+		// script/slaveid/runtime fields AND check unknown policy/extension fields inside the rule.
+		var ruleLosslessBlocks []PlanFinding
+		var ruleUnknownWarns []PlanFinding
+		if ar.HasURL {
+			ruleLosslessBlocks, ruleUnknownWarns = validatePrivateRuleLossless(r, ref, doc.UnknownFields)
+		}
 
 		switch {
 		case nameInvalid:
@@ -1079,6 +1114,31 @@ func buildDynamicPlan(
 				Reason:       "规则名称缺失或为空，无法建立确定引用，阻断本批导入",
 				Line:         r.Pos.Line,
 				Column:       r.Pos.Column,
+			})
+		case urlInvalid:
+			extraFindings = append(extraFindings, PlanFinding{
+				Code:     "rule_url_unlossless",
+				Severity: SeverityBlocker,
+				Impact:   ImpactDynamicBlock,
+				Scope:    "rule",
+				Path:     r.Path + ".url",
+				Ref:      ref,
+				Line:     r.URL.Pos.Line,
+				Column:   r.URL.Pos.Column,
+				Message:  "规则 url 字段类型无效（非标量），无法无损区分模板与私人订阅，阻断本批导入",
+			})
+			decisions = append(decisions, PlanDecision{
+				ObjectKind:   "rule",
+				SourceIndex:  i,
+				SourceRef:    ref,
+				SourcePath:   r.Path,
+				Action:       DecisionBlock,
+				TargetTable:  "none",
+				TargetStatus: "blocked",
+				ReasonCode:   "rule_url_unlossless",
+				Reason:       "规则 url 字段类型无效，无法无损处理，阻断本批导入",
+				Line:         r.URL.Pos.Line,
+				Column:       r.URL.Pos.Column,
 			})
 		case ar.ExactDuplicate:
 			decisions = append(decisions, PlanDecision{
@@ -1118,9 +1178,25 @@ func buildDynamicPlan(
 				TargetTable:  "none",
 				TargetStatus: "blocked",
 				ReasonCode:   "rule_dynamic_security_or_structure_blocked",
-				Reason:       "规则包含无法解释的安全/权限未知字段或结构阻断项，阻断本批导入",
+				Reason:       "规则包含无法解释的安全/权限未知字段、倒挂上限或结构阻断项，阻断本批导入",
 				Line:         r.Pos.Line,
 				Column:       r.Pos.Column,
+			})
+		case len(ruleLosslessBlocks) > 0:
+			extraFindings = append(extraFindings, ruleLosslessBlocks...)
+			extraFindings = append(extraFindings, ruleUnknownWarns...)
+			decisions = append(decisions, PlanDecision{
+				ObjectKind:   "rule",
+				SourceIndex:  i,
+				SourceRef:    ref,
+				SourcePath:   r.Path,
+				Action:       DecisionBlock,
+				TargetTable:  "none",
+				TargetStatus: "blocked",
+				ReasonCode:   ruleLosslessBlocks[0].Code,
+				Reason:       "私人规则包含不可无损提取的 runtime/字段类型或未知策略限额字段，拒绝静默降级并阻断本批导入",
+				Line:         ruleLosslessBlocks[0].Line,
+				Column:       ruleLosslessBlocks[0].Column,
 			})
 		case !ar.HasURL:
 			// Static template rule: never written to private_rules; reserve exact case-sensitive name HMAC.
@@ -1191,6 +1267,7 @@ func buildDynamicPlan(
 			})
 		default:
 			// URL rule with clear positive int64 UID owner.
+			extraFindings = append(extraFindings, ruleUnknownWarns...)
 			ownerUID := r.Owner.IntVal
 			acc := idBuilder.getOrCreateUID(ownerUID)
 			payload := buildPrivateRulePayload(i, r, ar)
@@ -1590,19 +1667,173 @@ func buildPrivateRulePayload(idx int, r RuleConfig, ar AnalyzedRule) store.Priva
 			}
 		}
 	}
+	var explicitShareApprove *bool
+	if r.ShareApprove.Present && !r.ShareApprove.Null && r.ShareApprove.Valid {
+		v := r.ShareApprove.Value
+		explicitShareApprove = &v
+	}
 	return store.PrivateRulePayload{
-		Name:          ar.Name,
-		URL:           strings.TrimSpace(r.URL.Value),
-		Scripts:       scripts,
-		SlaveIDs:      slaveIDs,
-		Runtime:       extractPrivateRuleRuntime(r.Runtime),
-		ShareApproved: ar.ShareApproved,
-		SourceIndex:   idx,
+		PayloadVersion:     store.TrialPayloadFormatVersion,
+		Name:               ar.Name,
+		URL:                strings.TrimSpace(r.URL.Value),
+		Scripts:            scripts,
+		SlaveIDs:           slaveIDs,
+		Runtime:            extractPrivateRuleRuntime(r.Runtime),
+		ShareApproved:      ar.ShareApproved,
+		AllowSharedCommand: explicitShareApprove,
+		SourceIndex:        idx,
 	}
 }
 
+var dynamicPolicyUnknownTokens = []string{
+	"quota", "limit", "cap", "rate", "scope", "share", "public", "invite", "visibility", "expire", "ttl", "maxthread", "maxduration",
+}
+
+func isDynamicPolicyUnknownKey(rawKey string) bool {
+	norm := strings.ToLower(strings.NewReplacer("-", "", "_", "", ".", "").Replace(rawKey))
+	for _, tok := range dynamicPolicyUnknownTokens {
+		if strings.Contains(norm, tok) {
+			return true
+		}
+	}
+	return false
+}
+
+// validatePrivateRuleLossless ensures that NO rule-level script, slaveid, or runtime field
+// (including the 4 explicit policy limits, default request values, booleans, lists, and unknown
+// policy keys) can be silently dropped or degraded during M06 dynamic import.
+func validatePrivateRuleLossless(r RuleConfig, ref string, unknowns []UnknownEntry) (blocks []PlanFinding, warns []PlanFinding) {
+	addBlock := func(code, path string, pos Pos, msg string) {
+		blocks = append(blocks, PlanFinding{
+			Code:     code,
+			Severity: SeverityBlocker,
+			Impact:   ImpactDynamicBlock,
+			Scope:    "rule",
+			Path:     path,
+			Ref:      ref,
+			Line:     pos.Line,
+			Column:   pos.Column,
+			Message:  msg,
+		})
+	}
+
+	if r.Script.Present && !r.Script.Null && !r.Script.Valid {
+		addBlock("rule_field_unlossless", r.Path+".script", r.Script.Pos,
+			"私人规则 script 字段包含非法结构元素，无法无损保存，阻断本批导入")
+	}
+	if r.SlaveID.Present && !r.SlaveID.Null && !r.SlaveID.Valid {
+		addBlock("rule_field_unlossless", r.Path+".slaveid", r.SlaveID.Pos,
+			"私人规则 slaveid 字段包含非法结构元素，无法无损保存，阻断本批导入")
+	}
+
+	rt := r.Runtime
+	if rt.Present && !rt.Null {
+		if rt.InvalidType {
+			addBlock("rule_runtime_unlossless", r.Path+".runtime", rt.Pos,
+				"私人规则 runtime 段不是有效 YAML 映射，无法无损提取运行参数，阻断本批导入")
+		} else {
+			checkStr := func(name string, f StringField) {
+				if f.Present && !f.Null && !f.Valid {
+					addBlock("rule_runtime_field_unlossless", r.Path+".runtime."+name, f.Pos,
+						"私人规则 runtime 字符串字段类型无效，拒绝静默丢弃，阻断本批导入")
+				}
+			}
+			checkInt := func(name string, f Int64Field) {
+				if f.Present && !f.Null && !f.Valid {
+					addBlock("rule_runtime_field_unlossless", r.Path+".runtime."+name, f.Pos,
+						"私人规则 runtime 整数字段（含限额或默认请求参数）无法无损解析，拒绝静默丢弃，阻断本批导入")
+				}
+			}
+			checkBool := func(name string, f BoolField) {
+				if f.Present && !f.Null && !f.Valid {
+					addBlock("rule_runtime_field_unlossless", r.Path+".runtime."+name, f.Pos,
+						"私人规则 runtime 布尔字段类型无效或含歧义，拒绝静默降级，阻断本批导入")
+				}
+			}
+			checkList := func(name string, f StringListField) {
+				if f.Present && !f.Null && !f.Valid {
+					addBlock("rule_runtime_field_unlossless", r.Path+".runtime."+name, f.Pos,
+						"私人规则 runtime 列表字段包含非标量元素，无法无损保存，阻断本批导入")
+				}
+			}
+
+			checkStr("pingURL", rt.PingURL)
+			checkList("speedFiles", rt.SpeedFiles)
+			checkStr("downloadURL", rt.DownloadURL)
+			checkStr("uploadURL", rt.UploadURL)
+			checkInt("uploadDuration", rt.UploadDuration)
+			checkInt("uploadThreading", rt.UploadThreading)
+			checkInt("speedNodes", rt.SpeedNodes)
+			checkInt("speedThreads", rt.SpeedThreads)
+			checkInt("duration", rt.Duration)
+			checkInt("userMaxDuration", rt.UserMaxDuration)
+			checkInt("adminMaxDuration", rt.AdminMaxDuration)
+			checkInt("userMaxThreads", rt.UserMaxThreads)
+			checkInt("adminMaxThreads", rt.AdminMaxThreads)
+			checkStr("entrance", rt.Entrance)
+			checkBool("entrance", rt.EntranceBool)
+			checkStr("ipstack", rt.IPStack)
+			checkBool("ipstack", rt.IPStackBool)
+			checkBool("localip", rt.LocalIP)
+			checkBool("nospeed", rt.NoSpeed)
+			checkStr("sort", rt.Sort)
+			checkStr("includeFilter", rt.IncludeFilter)
+			checkStr("excludeFilter", rt.ExcludeFilter)
+			checkStr("output", rt.Output)
+			checkBool("realtime", rt.Realtime)
+			checkBool("disableSubCvt", rt.DisableSubCvt)
+			checkBool("protectContent", rt.ProtectContent)
+			checkBool("enableDNSInject", rt.EnableDNSInject)
+			checkList("dnsServer", rt.DNSServers)
+			checkStr("stunURL", rt.STUNURL)
+			checkInt("pingAverageOver", rt.PingAverageOver)
+			checkInt("taskRetry", rt.TaskRetry)
+			checkInt("taskTimeout", rt.TaskTimeout)
+			checkBool("enableUpload", rt.EnableUpload)
+			checkBool("geoClustering", rt.GeoClustering)
+			checkBool("useClashPing", rt.UseClashPing)
+		}
+	}
+
+	// Check unknown fields nested under this private rule or its runtime:
+	// - Security/permission/limit-related unknown keys block dynamic import.
+	// - Non-security unknown extension keys are explicitly reported (never silently dropped).
+	dotPrefix := r.Path + "."
+	for _, u := range unknowns {
+		if u.ParentPath != r.Path && !strings.HasPrefix(u.ParentPath, dotPrefix) {
+			continue
+		}
+		uPath := fmt.Sprintf("%s.__unknown[%d]", u.ParentPath, u.Index)
+		if u.Security {
+			// Already covered by unknown_security_or_permission_field blocker.
+			continue
+		}
+		if isDynamicPolicyUnknownKey(u.rawKey) {
+			addBlock("private_rule_unknown_policy_field", uPath, u.Pos,
+				"私人规则包含无法解释的限额、配额或共享策略未知字段，拒绝静默丢弃并阻断本批导入（原始键名已脱敏）")
+		} else {
+			warns = append(warns, PlanFinding{
+				Code:     "private_rule_unknown_field_not_persisted",
+				Severity: SeverityWarning,
+				Impact:   ImpactDynamicWarning,
+				Scope:    "rule",
+				Path:     uPath,
+				Ref:      ref,
+				Line:     u.Pos.Line,
+				Column:   u.Pos.Column,
+				Message:  "私人规则包含未识别的非安全扩展字段，未写入加密结构化载荷（原始键名与值已脱敏）",
+			})
+		}
+	}
+
+	return blocks, warns
+}
+
+// extractPrivateRuleRuntime losslessly maps ALL 35 rule-applicable fields of RuntimeConfig into
+// store.PrivateRuleRuntime, explicitly separating legacy policy limits (LegacyLimits) from
+// default request values and preserving explicit false/0/""/empty-list vs absent (nil).
 func extractPrivateRuleRuntime(rt RuntimeConfig) *store.PrivateRuleRuntime {
-	if !rt.Present || rt.Null {
+	if !rt.Present || rt.Null || rt.InvalidType {
 		return nil
 	}
 	out := &store.PrivateRuleRuntime{}
@@ -1629,22 +1860,53 @@ func extractPrivateRuleRuntime(rt RuntimeConfig) *store.PrivateRuleRuntime {
 			hasAny = true
 		}
 	}
-
-	setStr(rt.PingURL, &out.PingURL)
-	setStr(rt.DownloadURL, &out.DownloadURL)
-	if rt.SpeedFiles.Present && !rt.SpeedFiles.Null {
-		for _, it := range rt.SpeedFiles.Items {
-			if !it.Null && strings.TrimSpace(it.Value) != "" {
-				out.SpeedFiles = append(out.SpeedFiles, it.Value)
+	setList := func(f StringListField, dst **[]string) {
+		if f.Present && !f.Null && f.Valid {
+			items := make([]string, 0, len(f.Items))
+			for _, it := range f.Items {
+				if !it.Null && strings.TrimSpace(it.Value) != "" {
+					items = append(items, it.Value)
+				}
 			}
-		}
-		if len(out.SpeedFiles) > 0 {
+			*dst = &items
 			hasAny = true
 		}
 	}
+
+	setStr(rt.PingURL, &out.PingURL)
+	setList(rt.SpeedFiles, &out.SpeedFiles)
+	setStr(rt.DownloadURL, &out.DownloadURL)
+	setStr(rt.UploadURL, &out.UploadURL)
+	setInt(rt.UploadDuration, &out.UploadDuration)
+	setInt(rt.UploadThreading, &out.UploadThreading)
 	setInt(rt.SpeedNodes, &out.SpeedNodes)
 	setInt(rt.SpeedThreads, &out.SpeedThreads)
 	setInt(rt.Duration, &out.Duration)
+
+	limits := &store.LegacyRuleLimits{}
+	hasLimits := false
+	setLimitInt := func(f Int64Field, dst **int64) {
+		if f.Present && !f.Null && f.Valid {
+			v := f.Value
+			*dst = &v
+			hasLimits = true
+		}
+	}
+	setLimitInt(rt.UserMaxDuration, &limits.UserMaxDuration)
+	setLimitInt(rt.AdminMaxDuration, &limits.AdminMaxDuration)
+	setLimitInt(rt.UserMaxThreads, &limits.UserMaxThreads)
+	setLimitInt(rt.AdminMaxThreads, &limits.AdminMaxThreads)
+	if hasLimits {
+		out.LegacyLimits = limits
+		hasAny = true
+	}
+
+	setStr(rt.Entrance, &out.Entrance)
+	setBool(rt.EntranceBool, &out.EntranceBool)
+	setStr(rt.IPStack, &out.IPStack)
+	setBool(rt.IPStackBool, &out.IPStackBool)
+	setBool(rt.LocalIP, &out.LocalIP)
+	setBool(rt.NoSpeed, &out.NoSpeed)
 	setStr(rt.Sort, &out.Sort)
 	setStr(rt.IncludeFilter, &out.IncludeFilter)
 	setStr(rt.ExcludeFilter, &out.ExcludeFilter)
@@ -1653,25 +1915,14 @@ func extractPrivateRuleRuntime(rt RuntimeConfig) *store.PrivateRuleRuntime {
 	setBool(rt.DisableSubCvt, &out.DisableSubCvt)
 	setBool(rt.ProtectContent, &out.ProtectContent)
 	setBool(rt.EnableDNSInject, &out.EnableDNSInject)
-	if rt.DNSServers.Present && !rt.DNSServers.Null {
-		for _, it := range rt.DNSServers.Items {
-			if !it.Null && strings.TrimSpace(it.Value) != "" {
-				out.DNSServers = append(out.DNSServers, it.Value)
-			}
-		}
-		if len(out.DNSServers) > 0 {
-			hasAny = true
-		}
-	}
+	setList(rt.DNSServers, &out.DNSServers)
 	setStr(rt.STUNURL, &out.STUNURL)
 	setInt(rt.PingAverageOver, &out.PingAverageOver)
 	setInt(rt.TaskRetry, &out.TaskRetry)
 	setInt(rt.TaskTimeout, &out.TaskTimeout)
+	setBool(rt.EnableUpload, &out.EnableUpload)
+	setBool(rt.GeoClustering, &out.GeoClustering)
 	setBool(rt.UseClashPing, &out.UseClashPing)
-	setStr(rt.Entrance, &out.Entrance)
-	setBool(rt.EntranceBool, &out.EntranceBool)
-	setStr(rt.IPStack, &out.IPStack)
-	setBool(rt.IPStackBool, &out.IPStackBool)
 
 	if !hasAny {
 		return nil
@@ -1706,7 +1957,6 @@ var staticExecutionOnlyBlockerCodes = map[string]bool{
 	"download_dynamic_all_disallowed_api_v2":    true,
 	"runtime_upload_api_v3_gated_off":           true,
 	"runtime_task_timeout_exceeds_protocol_cap": true,
-	"runtime_limit_inverted":                    true,
 
 	// Scripts, resources, themes, translations (M04)
 	"script_name_empty":                   true,
@@ -1765,10 +2015,22 @@ func classifyCheckFindingImpact(f Finding, doc *KoipyDoc, m02 *m02Result) PlanFi
 		}
 		return ImpactDynamicBlock
 	}
+	if f.Code == "runtime_limit_inverted" {
+		// Inverted admin/user limits on a private rule contradict permission boundaries and MUST block
+		// dynamic import; on purely global/backend static runtime they remain static-only blockers.
+		if strings.HasPrefix(f.Path, "rules[") {
+			return ImpactDynamicBlock
+		}
+		return ImpactStaticOnlyBlock
+	}
 	if staticExecutionOnlyBlockerCodes[f.Code] {
 		return ImpactStaticOnlyBlock
 	}
 	if f.Code == "field_type_invalid" {
+		// Never treat field_type_invalid inside a rule's runtime as static-only.
+		if strings.HasPrefix(f.Path, "rules[") {
+			return ImpactDynamicBlock
+		}
 		switch f.Scope {
 		case "backend", "script", "theme", "translation", "runtime":
 			return ImpactStaticOnlyBlock
@@ -1961,12 +2223,16 @@ func mapApplyStoreError(planID string, err error) (ApplyReport, int) {
 	switch {
 	case errors.Is(err, store.ErrTargetSameAsSource):
 		return blockErr("target_same_as_source",
-			"目标路径与源配置文件同址或冲突，拒绝写入",
+			"目标路径或其 SQLite/锁派生路径（.lock/-wal/-shm/-journal）与源配置文件或其文件别名冲突，拒绝写入",
 			"请指定独立的私有目录及新的试迁移库文件路径")
 	case errors.Is(err, store.ErrTargetNotRegularFile):
 		return blockErr("target_not_regular_file",
-			"目标路径不是常规文件（目录、符号链接或特殊文件），拒绝写入",
+			"目标路径或其派生路径不是常规文件（目录、符号链接或特殊文件），拒绝写入",
 			"请指定不存在或合法隔离试迁移库对应的常规文件路径")
+	case errors.Is(err, store.ErrTargetStraySidecar):
+		return blockErr("target_sidecar_exists",
+			"目标路径旁已存在非本次创建的 SQLite 回滚日志（-journal）、WAL/SHM 或游离锁文件，已拒绝接管且未修改原文件",
+			"请核查目标目录中已有同名日志/锁文件，并指定全新的隔离目标路径")
 	case errors.Is(err, store.ErrTargetPermissionsInvalid):
 		return blockErr("target_permissions_invalid",
 			"目标目录或已有目标文件权限过宽（要求专用 0700 目录与 0600 文件），已拒绝且未修改原权限",
@@ -1989,12 +2255,16 @@ func mapApplyStoreError(planID string, err error) (ApplyReport, int) {
 			"请指定全新的隔离试迁移库路径")
 	case errors.Is(err, store.ErrSchemaVersionTooNew):
 		return blockErr("target_schema_too_new",
-			"已有目标库 schema 版本高于当前二进制支持版本，已拒绝且未修改原文件",
+			"已有目标库 schema 或格式版本高于当前二进制支持版本，已拒绝且未修改原文件",
 			"请勿降级打开高版本库，请核对程序版本或使用新隔离目标")
 	case errors.Is(err, store.ErrTargetKeyMismatch):
 		return blockErr("target_key_mismatch",
 			"提供的数据密钥或索引密钥与已有目标试迁移库的密钥校验标识不匹配，拒绝写入",
 			"请核对 --key-env 与 --index-key-env，或为新密钥组合新建隔离目标")
+	case errors.Is(err, store.ErrTargetLegacyPolicyVersion):
+		return blockErr("target_legacy_policy_version",
+			"目标试迁移库由旧版迁移策略/格式（如 m06-v1 / format_version=1）创建，拒绝将其重放误报为当前无损策略成功，也禁止覆盖旧库",
+			"请新建全新的隔离目标库路径重新执行 migrate plan 与 migrate apply 以获得无损试迁移结果，勿覆盖旧库")
 	case errors.Is(err, store.ErrTargetDifferentPlan):
 		return blockErr("target_already_migrated_different_plan",
 			"目标试迁移库已包含其他批次记录，禁止合并或覆盖",

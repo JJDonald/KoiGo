@@ -270,7 +270,7 @@ func TestLegacyV2DBUpgradeToV3PreservesV02DataAndRejectsTrialApply(t *testing.T)
 	}
 	_, applyErr := ApplyTrialMigration(ctx, v2Path, "", kr, TrialMigrationBatch{
 		PlanID:        "mp1_test_v2_reject",
-		PolicyVersion: "m06-v1",
+		PolicyVersion: "m06-v2",
 		SourceSHA256:  "00",
 		CountsJSON:    "{}",
 	})
@@ -345,7 +345,7 @@ func TestLegacyV2DBUpgradeToV3PreservesV02DataAndRejectsTrialApply(t *testing.T)
 	// because it is NOT a trial_migration DB!
 	_, applyErr2 := ApplyTrialMigration(ctx, v2Path, "", kr, TrialMigrationBatch{
 		PlanID:        "mp1_test_v3_serve_reject",
-		PolicyVersion: "m06-v1",
+		PolicyVersion: "m06-v2",
 		SourceSHA256:  "00",
 		CountsJSON:    "{}",
 	})

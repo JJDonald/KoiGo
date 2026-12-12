@@ -145,6 +145,7 @@ type RuleConfig struct {
 type RuntimeConfig struct {
 	Present          bool
 	Null             bool
+	InvalidType      bool
 	Pos              Pos
 	APIVersion       Int64Field
 	APIVersionRaw    StringField
@@ -1140,6 +1141,7 @@ func parseRuntimeSection(n *yaml.Node, path, scope string, isSlaveOption bool, c
 		return cfg
 	}
 	if n.Kind != yaml.MappingNode {
+		cfg.InvalidType = true
 		col.AddAt("field_type_invalid", SeverityWarning, scope, path, cfg.Pos.Line, cfg.Pos.Column,
 			"运行参数或后端选项段应为映射对象")
 		return cfg

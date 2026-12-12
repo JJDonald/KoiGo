@@ -460,7 +460,7 @@ func writePlanReport(rep migrate.PlanReport, format string, stdout, stderr io.Wr
 	if format == "json" {
 		b, err := migrate.FormatPlanJSON(rep)
 		if err != nil {
-			fmt.Fprintln(stdout, `{"schema_version":1,"status":"error","policy_version":"m06-v1","target_schema":3,"source_summary":{},"decisions":[],"findings":[{"code":"internal_encode_error","severity":"error","impact":"error","scope":"cli","path":"$","message":"JSON 序列化失败"}]}`)
+			fmt.Fprintln(stdout, `{"schema_version":1,"status":"error","policy_version":"m06-v2","target_schema":3,"source_summary":{},"decisions":[],"findings":[{"code":"internal_encode_error","severity":"error","impact":"error","scope":"cli","path":"$","message":"JSON 序列化失败"}]}`)
 			return migrate.ExitError
 		}
 		fmt.Fprintln(stdout, string(b))
