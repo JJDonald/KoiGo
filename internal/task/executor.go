@@ -1,0 +1,264 @@
+package task
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/JJDonald/KoiGo/internal/miaospeed"
+)
+
+// Session abstracts an active forward Miaospeed WebSocket session.
+type Session interface {
+	ReadFrame(ctx context.Context) (miaospeed.ParsedFrame, error)
+	DialDuration() time.Duration
+	Close() error
+}
+
+// Client abstracts a forward Miaospeed client capable of submitting one task request.
+type Client interface {
+	DialAndSubmit(ctx context.Context, req miaospeed.Request) (Session, error)
+	EndpointURL() string
+	Redactor() *miaospeed.Redactor
+}
+
+// MiaospeedClientAdapter adapts *miaospeed.Client to the task.Client interface.
+type MiaospeedClientAdapter struct {
+	Client *miaospeed.Client
+}
+
+func (a MiaospeedClientAdapter) DialAndSubmit(ctx context.Context, req miaospeed.Request) (Session, error) {
+	return a.Client.DialAndSubmit(ctx, req)
+}
+
+func (a MiaospeedClientAdapter) EndpointURL() string {
+	return a.Client.EndpointURL()
+}
+
+func (a MiaospeedClientAdapter) Redactor() *miaospeed.Redactor {
+	return a.Client.Redactor()
+}
+
+// ExecuteInput defines all parameters for running one single-backend task execution unit.
+type ExecuteInput struct {
+	TaskID        string
+	UnitID        string
+	BackendID     string
+	BackendName   string
+	Token         string
+	Request       miaospeed.Request
+	Preflight     miaospeed.PreflightPolicy
+	MergerOptions *MergerOptions
+	OnEvent       EventHandler
+	RedactIPs     bool
+}
+
+// Executor executes single-backend tasks with strict event merging and zero auto-resubmission.
+type Executor struct {
+	client Client
+}
+
+// NewExecutor creates an Executor bound to a forward Miaospeed Client.
+func NewExecutor(client Client) *Executor {
+	return &Executor{client: client}
+}
+
+// Execute runs a single task unit end-to-end: queued -> preflight -> running -> streaming -> terminal report.
+//
+// Invariants:
+//   - If ctx is already cancelled while queued, no WebSocket connection is opened.
+//   - Never auto-resubmits traffic-consuming requests on disconnect or ambiguous state.
+//   - Local cancellation immediately closes the session, retains completed slots, and sets RemoteCancelConfirmed=false.
+func (e *Executor) Execute(ctx context.Context, in ExecuteInput) Report {
+	now := time.Now().UTC()
+	taskID := in.TaskID
+	if taskID == "" {
+		taskID = in.Request.Basics.ID
+	}
+	if taskID == "" {
+		taskID = fmt.Sprintf("task-%d", now.UnixNano())
+	}
+	unitID := in.UnitID
+	if unitID == "" {
+		unitID = taskID + ":0"
+	}
+
+	req := in.Request
+	if req.Vendor == "" {
+		req.Vendor = miaospeed.VendorClash
+	}
+	if req.Basics.ID == "" {
+		req.Basics.ID = taskID
+	}
+
+	merger := NewMerger(taskID, unitID, req.Nodes, in.MergerOptions)
+	emit := func(ev Event) {
+		if in.OnEvent != nil {
+			in.OnEvent(ev)
+		}
+	}
+
+	emit(Event{
+		Type:       EventQueued,
+		Timestamp:  now,
+		TaskID:     taskID,
+		UnitID:     unitID,
+		Status:     StatusQueued,
+		TotalNodes: len(req.Nodes),
+	})
+
+	audit := buildConfigAudit(req, nil)
+	finalizeWithMeta := func(dialDur time.Duration) Report {
+		rep := merger.Finalize(time.Now().UTC())
+		rep.BackendID = in.BackendID
+		rep.BackendName = in.BackendName
+		if e.client != nil {
+			rep.Endpoint = e.client.EndpointURL()
+		}
+		rep.DialDurationMs = dialDur.Milliseconds()
+		rep.ConfigAudit = audit
+		if in.RedactIPs {
+			rep = rep.RedactedCopy()
+		}
+		emit(Event{
+			Type:                  EventFinished,
+			Timestamp:             rep.FinishedAt,
+			TaskID:                rep.TaskID,
+			UnitID:                rep.UnitID,
+			RemoteTaskID:          rep.RemoteTaskID,
+			Status:                rep.Status,
+			CompletedCount:        rep.Stats.CompletedSlots,
+			TotalNodes:            rep.Stats.TotalNodes,
+			RemoteCancelConfirmed: rep.RemoteCancelConfirmed,
+		})
+		return rep
+	}
+
+	// Queued cancellation: cancel cleanly without opening a network connection.
+	if ctx.Err() != nil {
+		merger.MarkCancelled()
+		emit(Event{
+			Type:                  EventCancelled,
+			Timestamp:             time.Now().UTC(),
+			TaskID:                taskID,
+			UnitID:                unitID,
+			Status:                StatusCancelled,
+			TotalNodes:            len(req.Nodes),
+			RemoteCancelConfirmed: false,
+			Message:               "cancelled while queued before connecting to backend",
+		})
+		return finalizeWithMeta(0)
+	}
+
+	if req.RandomSequence == "" {
+		seq, err := miaospeed.GenerateRandomSequence()
+		if err != nil {
+			merger.SetTransportError(err.Error())
+			return finalizeWithMeta(0)
+		}
+		req.RandomSequence = seq
+	}
+
+	preflight := miaospeed.ValidateRequest(req, in.Token, in.Preflight)
+	audit = buildConfigAudit(req, preflight.Warnings)
+	if !preflight.OK() {
+		errMsg := preflight.Err().Error()
+		if e.client != nil && e.client.Redactor() != nil {
+			errMsg = e.client.Redactor().RedactString(errMsg)
+		}
+		merger.SetTransportError(errMsg)
+		return finalizeWithMeta(0)
+	}
+
+	emit(Event{
+		Type:       EventStarted,
+		Timestamp:  time.Now().UTC(),
+		TaskID:     taskID,
+		UnitID:     unitID,
+		Status:     StatusRunning,
+		TotalNodes: len(req.Nodes),
+	})
+
+	sess, err := e.client.DialAndSubmit(ctx, req)
+	if err != nil {
+		if errors.Is(err, context.Canceled) || (ctx.Err() != nil && errors.Is(ctx.Err(), context.Canceled)) {
+			merger.MarkCancelled()
+			emit(Event{
+				Type:                  EventCancelled,
+				Timestamp:             time.Now().UTC(),
+				TaskID:                taskID,
+				UnitID:                unitID,
+				Status:                StatusCancelled,
+				TotalNodes:            len(req.Nodes),
+				RemoteCancelConfirmed: false,
+				Message:               "cancelled during dial/submit (remote stop unconfirmed)",
+			})
+			return finalizeWithMeta(0)
+		}
+		merger.SetTransportError(redactIfPossible(e.client, err.Error()))
+		return finalizeWithMeta(0)
+	}
+	defer func() { _ = sess.Close() }()
+
+	dialDur := sess.DialDuration()
+
+	for {
+		frame, err := sess.ReadFrame(ctx)
+		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+				_ = sess.Close()
+				merger.MarkCancelled()
+				emit(Event{
+					Type:                  EventCancelled,
+					Timestamp:             time.Now().UTC(),
+					TaskID:                taskID,
+					UnitID:                unitID,
+					RemoteTaskID:          merger.remoteTaskID,
+					Status:                StatusCancelled,
+					CompletedCount:        merger.stats.CompletedSlots,
+					TotalNodes:            merger.stats.TotalNodes,
+					RemoteCancelConfirmed: false,
+					Message:               "locally cancelled; connection closed (remote stop unconfirmed)",
+				})
+				return finalizeWithMeta(dialDur)
+			}
+			merger.SetTransportError(redactIfPossible(e.client, err.Error()))
+			return finalizeWithMeta(dialDur)
+		}
+
+		events := merger.ApplyFrame(frame, time.Now().UTC())
+		for _, ev := range events {
+			emit(ev)
+		}
+
+		if frame.Kind == miaospeed.FrameError || frame.Kind == miaospeed.FrameResult {
+			return finalizeWithMeta(dialDur)
+		}
+	}
+}
+
+func redactIfPossible(c Client, s string) string {
+	if c != nil && c.Redactor() != nil {
+		return c.Redactor().RedactString(s)
+	}
+	return s
+}
+
+func buildConfigAudit(req miaospeed.Request, warnings []miaospeed.PreflightWarning) ConfigAudit {
+	matrices := make([]miaospeed.MatrixEntry, len(req.Options.Matrices))
+	copy(matrices, req.Options.Matrices)
+	return ConfigAudit{
+		APIVersion:        req.Configs.ApiVersion,
+		Vendor:            req.Vendor,
+		Matrices:          matrices,
+		DownloadURL:       req.Configs.DownloadURL,
+		DownloadDuration:  req.Configs.DownloadDuration,
+		DownloadThreading: req.Configs.DownloadThreading,
+		PingAddress:       req.Configs.PingAddress,
+		PingAverageOver:   req.Configs.PingAverageOver,
+		TaskRetry:         req.Configs.TaskRetry,
+		TaskTimeoutMs:     req.Configs.TaskTimeout,
+		Warnings:          warnings,
+	}
+}
