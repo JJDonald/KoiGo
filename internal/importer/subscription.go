@@ -58,13 +58,20 @@ type Service struct {
 	subAllowRedirects bool
 	subClient         *http.Client
 
+	subStore         SubStoreAdapter
+	subStoreMaxNodes int
+
 	resolver             hostResolver
 	allowLoopbackForTest bool
 }
 
 // Options configures Service construction from resolved startup config.
 type Options struct {
-	Subscription config.SubscriptionImportConfig
+	Subscription          config.SubscriptionImportConfig
+	SubStore              config.SubStoreConfig
+	SubStoreAuthToken     string
+	CustomSubStoreAdapter SubStoreAdapter
+
 	// Test-only hooks (never configurable via YAML).
 	testResolver     hostResolver
 	testExtraRootCAs *x509.CertPool
@@ -126,8 +133,25 @@ func New(opts Options) (*Service, error) {
 		subMaxBytes:          maxBytes,
 		subMaxNodes:          maxNodes,
 		subAllowRedirects:    sub.AllowRedirects,
+		subStoreMaxNodes:     DefaultMaxNodes,
 		resolver:             res,
 		allowLoopbackForTest: opts.testAllowLoop,
+	}
+
+	if opts.CustomSubStoreAdapter != nil {
+		svc.subStore = opts.CustomSubStoreAdapter
+		if opts.SubStore.MaxNodes > 0 && opts.SubStore.MaxNodes < svc.subStoreMaxNodes {
+			svc.subStoreMaxNodes = opts.SubStore.MaxNodes
+		}
+	} else if opts.SubStore.Enabled {
+		ssAdapter, err := NewHTTPSubStoreAdapter(opts.SubStore, opts.SubStoreAuthToken, opts.testExtraRootCAs)
+		if err != nil {
+			return nil, err
+		}
+		svc.subStore = ssAdapter
+		if opts.SubStore.MaxNodes > 0 && opts.SubStore.MaxNodes < svc.subStoreMaxNodes {
+			svc.subStoreMaxNodes = opts.SubStore.MaxNodes
+		}
 	}
 
 	transport := &http.Transport{
@@ -170,13 +194,33 @@ func (s *Service) ValidateInlineNode(payload string) error {
 	return s.nodePolicy.ValidateNodeYAML(payload)
 }
 
-// ImportSubStore will be wired by T08; returns disabled until T08 adapter is configured.
-func (s *Service) ImportSubStore(ctx context.Context, principal *access.Principal, resourceID string, maxNodes int) ([]miaospeed.RequestNode, error) {
-	return nil, &api.ImportError{
-		HTTPStatus: http.StatusForbidden,
-		Code:       "substore_disabled",
-		Message:    "substore adapter is not enabled",
+// ImportSubStore fetches a pre-authorized Sub-Store resource alias on demand (read-only)
+// and validates every resulting node through the unified T07 node filter and capacity caps (T08).
+func (s *Service) ImportSubStore(ctx context.Context, principal *access.Principal, resourceID string, principalMaxNodes int) ([]miaospeed.RequestNode, error) {
+	if s.subStore == nil {
+		return nil, &api.ImportError{
+			HTTPStatus: http.StatusForbidden,
+			Code:       "substore_disabled",
+			Message:    "substore adapter is not enabled",
+		}
 	}
+	body, err := s.subStore.FetchResource(ctx, principal, resourceID)
+	if err != nil {
+		var ie *api.ImportError
+		if errors.As(err, &ie) {
+			return nil, ie
+		}
+		return nil, &api.ImportError{
+			HTTPStatus: http.StatusBadGateway,
+			Code:       "substore_fetch_failed",
+			Message:    "failed to read resource from substore",
+		}
+	}
+	effectiveMax := s.subStoreMaxNodes
+	if principalMaxNodes > 0 && principalMaxNodes < effectiveMax {
+		effectiveMax = principalMaxNodes
+	}
+	return s.parseAndValidateNodes(body, effectiveMax)
 }
 
 // ImportSubscription fetches and validates a restricted HTTPS Clash subscription (T07).

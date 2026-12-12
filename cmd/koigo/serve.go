@@ -16,6 +16,7 @@ import (
 	"github.com/JJDonald/KoiGo/internal/config"
 	"github.com/JJDonald/KoiGo/internal/events"
 	"github.com/JJDonald/KoiGo/internal/health"
+	"github.com/JJDonald/KoiGo/internal/importer"
 	"github.com/JJDonald/KoiGo/internal/scheduler"
 	"github.com/JJDonald/KoiGo/internal/store"
 )
@@ -81,6 +82,20 @@ func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		prober.Start(ctx)
 	}
 
+	imp, err := importer.New(importer.Options{
+		Subscription:      cfg.SubscriptionImport,
+		SubStore:          cfg.SubStore,
+		SubStoreAuthToken: cfg.SubStoreAuthToken,
+	})
+	if err != nil {
+		if prober != nil {
+			prober.Stop()
+		}
+		_ = sched.Shutdown(context.Background())
+		fmt.Fprintf(stderr, "serve: init importer: %v\n", err)
+		return exitFailed
+	}
+
 	apiSrv := api.NewServer(api.Options{
 		Store:        st,
 		Authorizer:   auth,
@@ -89,6 +104,7 @@ func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		HMACSecret:   cfg.HMACSecret,
 		MaxBodyBytes: cfg.MaxRequestBodyBytes,
 		SSEHeartbeat: cfg.SSEHeartbeat,
+		Importer:     imp,
 	})
 
 	ln, err := net.Listen("tcp", cfg.Listen)

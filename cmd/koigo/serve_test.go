@@ -115,6 +115,11 @@ listen: %s
 db_path: %s
 hmac_secret_env: CMD_SERVE_HMAC
 global_concurrency: 2
+subscription_import:
+  enabled: false
+  allowed_node_domain_suffixes: ["example.invalid"]
+substore:
+  enabled: false
 principals:
   - id: alice
     role: user
@@ -189,8 +194,23 @@ backends:
 		t.Fatalf("stale task not recovered cleanly: status=%s reason=%s body=%s", staleSnap.Status, staleSnap.ReasonCode, string(bodyGet))
 	}
 
-	// Submit one fresh task over HTTP and wait for it to succeed.
-	postBody := `{"backend_ids":["east"],"mode":"ping","source":{"kind":"inline","nodes":[{"name":"fresh","payload":"name: fresh\ntype: trojan\nserver: 192.0.2.1\nport: 443\n"}]}}`
+	// Inline node targeting loopback must be rejected with 422 by unified node policy even when P1 adapters are disabled.
+	badInlineBody := `{"backend_ids":["east"],"mode":"ping","source":{"kind":"inline","nodes":[{"name":"bad","payload":"name: bad\ntype: trojan\nserver: 127.0.0.1\nport: 443\n"}]}}`
+	reqBad, _ := http.NewRequest(http.MethodPost, base+"/v1/tasks", strings.NewReader(badInlineBody))
+	reqBad.Header.Set("Authorization", "Bearer cmd-alice-bearer-token")
+	reqBad.Header.Set("Content-Type", "application/json")
+	reqBad.Header.Set("Idempotency-Key", "cmd-bad-inline-1")
+	respBad, err := http.DefaultClient.Do(reqBad)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = respBad.Body.Close()
+	if respBad.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("inline loopback node expected 422, got %d", respBad.StatusCode)
+	}
+
+	// Submit one fresh valid inline task over HTTP (while P1 adapters are disabled) and wait for it to succeed.
+	postBody := `{"backend_ids":["east"],"mode":"ping","source":{"kind":"inline","nodes":[{"name":"fresh","payload":"name: fresh\ntype: trojan\nserver: fresh.example.invalid\nport: 443\n"}]}}`
 	reqPost, _ := http.NewRequest(http.MethodPost, base+"/v1/tasks", strings.NewReader(postBody))
 	reqPost.Header.Set("Authorization", "Bearer cmd-alice-bearer-token")
 	reqPost.Header.Set("Content-Type", "application/json")
