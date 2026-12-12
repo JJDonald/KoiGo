@@ -273,26 +273,46 @@ func (s *Store) LookupIdempotency(ctx context.Context, ownerID, idemHash, reques
 
 // AdmitTask atomically checks idempotency, principal queue depth, and UTC daily quota,
 // creates task/units/initial pending slots, reserves quota, and inserts seq=1 task.created.
+// When in.TelegramAuth is provided (M11), live Telegram subject authorization and revision are
+// verified strictly inside the same SQLite write transaction AFTER acquiring the write lock.
 func (s *Store) AdmitTask(ctx context.Context, in AdmitInput) (AdmitResult, error) {
-	if in.Now.IsZero() {
-		in.Now = time.Now().UTC()
-	}
-	nowMs := in.Now.UTC().UnixMilli()
-	utcDay := in.Now.UTC().Format("2006-01-02")
-
 	nodeCount := len(in.DisplayAliases)
 	unitCount := len(in.BackendIDs)
 	if nodeCount == 0 || unitCount == 0 {
 		return AdmitResult{}, errors.New("store: backends and nodes must be non-empty")
 	}
 
-	perUnitNodeCost := nodeCount
-	perUnitWorkCost := 0
-	if in.Mode == task.ModeSpeed {
-		perUnitWorkCost = nodeCount * int(in.DownloadDuration) * int(in.DownloadThreads)
+	unitNodeCosts := make([]int, unitCount)
+	unitWorkCosts := make([]int, unitCount)
+	totalNodeCost := 0
+	totalWorkCost := 0
+
+	if len(in.UnitSpecs) > 0 {
+		if len(in.UnitSpecs) != unitCount {
+			return AdmitResult{}, errors.New("store: unit_specs length must match backend_ids length")
+		}
+		for i, us := range in.UnitSpecs {
+			if us.NodeCost <= 0 || us.WorkCost < 0 {
+				return AdmitResult{}, errors.New("store: invalid per-unit quota cost")
+			}
+			unitNodeCosts[i] = us.NodeCost
+			unitWorkCosts[i] = us.WorkCost
+			totalNodeCost += us.NodeCost
+			totalWorkCost += us.WorkCost
+		}
+	} else {
+		perUnitNodeCost := nodeCount
+		perUnitWorkCost := 0
+		if in.Mode == task.ModeSpeed {
+			perUnitWorkCost = nodeCount * int(in.DownloadDuration) * int(in.DownloadThreads)
+		}
+		for i := 0; i < unitCount; i++ {
+			unitNodeCosts[i] = perUnitNodeCost
+			unitWorkCosts[i] = perUnitWorkCost
+		}
+		totalNodeCost = perUnitNodeCost * unitCount
+		totalWorkCost = perUnitWorkCost * unitCount
 	}
-	totalNodeCost := perUnitNodeCost * unitCount
-	totalWorkCost := perUnitWorkCost * unitCount
 
 	taskID, err := NewRandomID("t")
 	if err != nil {
@@ -330,6 +350,50 @@ func (s *Store) AdmitTask(ctx context.Context, in AdmitInput) (AdmitResult, erro
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	// Capture evaluation clock STRICTLY inside the write transaction after acquiring the DB lock.
+	evalClock := func() (time.Time, int64) {
+		if in.TelegramAuth != nil && in.TelegramAuth.NowFunc != nil {
+			t := in.TelegramAuth.NowFunc().UTC()
+			return t, t.UnixMilli()
+		}
+		if !in.Now.IsZero() {
+			t := in.Now.UTC()
+			return t, t.UnixMilli()
+		}
+		t := time.Now().UTC()
+		return t, t.UnixMilli()
+	}
+
+	// 0. Live in-transaction Telegram authorization check (if M11 Telegram caller) BEFORE any
+	//    idempotency replay or quota write so waiting for the write lock across expiry NEVER succeeds!
+	var tgState TelegramGrantState
+	if in.TelegramAuth != nil {
+		if in.TelegramAuth.Keys == nil || in.TelegramAuth.TelegramUID <= 0 {
+			return AdmitResult{}, ErrAuthDenied
+		}
+		st, err := lookupTelegramGrantStateTx(ctx, tx, in.TelegramAuth.Keys, in.TelegramAuth.TelegramUID, evalClock)
+		if err != nil {
+			return AdmitResult{}, wrapTxErr(ctx, "admit_task", err)
+		}
+		if !st.Exists || (in.TelegramAuth.ExpectedOwnerID != "" && st.OwnerNamespaceID != in.TelegramAuth.ExpectedOwnerID) {
+			return AdmitResult{}, ErrAuthDenied
+		}
+		if !st.EffectiveUse {
+			if st.Use.Enabled && st.Use.ExpiresAt != nil {
+				return AdmitResult{}, ErrAuthExpired
+			}
+			return AdmitResult{}, ErrAuthDenied
+		}
+		tgState = st
+	}
+
+	evalNow, nowMs := evalClock()
+	if in.TelegramAuth != nil && !tgState.EvaluatedAt.IsZero() {
+		evalNow = tgState.EvaluatedAt
+		nowMs = evalNow.UTC().UnixMilli()
+	}
+	utcDay := evalNow.UTC().Format("2006-01-02")
+
 	// 1. Re-check idempotency (both v2 and structurally verified legacy v1 keys) atomically inside write transaction (R10).
 	if brief, found, err := lookupIdempotencyRow(ctx, tx, in.OwnerID, in.IdemHash, in.RequestHash, in.LegacyIdem); err != nil {
 		if errors.Is(err, ErrIdempotencyConflict) {
@@ -341,6 +405,13 @@ func (s *Store) AdmitTask(ctx context.Context, in AdmitInput) (AdmitResult, erro
 			Replayed: true,
 			Task:     brief,
 		}, nil
+	}
+
+	// For a NEW task creation, verify subject authorization revision has not drifted since Prepare.
+	if in.TelegramAuth != nil && in.TelegramAuth.RequireRevision && in.TelegramAuth.ExpectedRevision > 0 {
+		if tgState.Revision != in.TelegramAuth.ExpectedRevision {
+			return AdmitResult{}, ErrPlanStale
+		}
 	}
 
 	// 2. Enforce principal active queue depth (queued + running tasks).
@@ -406,7 +477,7 @@ func (s *Store) AdmitTask(ctx context.Context, in AdmitInput) (AdmitResult, erro
 		}
 		if _, err := tx.ExecContext(ctx,
 			`INSERT INTO quota_units(unit_id, owner_id, utc_day, node_cost, work_cost, state) VALUES(?, ?, ?, ?, ?, 'reserved')`,
-			uid, in.OwnerID, utcDay, perUnitNodeCost, perUnitWorkCost,
+			uid, in.OwnerID, utcDay, unitNodeCosts[ord], unitWorkCosts[ord],
 		); err != nil {
 			return AdmitResult{}, wrapTxErr(ctx, "admit_task", err)
 		}
@@ -466,11 +537,13 @@ func (s *Store) ClaimUnit(ctx context.Context, unitID string, now time.Time) (Cl
 // the SQLite write transaction BEFORE transitioning the unit to running or converting quota to used (R07).
 // Storage failures are wrapped in *WriteError distinguishing explicit rollbacks from commit-unknown (R06).
 func (s *Store) ClaimUnitIf(ctx context.Context, unitID string, now time.Time, eligible func(backendID string) bool) (ClaimResult, error) {
-	if now.IsZero() {
-		now = time.Now().UTC()
-	}
-	nowMs := now.UTC().UnixMilli()
+	return s.ClaimUnitWithAuth(ctx, unitID, now, nil, eligible)
+}
 
+// ClaimUnitWithAuth atomically verifies live Telegram authorization (on the SAME SQLite write
+// transaction without re-locking Store.mu) and backend eligibility BEFORE transitioning a queued
+// unit to running or converting its reserved quota to used (M11 Spec §5.2.3).
+func (s *Store) ClaimUnitWithAuth(ctx context.Context, unitID string, now time.Time, authCheck *TelegramAuthCheck, eligible func(backendID string) bool) (ClaimResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -479,6 +552,19 @@ func (s *Store) ClaimUnitIf(ctx context.Context, unitID string, now time.Time, e
 		return ClaimResult{}, wrapRollbackErr("claim_unit", err)
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	evalClock := func() (time.Time, int64) {
+		if authCheck != nil && authCheck.NowFunc != nil {
+			t := authCheck.NowFunc().UTC()
+			return t, t.UnixMilli()
+		}
+		if !now.IsZero() {
+			t := now.UTC()
+			return t, t.UnixMilli()
+		}
+		t := time.Now().UTC()
+		return t, t.UnixMilli()
+	}
 
 	var taskID, backendID, unitStatus, taskStatus string
 	var cancelReq int
@@ -497,6 +583,35 @@ func (s *Store) ClaimUnitIf(ctx context.Context, unitID string, now time.Time, e
 	if cancelReq != 0 || TaskStatus(taskStatus).IsTerminal() || TaskStatus(unitStatus) != TaskQueued {
 		return ClaimResult{Claimed: false, TaskID: taskID, UnitID: unitID}, nil
 	}
+
+	// Live in-tx Telegram grant/expiry/revision verification BEFORE any quota conversion or dialing!
+	var nowMs int64
+	if authCheck != nil {
+		if authCheck.Keys == nil || authCheck.TelegramUID <= 0 {
+			return ClaimResult{Claimed: false, RejectedAuth: true, AuthReason: "actor_not_authorized", TaskID: taskID, UnitID: unitID}, nil
+		}
+		st, err := lookupTelegramGrantStateTx(ctx, tx, authCheck.Keys, authCheck.TelegramUID, evalClock)
+		if err != nil {
+			return ClaimResult{}, wrapRollbackErr("claim_unit", err)
+		}
+		if !st.Exists || (authCheck.ExpectedOwnerID != "" && st.OwnerNamespaceID != authCheck.ExpectedOwnerID) {
+			return ClaimResult{Claimed: false, RejectedAuth: true, AuthReason: "actor_not_authorized", TaskID: taskID, UnitID: unitID}, nil
+		}
+		if !st.EffectiveUse {
+			reason := "actor_use_revoked"
+			if st.Use.Enabled && st.Use.ExpiresAt != nil {
+				reason = "actor_use_expired"
+			}
+			return ClaimResult{Claimed: false, RejectedAuth: true, AuthReason: reason, TaskID: taskID, UnitID: unitID}, nil
+		}
+		if authCheck.RequireRevision && authCheck.ExpectedRevision > 0 && st.Revision != authCheck.ExpectedRevision {
+			return ClaimResult{Claimed: false, RejectedAuth: true, AuthReason: "auth_revision_changed", TaskID: taskID, UnitID: unitID}, nil
+		}
+		nowMs = st.EvaluatedAt.UTC().UnixMilli()
+	} else {
+		_, nowMs = evalClock()
+	}
+
 	if eligible != nil && !eligible(backendID) {
 		return ClaimResult{Claimed: false, RejectedUnavailable: true, TaskID: taskID, UnitID: unitID}, nil
 	}
@@ -552,6 +667,108 @@ func (s *Store) ClaimUnitIf(ctx context.Context, unitID string, now time.Time, e
 		UnitID:  unitID,
 		Events:  []EventRecord{ev},
 	}, nil
+}
+
+// AbortQueuedUnitsForAuth atomically transitions ALL still-queued units of taskID to failed with
+// reasonCode (e.g. actor_use_revoked / actor_use_expired), releases each unit's reserved quota ONCE,
+// preserves any already-completed or running units untouched, and finalizes the task if no running
+// units remain (M11 Spec §5.2.2–5.2.3).
+func (s *Store) AbortQueuedUnitsForAuth(ctx context.Context, taskID, reasonCode string, now time.Time) ([]EventRecord, bool, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	nowMs := now.UTC().UnixMilli()
+	if strings.TrimSpace(reasonCode) == "" {
+		reasonCode = "actor_use_revoked"
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, false, wrapRollbackErr("abort_queued_for_auth", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var curTaskStatus string
+	if err := tx.QueryRowContext(ctx, `SELECT status FROM tasks WHERE id = ?`, taskID).Scan(&curTaskStatus); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, true, nil
+		}
+		return nil, false, wrapRollbackErr("abort_queued_for_auth", err)
+	}
+	if TaskStatus(curTaskStatus).IsTerminal() {
+		return nil, true, nil
+	}
+
+	queuedIDs, err := queryUnitIDsByStatusTx(ctx, tx, taskID, TaskQueued)
+	if err != nil {
+		return nil, false, wrapRollbackErr("abort_queued_for_auth", err)
+	}
+
+	var emitted []EventRecord
+	for _, uid := range queuedIDs {
+		missingEvs, err := markPendingSlotsMissingTx(ctx, tx, taskID, uid, nowMs)
+		if err != nil {
+			return nil, false, wrapRollbackErr("abort_queued_for_auth", err)
+		}
+		emitted = append(emitted, missingEvs...)
+
+		if err := releaseReservedUnitQuotaIfNeededTx(ctx, tx, uid); err != nil {
+			return nil, false, wrapRollbackErr("abort_queued_for_auth", err)
+		}
+		unitStats, err := recomputeUnitStatsTx(ctx, tx, uid, nil)
+		if err != nil {
+			return nil, false, wrapRollbackErr("abort_queued_for_auth", err)
+		}
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE units SET status = 'failed', finished_at = ?, remote_cancel_confirmed = 0, stats_json = ?, reason_code = ?
+			 WHERE id = ? AND status = 'queued'`,
+			nowMs, mustMarshalJSON(unitStats), reasonCode, uid,
+		); err != nil {
+			return nil, false, wrapRollbackErr("abort_queued_for_auth", err)
+		}
+		summary, err := recomputeTaskSummaryTx(ctx, tx, taskID)
+		if err != nil {
+			return nil, false, wrapRollbackErr("abort_queued_for_auth", err)
+		}
+		evUnit, err := appendEventTx(ctx, tx, taskID, "unit.finished", nowMs, func(seq int64) map[string]any {
+			return map[string]any{
+				"task_id":                 taskID,
+				"seq":                     seq,
+				"unit_id":                 uid,
+				"status":                  TaskFailed,
+				"final_frame_received":    false,
+				"final_frame_incomplete":  false,
+				"remote_cancel_confirmed": false,
+				"reason_code":             reasonCode,
+				"stats":                   unitStats,
+				"summary":                 summary,
+			}
+		})
+		if err != nil {
+			return nil, false, wrapRollbackErr("abort_queued_for_auth", err)
+		}
+		emitted = append(emitted, evUnit)
+	}
+
+	summary, err := recomputeTaskSummaryTx(ctx, tx, taskID)
+	if err != nil {
+		return nil, false, wrapRollbackErr("abort_queued_for_auth", err)
+	}
+	taskTerminal, evTask, err := maybeFinalizeTaskTx(ctx, tx, taskID, nowMs, summary)
+	if err != nil {
+		return nil, false, wrapRollbackErr("abort_queued_for_auth", err)
+	}
+	if evTask != nil {
+		emitted = append(emitted, *evTask)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, false, wrapCommitErr("abort_queued_for_auth", err)
+	}
+	return emitted, taskTerminal, nil
 }
 
 // RecordQueueUpdate persists a sanitized unit.queue event.

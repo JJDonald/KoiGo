@@ -342,8 +342,6 @@ func (s *Store) LookupTelegramGrantStateWithClock(ctx context.Context, keys *Cry
 		t = t.UTC()
 		return t, t.UnixMilli()
 	}
-	lookupHMAC := keys.IndexHMAC("identity:tg_uid", strconv.FormatInt(telegramUID, 10))
-
 	db, err := s.activeDB()
 	if err != nil {
 		return TelegramGrantState{}, err
@@ -354,9 +352,27 @@ func (s *Store) LookupTelegramGrantStateWithClock(ctx context.Context, keys *Cry
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	return lookupTelegramGrantStateTx(ctx, tx, keys, telegramUID, evalClock)
+}
+
+func lookupTelegramGrantStateTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	keys *CryptoKeyRing,
+	telegramUID int64,
+	evalClock func() (time.Time, int64),
+) (TelegramGrantState, error) {
+	if keys == nil {
+		return TelegramGrantState{}, ErrWrongKey
+	}
+	if telegramUID <= 0 {
+		return TelegramGrantState{}, ErrInvalidTelegramID
+	}
+	lookupHMAC := keys.IndexHMAC("identity:tg_uid", strconv.FormatInt(telegramUID, 10))
+
 	var id, ownerNS string
 	var rev int64
-	err = tx.QueryRowContext(ctx,
+	err := tx.QueryRowContext(ctx,
 		`SELECT id, owner_namespace_id, revision FROM identities WHERE kind = ? AND lookup_hmac = ?`,
 		IdentityKindTelegramUID, lookupHMAC,
 	).Scan(&id, &ownerNS, &rev)

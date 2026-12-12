@@ -83,23 +83,25 @@ func (r *ImporterSourceReader) InputHardMaxNodes() int {
 // PrepareInput carries the M09 ResolvedPlan and bounded source readers for the M10 Prepare stage.
 // M10 NEVER re-parses the raw command text; it strictly consumes the M09 ResolvedPlan.
 type PrepareInput struct {
-	Plan            *ResolvedPlan
-	Actor           access.VerifiedTelegramIdentity
-	Reader          SourceReader
-	Subconverter    importer.SubconverterPolicy
-	DocumentContent []byte    // bounded in-memory bytes for reply_document (Filename is NEVER opened as a disk path)
-	DocumentReader  io.Reader // optional bounded stream for reply_document (capped at MaxBodyBytes+1)
-	Now             time.Time // MUST be zero in production so M07/store reads live UTC time inside SQLite transactions
+	Plan                *ResolvedPlan
+	Actor               access.VerifiedTelegramIdentity
+	Reader              SourceReader
+	Subconverter        importer.SubconverterPolicy
+	DocumentContent     []byte    // bounded in-memory bytes for reply_document (Filename is NEVER opened as a disk path)
+	DocumentReader      io.Reader // optional bounded stream for reply_document (capped at MaxBodyBytes+1)
+	SubscriptionDNSBody []byte    // optional raw Clash YAML bytes for safe subscription DNS extraction (M11 DNS injection)
+	Now                 time.Time // MUST be zero in production so M07/store reads live UTC time inside SQLite transactions
 }
 
 // PrepareLocalInput prepares an M09 ResolvedPlan using already-parsed local synthetic nodes
 // (validated strictly through unified T07 NodePolicy, input hard cap, RE2 filters, and post-filter caps).
 type PrepareLocalInput struct {
-	Plan       *ResolvedPlan
-	Actor      access.VerifiedTelegramIdentity
-	Reader     SourceReader
-	LocalNodes []miaospeed.RequestNode
-	Now        time.Time
+	Plan                *ResolvedPlan
+	Actor               access.VerifiedTelegramIdentity
+	Reader              SourceReader
+	LocalNodes          []miaospeed.RequestNode
+	SubscriptionDNSBody []byte // optional raw Clash YAML bytes for safe subscription DNS extraction (M11)
+	Now                 time.Time
 }
 
 type preparedPrivateData struct {
@@ -116,6 +118,9 @@ type preparedPrivateData struct {
 	rawCommand       string
 	nodes            []miaospeed.RequestNode
 	indexMap         []NodeIndexMapping
+	subDNSServers    []string
+	subDNSStatus     string
+	subDNSReason     string
 	selectedBackends []migrate.StaticBackend
 	resolvedChecks   []migrate.ResolvedCheckItem
 	resolvedSort     SortMode
@@ -219,12 +224,16 @@ func (r *Resolver) Prepare(ctx context.Context, in PrepareInput) *PreparedPlan {
 	}
 
 	var (
-		rawNodes   []miaospeed.RequestNode
-		fetchErr   error
-		convView   = PreviewConversion{Action: "not_applicable"}
-		srcCat     = in.Plan.private.sourceCategory
-		ruleURL    = in.Plan.private.sourceURL
-		isPrivRule = srcCat == "private_rule"
+		rawNodes     []miaospeed.RequestNode
+		fetchErr     error
+		convView     = PreviewConversion{Action: "not_applicable"}
+		srcCat       = in.Plan.private.sourceCategory
+		ruleURL      = in.Plan.private.sourceURL
+		isPrivRule   = srcCat == "private_rule"
+		subDNSBody   = in.SubscriptionDNSBody
+		subDNS       []string
+		subDNSStatus = "absent"
+		subDNSReason = "subscription_dns_missing"
 	)
 	if liveRule != nil {
 		ruleURL = liveRule.Payload.URL
@@ -237,6 +246,9 @@ func (r *Resolver) Prepare(ctx context.Context, in PrepareInput) *PreparedPlan {
 		if readErr != nil {
 			code, msg := importer.FormatSafeImportError(readErr)
 			return r.rejectPrepared(in.Plan, StatusBlocked, code, "blocker", "source", msg)
+		}
+		if len(subDNSBody) == 0 {
+			subDNSBody = body
 		}
 		rawNodes, fetchErr = in.Reader.ValidateDocument(body, inputHardCap)
 
@@ -331,7 +343,10 @@ func (r *Resolver) Prepare(ctx context.Context, in PrepareInput) *PreparedPlan {
 		return midRej
 	}
 
-	return r.finalizePreparedNodes(in.Plan, subj, liveRule, rawNodes, inputHardCap, convView, in.Now)
+	if len(subDNSBody) > 0 {
+		subDNS, subDNSStatus, subDNSReason = importer.ExtractSafeSubscriptionDNS(subDNSBody)
+	}
+	return r.finalizePreparedNodes(in.Plan, subj, liveRule, rawNodes, inputHardCap, convView, subDNS, subDNSStatus, subDNSReason, in.Now)
 }
 
 // PrepareWithLocalNodes prepares an M09 ResolvedPlan using already-parsed local synthetic nodes
@@ -358,7 +373,12 @@ func (r *Resolver) PrepareWithLocalNodes(ctx context.Context, in PrepareLocalInp
 		}
 		return r.rejectPrepared(in.Plan, StatusBlocked, code, "blocker", "source", msg)
 	}
-	return r.finalizePreparedNodes(in.Plan, subj, liveRule, rawNodes, inputHardCap, PreviewConversion{Action: "not_applicable"}, in.Now)
+	var subDNS []string
+	subDNSStatus, subDNSReason := "absent", "subscription_dns_missing"
+	if len(in.SubscriptionDNSBody) > 0 {
+		subDNS, subDNSStatus, subDNSReason = importer.ExtractSafeSubscriptionDNS(in.SubscriptionDNSBody)
+	}
+	return r.finalizePreparedNodes(in.Plan, subj, liveRule, rawNodes, inputHardCap, PreviewConversion{Action: "not_applicable"}, subDNS, subDNSStatus, subDNSReason, in.Now)
 }
 
 func (r *Resolver) validatePrepareGate(
@@ -505,6 +525,9 @@ func (r *Resolver) finalizePreparedNodes(
 	rawNodes []miaospeed.RequestNode,
 	inputHardCap int,
 	convView PreviewConversion,
+	subDNS []string,
+	subDNSStatus string,
+	subDNSReason string,
 	now time.Time,
 ) *PreparedPlan {
 	// Pre-filter input hard cap check (NEVER relaxed by post-filter include/exclude!).
@@ -611,6 +634,9 @@ func (r *Resolver) finalizePreparedNodes(
 			rawCommand:       plan.private.rawCommand,
 			nodes:            filtered,
 			indexMap:         indexMap,
+			subDNSServers:    append([]string(nil), subDNS...),
+			subDNSStatus:     subDNSStatus,
+			subDNSReason:     subDNSReason,
 			selectedBackends: append([]migrate.StaticBackend(nil), plan.private.selectedBackends...),
 			resolvedChecks:   append([]migrate.ResolvedCheckItem(nil), plan.private.resolvedChecks...),
 			resolvedSort:     plan.private.resolvedSort,

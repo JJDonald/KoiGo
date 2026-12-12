@@ -5,7 +5,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -14,6 +16,7 @@ import (
 	"github.com/JJDonald/KoiGo/internal/access"
 	"github.com/JJDonald/KoiGo/internal/api"
 	"github.com/JJDonald/KoiGo/internal/miaospeed"
+	"gopkg.in/yaml.v3"
 )
 
 var (
@@ -480,6 +483,151 @@ func ReadBoundedHTTPBody(resp *http.Response, maxBytes int64) ([]byte, error) {
 // ErrNonPublicTarget reports whether err is the SSRF public-IP dial rejection.
 func IsNonPublicTargetError(err error) bool {
 	return errors.Is(err, errNonPublicTarget)
+}
+
+// ExtractSafeSubscriptionDNS inspects an optional top-level `dns:` section inside a Clash YAML
+// subscription body and extracts ONLY safely-encoded public DNS server entries compatible with
+// Miaospeed/Mihomo `DNSServers []string` (Spec §5.1).
+//
+// Status values:
+//   - "absent":      no top-level `dns.nameserver` configured
+//   - "valid":       one or more safely encoded public DNS servers extracted
+//   - "invalid":     all configured entries were malformed or targeted non-public/local addresses
+//   - "unsupported": entries used unsupported/unsafe encodings (e.g. dhcp://, system, interface suffix #eth0)
+func ExtractSafeSubscriptionDNS(body []byte) (servers []string, status string, reason string) {
+	trimmed := bytes.TrimSpace(bytes.TrimPrefix(body, []byte{0xEF, 0xBB, 0xBF}))
+	if len(trimmed) == 0 {
+		return nil, "absent", "subscription_dns_missing"
+	}
+	var root yaml.Node
+	if err := yaml.Unmarshal(trimmed, &root); err != nil || len(root.Content) == 0 || root.Content[0].Kind != yaml.MappingNode {
+		return nil, "absent", "subscription_dns_missing"
+	}
+	doc := root.Content[0]
+	var dnsNode *yaml.Node
+	for i := 0; i+1 < len(doc.Content); i += 2 {
+		if strings.EqualFold(strings.TrimSpace(doc.Content[i].Value), "dns") {
+			dnsNode = doc.Content[i+1]
+			break
+		}
+	}
+	if dnsNode == nil || dnsNode.Kind != yaml.MappingNode {
+		return nil, "absent", "subscription_dns_missing"
+	}
+
+	var nsNode *yaml.Node
+	for i := 0; i+1 < len(dnsNode.Content); i += 2 {
+		if strings.EqualFold(strings.TrimSpace(dnsNode.Content[i].Value), "nameserver") {
+			nsNode = dnsNode.Content[i+1]
+			break
+		}
+	}
+	if nsNode == nil || nsNode.Kind != yaml.SequenceNode || len(nsNode.Content) == 0 {
+		return nil, "absent", "subscription_dns_missing"
+	}
+
+	seen := make(map[string]bool)
+	sawUnsupported := false
+	sawInvalid := false
+
+	for _, elem := range nsNode.Content {
+		if elem.Kind != yaml.ScalarNode {
+			sawInvalid = true
+			continue
+		}
+		enc, kind := validateAndEncodeSubDNS(elem.Value)
+		switch kind {
+		case "ok":
+			if !seen[enc] {
+				seen[enc] = true
+				servers = append(servers, enc)
+			}
+		case "unsupported":
+			sawUnsupported = true
+		default:
+			sawInvalid = true
+		}
+	}
+
+	if len(servers) > 0 {
+		if sawUnsupported {
+			return servers, "valid", "subscription_dns_partial_unsupported_skipped"
+		}
+		return servers, "valid", ""
+	}
+	if sawUnsupported {
+		return nil, "unsupported", "subscription_dns_encoding_unsupported"
+	}
+	if sawInvalid {
+		return nil, "invalid", "subscription_dns_invalid_fallback_backend"
+	}
+	return nil, "absent", "subscription_dns_missing"
+}
+
+func validateAndEncodeSubDNS(raw string) (string, string) {
+	s := strings.TrimSpace(raw)
+	if s == "" || strings.ContainsAny(s, " \t\r\n;\"'`\\") {
+		return "", "invalid"
+	}
+	lower := strings.ToLower(s)
+	// Interface bindings (#eth0), dhcp://, system, rcode://, quic://, h3:// are unsupported encodings.
+	if strings.Contains(s, "#") ||
+		lower == "system" ||
+		strings.HasPrefix(lower, "dhcp://") ||
+		strings.HasPrefix(lower, "rcode://") ||
+		strings.HasPrefix(lower, "quic://") ||
+		strings.HasPrefix(lower, "h3://") {
+		return "", "unsupported"
+	}
+
+	// Plain literal IP (e.g. "1.1.1.1" or "2606:4700:4700::1111") -> encode safely as host:53.
+	if addr, err := netip.ParseAddr(s); err == nil {
+		if !IsPublicUnicastIP(addr) {
+			return "", "invalid"
+		}
+		return net.JoinHostPort(addr.Unmap().String(), "53"), "ok"
+	}
+
+	// Plain IP:port (e.g. "8.8.8.8:53").
+	if !strings.Contains(s, "://") {
+		host, portStr, err := net.SplitHostPort(s)
+		if err != nil {
+			return "", "invalid"
+		}
+		portNum, pErr := strconv.Atoi(portStr)
+		if pErr != nil || portNum < 1 || portNum > 65535 {
+			return "", "invalid"
+		}
+		addr, aErr := netip.ParseAddr(host)
+		if aErr != nil || !IsPublicUnicastIP(addr) {
+			return "", "invalid"
+		}
+		return net.JoinHostPort(addr.Unmap().String(), strconv.Itoa(portNum)), "ok"
+	}
+
+	// Explicit scheme: allow ONLY udp://, tcp://, tls://, https:// with public IP or valid non-forbidden domain.
+	u, err := url.Parse(s)
+	if err != nil || u.User != nil || strings.TrimSpace(u.Hostname()) == "" {
+		return "", "invalid"
+	}
+	scheme := strings.ToLower(u.Scheme)
+	switch scheme {
+	case "udp", "tcp", "tls", "https":
+	default:
+		return "", "unsupported"
+	}
+	host := strings.TrimSpace(u.Hostname())
+	if addr, aErr := netip.ParseAddr(host); aErr == nil {
+		if !IsPublicUnicastIP(addr) {
+			return "", "invalid"
+		}
+		return u.String(), "ok"
+	}
+	normHost := strings.ToLower(strings.TrimSuffix(host, "."))
+	if !isValidDomainName(normHost) || isForbiddenDomain(normHost) {
+		return "", "invalid"
+	}
+	return u.String(), "ok"
 }
 
 // FormatSafeImportError extracts a sanitized error code and message from an error (never echoing URLs).

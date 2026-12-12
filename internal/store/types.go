@@ -20,6 +20,9 @@ var (
 	ErrQueueFull           = errors.New("store: queue depth limit exceeded")
 	ErrSchemaVersionTooNew = errors.New("store: database schema version is newer than supported")
 	ErrDatabaseLocked      = errors.New("store: database is already locked by another instance")
+	ErrAuthDenied          = errors.New("store: live telegram authorization denied")
+	ErrAuthExpired         = errors.New("store: live telegram authorization expired")
+	ErrPlanStale           = errors.New("store: plan is stale because subject revision changed")
 )
 
 // WriteError classifies SQLite write failures into explicit rollbacks (CommitUnknown=false)
@@ -244,6 +247,29 @@ type LegacyIdemCheck struct {
 	DownloadThreads  uint
 }
 
+// TelegramAuthCheck instructs AdmitTask and ClaimUnitWithAuth to verify live Telegram subject
+// authorization strictly inside the active SQLite write transaction (never re-locking Store.mu
+// and capturing real UTC time AFTER reading grant rows inside the transaction).
+type TelegramAuthCheck struct {
+	Keys             *CryptoKeyRing
+	TelegramUID      int64
+	ExpectedOwnerID  string
+	ExpectedRevision int64
+	RequireRevision  bool             // when true (e.g. Admit), revision drift returns ErrPlanStale
+	NowFunc          func() time.Time // optional clock for deterministic tests; nil uses live time.Now().UTC() inside tx
+}
+
+// AdmitUnitSpec specifies per-backend mode and exact pre-calculated quota costs for one unit (M11).
+// When omitted on AdmitInput, AdmitTask preserves v0.2 uniform per-unit cost behavior.
+type AdmitUnitSpec struct {
+	BackendID        string
+	Mode             string
+	NodeCost         int
+	WorkCost         int
+	DownloadDuration int64
+	DownloadThreads  uint
+}
+
 // AdmitInput carries all validated parameters for atomic task admission.
 type AdmitInput struct {
 	OwnerID          string
@@ -252,6 +278,8 @@ type AdmitInput struct {
 	LegacyIdem       *LegacyIdemCheck
 	Mode             string
 	BackendIDs       []string
+	UnitSpecs        []AdmitUnitSpec    // optional M11 per-backend unit costs (length == len(BackendIDs) when set)
+	TelegramAuth     *TelegramAuthCheck // optional M11 live in-tx Telegram grant & revision check
 	DisplayAliases   []string
 	PublicOptions    PublicTaskOptions
 	DownloadDuration int64
@@ -268,10 +296,12 @@ type AdmitResult struct {
 	Events   []EventRecord
 }
 
-// ClaimResult is returned by ClaimUnit / ClaimUnitIf.
+// ClaimResult is returned by ClaimUnit / ClaimUnitIf / ClaimUnitWithAuth.
 type ClaimResult struct {
 	Claimed             bool
 	RejectedUnavailable bool
+	RejectedAuth        bool
+	AuthReason          string
 	TaskID              string
 	UnitID              string
 	Events              []EventRecord

@@ -1414,20 +1414,40 @@ func (r *Resolver) Resolve(ctx context.Context, in ResolveInput) *ResolvedPlan {
 					fmt.Sprintf("后端 %s 解析得到的线程数 %d 超出允许上限（1–%d），拒绝静默截断", b.Ref, effThr, bMaxThrCap))
 			}
 
-			// Download target category summary (never echoing raw URLs).
+			// Download target category summary (never echoing raw URLs; Spec §5.1).
 			if b.HasFixedDownloadURL {
 				pb.DownloadTargetKind = "backend_fixed_url"
-			} else if b.UsesDynamicAll || r.catalog.GlobalUsesDynamicAll {
-				pb.DownloadTargetKind = "dynamic_all"
-				if b.APIVersion == 2 {
+			} else {
+				var tplRT, ruleRT *store.PrivateRuleRuntime
+				if boundTemplate != nil {
+					tplRT = boundTemplate.Runtime
+				}
+				if ownedRule != nil {
+					ruleRT = ownedRule.Payload.Runtime
+				}
+				switch {
+				case classifyRuntimeDownloadTarget(tplRT) != "":
+					pb.DownloadTargetKind = classifyRuntimeDownloadTarget(tplRT)
+				case classifyRuntimeDownloadTarget(ruleRT) != "":
+					pb.DownloadTargetKind = classifyRuntimeDownloadTarget(ruleRT)
+				case b.UsesDynamicAll || classifyRuntimeDownloadTarget(b.Option) == "dynamic_all":
+					pb.DownloadTargetKind = "dynamic_all"
+				case classifyRuntimeDownloadTarget(b.Option) != "":
+					pb.DownloadTargetKind = classifyRuntimeDownloadTarget(b.Option)
+				case r.catalog.GlobalUsesDynamicAll || classifyRuntimeDownloadTarget(r.catalog.GlobalRuntime) == "dynamic_all":
+					pb.DownloadTargetKind = "dynamic_all"
+				case r.catalog.GlobalSpeedFileCount > 0 || classifyRuntimeDownloadTarget(r.catalog.GlobalRuntime) == "speed_files_pool":
+					pb.DownloadTargetKind = "speed_files_pool"
+				case classifyRuntimeDownloadTarget(r.catalog.GlobalRuntime) != "":
+					pb.DownloadTargetKind = classifyRuntimeDownloadTarget(r.catalog.GlobalRuntime)
+				default:
+					pb.DownloadTargetKind = "service_default"
+				}
+				if pb.DownloadTargetKind == "dynamic_all" && b.APIVersion == 2 {
 					blocked = true
 					addReason(&plan.preview.Capabilities.ExecuteReasons, "download_dynamic_all_disallowed_api_v2")
 					addDiag("download_dynamic_all_disallowed_api_v2", "blocker", "runtime", "API v2 后端禁止使用 DYNAMIC:ALL 下载目标")
 				}
-			} else if r.catalog.GlobalSpeedFileCount > 0 {
-				pb.DownloadTargetKind = "speed_files_pool"
-			} else {
-				pb.DownloadTargetKind = "service_default"
 			}
 
 			if i == 0 {
@@ -2197,4 +2217,32 @@ func resolveBoolPref(hasQuery bool, queryVal bool, tplVal, ruleVal, globalVal *b
 		return *globalVal, "global_runtime"
 	}
 	return def, "service_default"
+}
+
+func classifyRuntimeDownloadTarget(rt *store.PrivateRuleRuntime) string {
+	if rt == nil {
+		return ""
+	}
+	if rt.DownloadURL != nil {
+		dl := strings.TrimSpace(*rt.DownloadURL)
+		if dl != "" {
+			if strings.EqualFold(dl, "DYNAMIC:ALL") {
+				return "dynamic_all"
+			}
+			return "explicit_url"
+		}
+	}
+	if rt.SpeedFiles != nil && len(*rt.SpeedFiles) > 0 {
+		for _, f := range *rt.SpeedFiles {
+			f = strings.TrimSpace(f)
+			if f == "" {
+				continue
+			}
+			if strings.EqualFold(f, "DYNAMIC:ALL") {
+				return "dynamic_all"
+			}
+			return "speed_files_pool"
+		}
+	}
+	return ""
 }

@@ -31,7 +31,31 @@ const (
 	DefaultPrincipalConcurrency = 1
 )
 
-// BackendSpec defines one admin-configured forward Miaospeed backend (API 1 or 2 only in v0.2).
+// DispatchPhase describes the observable scheduling phase of one unit without modifying
+// existing external HTTP v1 TaskStatus enums (`queued`/`running`/terminal).
+type DispatchPhase string
+
+const (
+	PhaseWaitingPredecessor DispatchPhase = "waiting_predecessor"
+	PhaseWaitingCapacity    DispatchPhase = "waiting_capacity"
+	PhaseQueued             DispatchPhase = "queued"
+	PhaseRunning            DispatchPhase = "running"
+	PhaseTerminal           DispatchPhase = "terminal"
+)
+
+// UnitDispatchState is the sanitized, read-only scheduling phase snapshot for one unit (Spec §5.2.4).
+type UnitDispatchState struct {
+	UnitID            string        `json:"unit_id"`
+	BackendID         string        `json:"backend_id"`
+	Ordinal           int           `json:"ordinal"`
+	DispatchMode      string        `json:"dispatch_mode,omitempty"`
+	Phase             DispatchPhase `json:"phase"`
+	PredecessorUnitID string        `json:"predecessor_unit_id,omitempty"`
+	GateReleased      bool          `json:"gate_released"`
+	ReasonCode        string        `json:"reason_code,omitempty"`
+}
+
+// BackendSpec defines one admin-configured forward Miaospeed backend (API 1 or 2 only in v0.2/v0.3.3).
 type BackendSpec struct {
 	ID                   string
 	Name                 string
@@ -43,7 +67,12 @@ type BackendSpec struct {
 	MaxConcurrency       int
 	PingAddress          string
 	PingAverageOver      uint16
+	STUNURL              string
 	DownloadURL          string
+	HasFixedDownloadURL  bool     // when true, backend DownloadURL is fixed and NOT overwritten by speedFiles
+	DNSServers           []string // nil = unspecified; empty non-nil slice = explicit empty list
+	HasExplicitDNS       bool
+	SupportsUDP          bool
 	MaxDownloadDurationS int64
 	MaxDownloadThreads   uint
 	TaskRetry            uint
@@ -65,6 +94,25 @@ type PublicBackendInfo struct {
 	Modes  []string `json:"modes"`
 }
 
+// UnitExecutionSpec defines the exact per-backend protocol request projection and quota cost
+// for one execution unit (M11 Spec §1.1 & §5.1).
+type UnitExecutionSpec struct {
+	BackendID        string
+	Mode             string
+	Matrices         []miaospeed.MatrixEntry
+	DownloadURL      string
+	DownloadDuration int64
+	DownloadThreads  uint
+	PingAddress      string
+	PingAverageOver  uint16
+	STUNURL          string
+	TaskRetry        uint
+	TaskTimeoutMs    uint
+	DNSServers       []string // exact per-backend resolved DNS list (never hardcoded empty)
+	NodeCost         int
+	WorkCost         int
+}
+
 // SubmitRequest carries a validated, authenticated task submission for atomic admission and scheduling.
 type SubmitRequest struct {
 	Principal        *access.Principal
@@ -73,6 +121,9 @@ type SubmitRequest struct {
 	LegacyIdem       *store.LegacyIdemCheck
 	Mode             string
 	BackendIDs       []string
+	Units            []UnitExecutionSpec      // optional M11 per-backend execution specs (len == len(BackendIDs) when set)
+	DispatchMode     string                   // "" (legacy v0.2) | "sequential" | "pipeline" | "concurrent"
+	TelegramAuth     *store.TelegramAuthCheck // optional M11 live in-tx auth check for Admit & Claim
 	Nodes            []miaospeed.RequestNode
 	SourceKind       string
 	DownloadDuration int64
@@ -85,15 +136,21 @@ type taskPayload struct {
 	nodes            []miaospeed.RequestNode
 	downloadDuration int64
 	downloadThreads  uint
+	dispatchMode     string
+	telegramAuth     *store.TelegramAuthCheck
+	unitSpecs        map[string]UnitExecutionSpec
+	releasedNext     map[int]bool // ordinal -> true once predecessor has released ordinal+1
 }
 
 type queuedUnit struct {
-	taskID         string
-	unitID         string
-	ownerID        string
-	principalLimit int
-	backendID      string
-	ordinal        int
+	taskID            string
+	unitID            string
+	ownerID           string
+	principalLimit    int
+	backendID         string
+	ordinal           int
+	dispatchMode      string
+	predecessorUnitID string
 }
 
 // Scheduler coordinates multi-backend task execution with shared global, per-backend,
@@ -114,9 +171,13 @@ type Scheduler struct {
 	principalOrder  []string
 	rrIdx           int
 	queues          map[string][]*queuedUnit
+	waitingUnits    map[string][]*queuedUnit // taskID -> predecessor-gated units (occupy ZERO execution slots!)
 	payloads        map[string]*taskPayload
 	cancellingTasks map[string]bool
+	abortedTasks    map[string]string // taskID -> auth abort reason (blocks successor release & remaining claims)
 	runningCancels  map[string]context.CancelFunc
+	taskUnits       map[string][]*UnitDispatchState
+	unitStateByID   map[string]*UnitDispatchState
 	shuttingDown    bool
 	storageFault    bool
 	storageFaultErr error
@@ -237,9 +298,13 @@ func New(st *store.Store, broker *events.Broker, tracker *health.Tracker, global
 		backendActive:   make(map[string]int),
 		principalActive: make(map[string]int),
 		queues:          make(map[string][]*queuedUnit),
+		waitingUnits:    make(map[string][]*queuedUnit),
 		payloads:        make(map[string]*taskPayload),
 		cancellingTasks: make(map[string]bool),
+		abortedTasks:    make(map[string]string),
 		runningCancels:  make(map[string]context.CancelFunc),
+		taskUnits:       make(map[string][]*UnitDispatchState),
+		unitStateByID:   make(map[string]*UnitDispatchState),
 		runCtx:          runCtx,
 		runCancel:       runCancel,
 		wakeCh:          make(chan struct{}, 1),
@@ -305,10 +370,50 @@ func (s *Scheduler) tripStorageFault(op string, err error) {
 	}
 	// Stop all further queued dispatches immediately; leave DB state cleanly recoverable on restart.
 	s.queues = make(map[string][]*queuedUnit)
+	s.waitingUnits = make(map[string][]*queuedUnit)
 	s.principalOrder = nil
 	s.rrIdx = 0
 	s.mu.Unlock()
 	s.wake()
+}
+
+// UnitDispatchStates returns a thread-safe snapshot of each unit's observable dispatch phase
+// (`waiting_predecessor`, `waiting_capacity`, `queued`, `running`, `terminal`) for taskID (Spec §5.2.4).
+func (s *Scheduler) UnitDispatchStates(taskID string) []UnitDispatchState {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	states := s.taskUnits[taskID]
+	if len(states) == 0 {
+		return nil
+	}
+	out := make([]UnitDispatchState, len(states))
+	for i, st := range states {
+		cp := *st
+		if cp.Phase == PhaseQueued {
+			// Distinguish gate-open queued units currently waiting for concurrency capacity.
+			if u := s.findQueuedUnitLocked(cp.UnitID); u != nil {
+				b := s.backends[u.backendID]
+				if s.globalActive >= s.globalMax ||
+					s.principalActive[u.ownerID] >= u.principalLimit ||
+					(b != nil && s.backendActive[u.backendID] >= b.Spec.MaxConcurrency) {
+					cp.Phase = PhaseWaitingCapacity
+				}
+			}
+		}
+		out[i] = cp
+	}
+	return out
+}
+
+func (s *Scheduler) findQueuedUnitLocked(unitID string) *queuedUnit {
+	for _, q := range s.queues {
+		for _, u := range q {
+			if u.unitID == unitID {
+				return u
+			}
+		}
+	}
+	return nil
 }
 
 func (s *Scheduler) isDispatchHalted() bool {
@@ -373,6 +478,35 @@ func (s *Scheduler) SubmitTask(ctx context.Context, req SubmitRequest) (store.Ad
 		}
 	}
 
+	dispatchMode := strings.ToLower(strings.TrimSpace(req.DispatchMode))
+	switch dispatchMode {
+	case "", "sequential", "pipeline", "concurrent":
+	default:
+		// Conservative fallback: unrecognized dispatch mode NEVER widens concurrency.
+		dispatchMode = "pipeline"
+	}
+
+	var admitUnitSpecs []store.AdmitUnitSpec
+	if len(req.Units) > 0 {
+		if len(req.Units) != len(req.BackendIDs) {
+			return store.AdmitResult{}, errors.New("scheduler: units length must match backend_ids length")
+		}
+		admitUnitSpecs = make([]store.AdmitUnitSpec, len(req.Units))
+		for i, us := range req.Units {
+			if us.BackendID != req.BackendIDs[i] {
+				return store.AdmitResult{}, errors.New("scheduler: units backend order mismatch")
+			}
+			admitUnitSpecs[i] = store.AdmitUnitSpec{
+				BackendID:        us.BackendID,
+				Mode:             us.Mode,
+				NodeCost:         us.NodeCost,
+				WorkCost:         us.WorkCost,
+				DownloadDuration: us.DownloadDuration,
+				DownloadThreads:  us.DownloadThreads,
+			}
+		}
+	}
+
 	aliases := make([]string, len(req.Nodes))
 	for i, n := range req.Nodes {
 		aliases[i] = store.SanitizeDisplayAlias(n.Name, i)
@@ -386,6 +520,12 @@ func (s *Scheduler) SubmitTask(ctx context.Context, req SubmitRequest) (store.Ad
 		DownloadThreads:  req.DownloadThreads,
 	}
 
+	// Pass zero Now when TelegramAuth is attached so SQLite evaluates live UTC time INSIDE the write tx!
+	var admitNow time.Time
+	if req.TelegramAuth == nil {
+		admitNow = time.Now().UTC()
+	}
+
 	admitRes, err := s.store.AdmitTask(ctx, store.AdmitInput{
 		OwnerID:          req.Principal.ID,
 		IdemHash:         req.IdemHash,
@@ -393,15 +533,17 @@ func (s *Scheduler) SubmitTask(ctx context.Context, req SubmitRequest) (store.Ad
 		LegacyIdem:       req.LegacyIdem,
 		Mode:             req.Mode,
 		BackendIDs:       req.BackendIDs,
+		UnitSpecs:        admitUnitSpecs,
+		TelegramAuth:     req.TelegramAuth,
 		DisplayAliases:   aliases,
 		PublicOptions:    pubOpts,
 		DownloadDuration: req.DownloadDuration,
 		DownloadThreads:  req.DownloadThreads,
 		Limits:           req.Principal.QuotaLimits(),
-		Now:              time.Now().UTC(),
+		Now:              admitNow,
 	})
 	if err != nil {
-		// R06: Genuine SQLite write/commit faults halt dispatching; business errors (409/429) and
+		// R06: Genuine SQLite write/commit faults halt dispatching; business errors (409/429/auth/stale) and
 		// caller request cancellation do NOT trip global degradation.
 		if store.IsWriteError(err) {
 			s.tripStorageFault("admit_task", err)
@@ -415,6 +557,24 @@ func (s *Scheduler) SubmitTask(ctx context.Context, req SubmitRequest) (store.Ad
 	// Copy raw nodes into volatile memory only; deleted once the last unit terminates.
 	nodesCopy := make([]miaospeed.RequestNode, len(req.Nodes))
 	copy(nodesCopy, req.Nodes)
+
+	unitSpecsMap := make(map[string]UnitExecutionSpec, len(req.Units))
+	for ord, us := range req.Units {
+		cp := us
+		cp.Matrices = append([]miaospeed.MatrixEntry(nil), us.Matrices...)
+		if us.DNSServers != nil {
+			cp.DNSServers = append([]string(nil), us.DNSServers...)
+		}
+		unitSpecsMap[admitRes.UnitIDs[ord]] = cp
+	}
+
+	// At claim time, check live EffectiveUse/expiry (do NOT fail if admin merely extended expiry unless caller required revision).
+	var claimAuth *store.TelegramAuthCheck
+	if req.TelegramAuth != nil {
+		ac := *req.TelegramAuth
+		ac.RequireRevision = false
+		claimAuth = &ac
+	}
 
 	pLimit := req.Principal.MaxConcurrency
 	if pLimit <= 0 {
@@ -434,20 +594,63 @@ func (s *Scheduler) SubmitTask(ctx context.Context, req SubmitRequest) (store.Ad
 		nodes:            nodesCopy,
 		downloadDuration: req.DownloadDuration,
 		downloadThreads:  req.DownloadThreads,
+		dispatchMode:     dispatchMode,
+		telegramAuth:     claimAuth,
+		unitSpecs:        unitSpecsMap,
+		releasedNext:     make(map[int]bool),
 	}
-	if _, exists := s.queues[req.Principal.ID]; !exists {
-		s.principalOrder = append(s.principalOrder, req.Principal.ID)
-	}
+
+	gated := (dispatchMode == "sequential" || dispatchMode == "pipeline") && len(req.BackendIDs) > 1
+	states := make([]*UnitDispatchState, len(req.BackendIDs))
+
 	for ord, bid := range req.BackendIDs {
-		s.queues[req.Principal.ID] = append(s.queues[req.Principal.ID], &queuedUnit{
-			taskID:         admitRes.Task.ID,
-			unitID:         admitRes.UnitIDs[ord],
-			ownerID:        req.Principal.ID,
-			principalLimit: pLimit,
-			backendID:      bid,
-			ordinal:        ord,
-		})
+		uid := admitRes.UnitIDs[ord]
+		predUID := ""
+		if gated && ord > 0 {
+			predUID = admitRes.UnitIDs[ord-1]
+		}
+		qu := &queuedUnit{
+			taskID:            admitRes.Task.ID,
+			unitID:            uid,
+			ownerID:           req.Principal.ID,
+			principalLimit:    pLimit,
+			backendID:         bid,
+			ordinal:           ord,
+			dispatchMode:      dispatchMode,
+			predecessorUnitID: predUID,
+		}
+		if gated && ord > 0 {
+			// Predecessor-gated units stay in waitingUnits and NEVER occupy concurrency slots!
+			s.waitingUnits[admitRes.Task.ID] = append(s.waitingUnits[admitRes.Task.ID], qu)
+			st := &UnitDispatchState{
+				UnitID:            uid,
+				BackendID:         bid,
+				Ordinal:           ord,
+				DispatchMode:      dispatchMode,
+				Phase:             PhaseWaitingPredecessor,
+				PredecessorUnitID: predUID,
+				GateReleased:      false,
+			}
+			states[ord] = st
+			s.unitStateByID[uid] = st
+		} else {
+			if _, exists := s.queues[req.Principal.ID]; !exists {
+				s.principalOrder = append(s.principalOrder, req.Principal.ID)
+			}
+			s.queues[req.Principal.ID] = append(s.queues[req.Principal.ID], qu)
+			st := &UnitDispatchState{
+				UnitID:       uid,
+				BackendID:    bid,
+				Ordinal:      ord,
+				DispatchMode: dispatchMode,
+				Phase:        PhaseQueued,
+				GateReleased: true,
+			}
+			states[ord] = st
+			s.unitStateByID[uid] = st
+		}
 	}
+	s.taskUnits[admitRes.Task.ID] = states
 	s.mu.Unlock()
 
 	s.broker.Publish(admitRes.Events...)
@@ -472,12 +675,15 @@ func (s *Scheduler) CancelTask(ctx context.Context, ownerID, taskID string) (sto
 
 	var cancelsToCall []context.CancelFunc
 	s.mu.Lock()
-	// Purge queued units belonging to taskID.
+	// Purge queued AND predecessor-waiting units belonging to taskID.
 	if q := s.queues[ownerID]; len(q) > 0 {
 		kept := q[:0]
 		for _, u := range q {
 			if u.taskID != taskID {
 				kept = append(kept, u)
+			} else if st := s.unitStateByID[u.unitID]; st != nil {
+				st.Phase = PhaseTerminal
+				st.ReasonCode = "cancelled_while_queued"
 			}
 		}
 		if len(kept) == 0 {
@@ -486,6 +692,15 @@ func (s *Scheduler) CancelTask(ctx context.Context, ownerID, taskID string) (sto
 		} else {
 			s.queues[ownerID] = kept
 		}
+	}
+	if wu := s.waitingUnits[taskID]; len(wu) > 0 {
+		for _, u := range wu {
+			if st := s.unitStateByID[u.unitID]; st != nil {
+				st.Phase = PhaseTerminal
+				st.ReasonCode = "cancelled_while_queued"
+			}
+		}
+		delete(s.waitingUnits, taskID)
 	}
 	if !res.TaskNowTerminal {
 		s.cancellingTasks[taskID] = true
@@ -497,6 +712,7 @@ func (s *Scheduler) CancelTask(ctx context.Context, ownerID, taskID string) (sto
 	} else {
 		delete(s.payloads, taskID)
 		delete(s.cancellingTasks, taskID)
+		delete(s.abortedTasks, taskID)
 	}
 	s.mu.Unlock()
 
@@ -515,6 +731,7 @@ func (s *Scheduler) BeginShutdown() {
 	s.mu.Lock()
 	s.shuttingDown = true
 	s.queues = make(map[string][]*queuedUnit)
+	s.waitingUnits = make(map[string][]*queuedUnit)
 	s.principalOrder = nil
 	s.rrIdx = 0
 	for _, cf := range s.runningCancels {
@@ -573,8 +790,10 @@ func (s *Scheduler) Shutdown(ctx context.Context) error {
 		s.mu.Lock()
 		s.payloads = make(map[string]*taskPayload)
 		s.queues = make(map[string][]*queuedUnit)
+		s.waitingUnits = make(map[string][]*queuedUnit)
 		s.principalOrder = nil
 		s.cancellingTasks = make(map[string]bool)
+		s.abortedTasks = make(map[string]string)
 		s.mu.Unlock()
 	})
 	return errOut
@@ -737,10 +956,118 @@ func (s *Scheduler) failUnavailableQueuedUnit(u *queuedUnit) {
 		return
 	}
 	s.broker.Publish(evs...)
+	s.mu.Lock()
+	if st := s.unitStateByID[u.unitID]; st != nil {
+		st.Phase = PhaseTerminal
+		st.ReasonCode = "backend_unavailable"
+	}
+	if taskTerminal {
+		delete(s.payloads, u.taskID)
+		delete(s.cancellingTasks, u.taskID)
+		delete(s.abortedTasks, u.taskID)
+		delete(s.waitingUnits, u.taskID)
+	}
+	s.mu.Unlock()
+	// Normal single-unit unavailability does NOT stall successor units in sequential/pipeline mode.
+	if !taskTerminal && (u.dispatchMode == "sequential" || u.dispatchMode == "pipeline") {
+		s.releaseNextUnit(u.taskID, u.ordinal)
+	}
+}
+
+// releaseNextUnit unlocks strictly ordinal == predOrdinal + 1 ONCE in event-driven sequential/pipeline mode.
+// Duplicate slot events, re-emitted frames, cancellations, auth revocations, shutdown, and storage faults
+// can NEVER unlock a successor or skip ahead to predOrdinal + 2 (Spec §5.2.1–5.2.2).
+func (s *Scheduler) releaseNextUnit(taskID string, predOrdinal int) {
+	woke := false
+	s.mu.Lock()
+	if s.shuttingDown || s.storageFault || s.cancellingTasks[taskID] || s.abortedTasks[taskID] != "" {
+		s.mu.Unlock()
+		return
+	}
+	payload := s.payloads[taskID]
+	if payload == nil || payload.releasedNext[predOrdinal] {
+		s.mu.Unlock()
+		return
+	}
+	payload.releasedNext[predOrdinal] = true
+
+	targetOrdinal := predOrdinal + 1
+	wu := s.waitingUnits[taskID]
+	for idx, next := range wu {
+		if next.ordinal == targetOrdinal {
+			wu = append(wu[:idx], wu[idx+1:]...)
+			if len(wu) == 0 {
+				delete(s.waitingUnits, taskID)
+			} else {
+				s.waitingUnits[taskID] = wu
+			}
+			if _, exists := s.queues[next.ownerID]; !exists {
+				s.principalOrder = append(s.principalOrder, next.ownerID)
+			}
+			s.queues[next.ownerID] = append(s.queues[next.ownerID], next)
+			if st := s.unitStateByID[next.unitID]; st != nil {
+				st.Phase = PhaseQueued
+				st.GateReleased = true
+			}
+			woke = true
+			break
+		}
+	}
+	s.mu.Unlock()
+	if woke {
+		s.wake()
+	}
+}
+
+func (s *Scheduler) abortTaskForAuthFailure(u *queuedUnit, authReason string) {
+	s.mu.Lock()
+	s.abortedTasks[u.taskID] = authReason
+	// Purge all remaining queued and waiting units of this task so ZERO of them will ever be dialed.
+	if q := s.queues[u.ownerID]; len(q) > 0 {
+		kept := q[:0]
+		for _, qu := range q {
+			if qu.taskID != u.taskID {
+				kept = append(kept, qu)
+			} else if st := s.unitStateByID[qu.unitID]; st != nil {
+				st.Phase = PhaseTerminal
+				st.ReasonCode = authReason
+			}
+		}
+		if len(kept) == 0 {
+			delete(s.queues, u.ownerID)
+			s.removePrincipalOrderLocked(u.ownerID)
+		} else {
+			s.queues[u.ownerID] = kept
+		}
+	}
+	if wu := s.waitingUnits[u.taskID]; len(wu) > 0 {
+		for _, qu := range wu {
+			if st := s.unitStateByID[qu.unitID]; st != nil {
+				st.Phase = PhaseTerminal
+				st.ReasonCode = authReason
+			}
+		}
+		delete(s.waitingUnits, u.taskID)
+	}
+	if st := s.unitStateByID[u.unitID]; st != nil {
+		st.Phase = PhaseTerminal
+		st.ReasonCode = authReason
+	}
+	s.mu.Unlock()
+
+	abortCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	evs, taskTerminal, err := s.store.AbortQueuedUnitsForAuth(abortCtx, u.taskID, authReason, time.Time{})
+	if err != nil {
+		s.tripStorageFault("abort_queued_for_auth", err)
+		return
+	}
+	s.broker.Publish(evs...)
 	if taskTerminal {
 		s.mu.Lock()
 		delete(s.payloads, u.taskID)
 		delete(s.cancellingTasks, u.taskID)
+		delete(s.abortedTasks, u.taskID)
 		s.mu.Unlock()
 	}
 }
@@ -758,11 +1085,29 @@ func (s *Scheduler) claimAndLaunch(u *queuedUnit) {
 		return
 	}
 
+	s.mu.Lock()
+	payload := s.payloads[u.taskID]
+	var claimAuth *store.TelegramAuthCheck
+	if payload != nil {
+		claimAuth = payload.telegramAuth
+	}
+	alreadyAborted := s.abortedTasks[u.taskID] != "" || s.cancellingTasks[u.taskID]
+	s.mu.Unlock()
+	if alreadyAborted {
+		release()
+		return
+	}
+
 	var startGen uint64
 	claimCtx, cancelClaim := context.WithTimeout(context.Background(), 5*time.Second)
-	// R07: Atomically re-check dispatch halt and backend health INSIDE the SQLite claim transaction
-	// before transitioning unit status to running or converting quota from reserved to used.
-	claimRes, err := s.store.ClaimUnitIf(claimCtx, u.unitID, time.Now().UTC(), func(backendID string) bool {
+	// Pass zero Now when TelegramAuth is attached so SQLite evaluates live UTC time INSIDE the claim tx!
+	var claimNow time.Time
+	if claimAuth == nil {
+		claimNow = time.Now().UTC()
+	}
+	// R07 + M11: Atomically re-check live Telegram auth (on the SAME SQLite tx!), dispatch halt,
+	// and backend health BEFORE transitioning unit status to running or converting reserved quota to used.
+	claimRes, err := s.store.ClaimUnitWithAuth(claimCtx, u.unitID, claimNow, claimAuth, func(backendID string) bool {
 		if s.isDispatchHalted() {
 			return false
 		}
@@ -781,7 +1126,10 @@ func (s *Scheduler) claimAndLaunch(u *queuedUnit) {
 		return
 	}
 	if !claimRes.Claimed {
-		if claimRes.RejectedUnavailable && !s.isDispatchHalted() {
+		if claimRes.RejectedAuth && !s.isDispatchHalted() {
+			// Live authorization revoked/expired before claim: abort queued/waiting units, release reserved quota ONCE, zero dials!
+			s.abortTaskForAuthFailure(u, claimRes.AuthReason)
+		} else if claimRes.RejectedUnavailable && !s.isDispatchHalted() {
 			// Backend became unavailable after dequeue and before claim: fail queued unit, release reserved quota, zero dials, never reroute.
 			s.failUnavailableQueuedUnit(u)
 		}
@@ -797,7 +1145,10 @@ func (s *Scheduler) claimAndLaunch(u *queuedUnit) {
 		cancelUnit()
 	}
 	s.runningCancels[u.unitID] = cancelUnit
-	payload := s.payloads[u.taskID]
+	if st := s.unitStateByID[u.unitID]; st != nil {
+		st.Phase = PhaseRunning
+	}
+	payload = s.payloads[u.taskID]
 	s.mu.Unlock()
 
 	s.workerWG.Add(1)
@@ -817,7 +1168,7 @@ func (s *Scheduler) claimAndLaunch(u *queuedUnit) {
 func (s *Scheduler) executeUnit(unitCtx context.Context, u *queuedUnit, payload *taskPayload, startGen uint64) {
 	b := s.backends[u.backendID]
 	if b == nil || payload == nil {
-		s.finishUnitSafe(store.FinishUnitInput{
+		s.finishUnitSafe(u, store.FinishUnitInput{
 			TaskID:     u.taskID,
 			UnitID:     u.unitID,
 			Status:     store.TaskFailed,
@@ -827,25 +1178,75 @@ func (s *Scheduler) executeUnit(unitCtx context.Context, u *queuedUnit, payload 
 		return
 	}
 
-	var matrices []miaospeed.MatrixEntry
-	if payload.mode == task.ModeSpeed {
-		matrices = []miaospeed.MatrixEntry{
-			{Type: miaospeed.MatrixRTTPing},
-			{Type: miaospeed.MatrixHTTPPing},
-			{Type: miaospeed.MatrixAverageSpeed},
-			{Type: miaospeed.MatrixMaxSpeed},
-			{Type: miaospeed.MatrixPerSecondSpeed},
+	unitMode := payload.mode
+	var (
+		matrices      []miaospeed.MatrixEntry
+		downloadURL   string
+		downloadDur   int64
+		downloadThr   uint
+		pingAddr      string
+		pingAvgOver   uint16
+		stunURL       string
+		taskRetry     uint
+		taskTimeoutMs uint
+		dnsServers    []string
+	)
+
+	if us, hasSpec := payload.unitSpecs[u.unitID]; hasSpec {
+		// M11 per-backend UnitExecutionSpec projection (fixes baseline task-level duration/threads,
+		// hardcoded matrix rebuild, and hardcoded empty DNSServers!).
+		unitMode = us.Mode
+		matrices = append([]miaospeed.MatrixEntry(nil), us.Matrices...)
+		if unitMode == task.ModeSpeed {
+			downloadURL = us.DownloadURL
+			downloadDur = us.DownloadDuration
+			downloadThr = us.DownloadThreads
+		}
+		pingAddr = us.PingAddress
+		pingAvgOver = us.PingAverageOver
+		stunURL = us.STUNURL
+		taskRetry = us.TaskRetry
+		taskTimeoutMs = us.TaskTimeoutMs
+		if us.DNSServers != nil {
+			dnsServers = append([]string(nil), us.DNSServers...)
+		} else {
+			dnsServers = []string{}
 		}
 	} else {
-		matrices = []miaospeed.MatrixEntry{
-			{Type: miaospeed.MatrixRTTPing},
-			{Type: miaospeed.MatrixHTTPPing},
+		// Legacy v0.2 HTTP API path: preserve 100% identical default matrix & config projection.
+		if payload.mode == task.ModeSpeed {
+			matrices = []miaospeed.MatrixEntry{
+				{Type: miaospeed.MatrixRTTPing},
+				{Type: miaospeed.MatrixHTTPPing},
+				{Type: miaospeed.MatrixAverageSpeed},
+				{Type: miaospeed.MatrixMaxSpeed},
+				{Type: miaospeed.MatrixPerSecondSpeed},
+			}
+			downloadURL = b.Spec.DownloadURL
+			downloadDur = payload.downloadDuration
+			downloadThr = payload.downloadThreads
+		} else {
+			matrices = []miaospeed.MatrixEntry{
+				{Type: miaospeed.MatrixRTTPing},
+				{Type: miaospeed.MatrixHTTPPing},
+			}
+			downloadURL = b.Spec.DownloadURL
+		}
+		pingAddr = b.Spec.PingAddress
+		pingAvgOver = b.Spec.PingAverageOver
+		stunURL = b.Spec.STUNURL
+		taskRetry = b.Spec.TaskRetry
+		taskTimeoutMs = b.Spec.TaskTimeoutMs
+		if b.Spec.HasExplicitDNS || len(b.Spec.DNSServers) > 0 {
+			dnsServers = append([]string(nil), b.Spec.DNSServers...)
+		} else {
+			dnsServers = []string{}
 		}
 	}
 
 	randSeq, err := miaospeed.GenerateRandomSequence()
 	if err != nil {
-		s.finishUnitSafe(store.FinishUnitInput{
+		s.finishUnitSafe(u, store.FinishUnitInput{
 			TaskID:     u.taskID,
 			UnitID:     u.unitID,
 			Status:     store.TaskFailed,
@@ -861,20 +1262,21 @@ func (s *Scheduler) executeUnit(unitCtx context.Context, u *queuedUnit, payload 
 			Slave:     b.Spec.ID,
 			SlaveName: b.Spec.Name,
 			Invoker:   b.Spec.Invoker,
-			Version:   "0.2.0-dev",
+			Version:   "0.3.3-dev",
 		},
 		Options: miaospeed.RequestOptions{
 			Matrices: matrices,
 		},
 		Configs: miaospeed.RequestConfigs{
-			DownloadURL:       b.Spec.DownloadURL,
-			DownloadDuration:  payload.downloadDuration,
-			DownloadThreading: payload.downloadThreads,
-			PingAverageOver:   b.Spec.PingAverageOver,
-			PingAddress:       b.Spec.PingAddress,
-			TaskRetry:         b.Spec.TaskRetry,
-			DNSServers:        []string{},
-			TaskTimeout:       b.Spec.TaskTimeoutMs,
+			STUNURL:           stunURL,
+			DownloadURL:       downloadURL,
+			DownloadDuration:  downloadDur,
+			DownloadThreading: downloadThr,
+			PingAverageOver:   pingAvgOver,
+			PingAddress:       pingAddr,
+			TaskRetry:         taskRetry,
+			DNSServers:        dnsServers,
+			TaskTimeout:       taskTimeoutMs,
 			Scripts:           []miaospeed.Script{},
 			ApiVersion:        b.Spec.APIVersion,
 		},
@@ -888,13 +1290,14 @@ func (s *Scheduler) executeUnit(unitCtx context.Context, u *queuedUnit, payload 
 	rep := exec.Execute(unitCtx, task.ExecuteInput{
 		TaskID:      u.taskID,
 		UnitID:      u.unitID,
-		Mode:        payload.mode,
+		Mode:        unitMode,
 		BackendID:   b.Spec.ID,
 		BackendName: b.Spec.Name,
 		Token:       b.Spec.Endpoint.Token,
 		Request:     req,
 		RedactIPs:   true,
 		OnQueueUpdated: func(queuing int, snap task.MergerSnapshot) error {
+			// Queuing frames NEVER trigger pipeline successor release (Spec §5.2.1)!
 			dbCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			ev, err := s.store.RecordQueueUpdate(dbCtx, u.taskID, u.unitID, queuing, time.Now().UTC())
@@ -916,6 +1319,11 @@ func (s *Scheduler) executeUnit(unitCtx context.Context, u *queuedUnit, payload 
 				return err
 			}
 			s.broker.Publish(ev)
+			// Pipeline mode: release immediate successor ONLY AFTER the first genuine completed/failed/conflict
+			// slot at ANY input_index is merged AND committed in SQLite (strictly once per predecessor unit!).
+			if u.dispatchMode == "pipeline" && slot.Status != task.SlotPending {
+				s.releaseNextUnit(u.taskID, u.ordinal)
+			}
 			return nil
 		},
 	})
@@ -945,10 +1353,10 @@ func (s *Scheduler) executeUnit(unitCtx context.Context, u *queuedUnit, payload 
 	}
 
 	protoSt := string(rep.Status)
-	s.finishUnitSafe(store.FinishUnitInput{
+	s.finishUnitSafe(u, store.FinishUnitInput{
 		TaskID:                u.taskID,
 		UnitID:                u.unitID,
-		Mode:                  payload.mode,
+		Mode:                  unitMode,
 		Status:                unitStatus,
 		ProtocolStatus:        &protoSt,
 		FinalFrameReceived:    rep.FinalFrameReceived,
@@ -961,7 +1369,7 @@ func (s *Scheduler) executeUnit(unitCtx context.Context, u *queuedUnit, payload 
 	})
 }
 
-func (s *Scheduler) finishUnitSafe(in store.FinishUnitInput) {
+func (s *Scheduler) finishUnitSafe(u *queuedUnit, in store.FinishUnitInput) {
 	finishCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	evs, taskTerminal, err := s.store.FinishUnit(finishCtx, in)
@@ -971,11 +1379,28 @@ func (s *Scheduler) finishUnitSafe(in store.FinishUnitInput) {
 		return
 	}
 	s.broker.Publish(evs...)
+
+	s.mu.Lock()
+	if st := s.unitStateByID[in.UnitID]; st != nil {
+		st.Phase = PhaseTerminal
+		st.ReasonCode = in.ReasonCode
+	}
 	if taskTerminal {
-		s.mu.Lock()
 		delete(s.payloads, in.TaskID)
 		delete(s.cancellingTasks, in.TaskID)
-		s.mu.Unlock()
+		delete(s.abortedTasks, in.TaskID)
+		delete(s.waitingUnits, in.TaskID)
+	}
+	s.mu.Unlock()
+
+	// Event-driven successor release AFTER FinishUnit commits:
+	//   - sequential: releases immediate successor on committed terminal state (including normal single-unit failure!).
+	//   - pipeline: releases immediate successor if predecessor terminated before producing any slot (no-op if already released!).
+	// NEVER releases on task cancellation, interruption, storage fault, or auth abort!
+	if !taskTerminal && u != nil &&
+		(u.dispatchMode == "sequential" || u.dispatchMode == "pipeline") &&
+		in.Status != store.TaskCancelled && in.Status != store.TaskInterrupted && in.ReasonCode != "storage_write_failed" {
+		s.releaseNextUnit(in.TaskID, u.ordinal)
 	}
 }
 
