@@ -14,6 +14,10 @@ CLI → Go 任务执行器 → Miaospeed（正向 WebSocket）
       进度事件与 JSON 结果
 ```
 
+- **[开发交接与首轮任务](docs/handoff.md)**
+- [Koipy 功能兼容清单](docs/koipy-inventory.md)
+- [Miaospeed 协议分析与离线签名样例](docs/miaospeed-protocol.md)
+- [迁移差异与验收清单（公开版）](docs/migration.md)
 - [路线图与版本验收标准](docs/roadmap.md)
 - [架构、任务状态与兼容边界](docs/design.md)
 - [开发任务](https://github.com/JJDonald/KoiGo/issues)
