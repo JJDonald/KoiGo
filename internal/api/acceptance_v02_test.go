@@ -245,7 +245,7 @@ func TestV02DualCallerDualBackendAcceptance(t *testing.T) {
 	west := newCountableMockBackend(&globalNow, &globalPeak)
 	defer west.Close()
 
-	dbPath := filepath.Join(t.TempDir(), "acceptance_v02.db")
+	dbPath := filepath.Join(t.TempDir(), "db", "acceptance_v02.db")
 	t.Setenv("ACC_ALICE_TOK", "acc-caller-a-token")
 	t.Setenv("ACC_BOB_TOK", "acc-caller-b-token")
 

@@ -183,7 +183,7 @@ func TestSSEBlockedWriteExitsWithinBoundedDeadlineAndHealthyStreamOutlivesWriteT
 	}))
 	defer wsSrv.Close()
 
-	st, err := store.Open(context.Background(), filepath.Join(t.TempDir(), "r11.db"))
+	st, err := store.Open(context.Background(), filepath.Join(t.TempDir(), "db", "r11.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

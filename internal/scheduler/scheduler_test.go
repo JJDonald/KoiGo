@@ -158,7 +158,7 @@ func waitTaskTerminal(t *testing.T, st *store.Store, ownerID, taskID string) *st
 
 func TestSchedulerConcurrencyLimitsParallelismAndSlotRelease(t *testing.T) {
 	ctx := context.Background()
-	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "sched.db"))
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "db", "sched.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -226,7 +226,7 @@ func TestSchedulerConcurrencyLimitsParallelismAndSlotRelease(t *testing.T) {
 
 func TestSchedulerT02AggregationAndIdempotentCancel(t *testing.T) {
 	ctx := context.Background()
-	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "t02.db"))
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "db", "t02.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -325,7 +325,7 @@ func TestSchedulerT02AggregationAndIdempotentCancel(t *testing.T) {
 
 func TestSchedulerQueuedCancelZeroDialsAndBackendUnavailableNoReroute(t *testing.T) {
 	ctx := context.Background()
-	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "qcancel.db"))
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "db", "qcancel.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

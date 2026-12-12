@@ -125,7 +125,7 @@ func newAPITestEnv(t *testing.T, bufSize int, hb time.Duration, holdEast bool) *
 	env.eastWS = makeWS(20*time.Millisecond, env.holdEast)
 	env.westWS = makeWS(20*time.Millisecond, nil)
 
-	st, err := store.Open(context.Background(), filepath.Join(t.TempDir(), "api.db"))
+	st, err := store.Open(context.Background(), filepath.Join(t.TempDir(), "db", "api.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

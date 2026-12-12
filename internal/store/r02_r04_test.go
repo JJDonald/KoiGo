@@ -74,7 +74,7 @@ func TestSanitizeDisplayAliasIndexZeroToNine(t *testing.T) {
 
 func TestRecoveryAndCancelUnitStatsAndEventConsistencyR02(t *testing.T) {
 	ctx := context.Background()
-	dbPath := filepath.Join(t.TempDir(), "r02.db")
+	dbPath := filepath.Join(t.TempDir(), "db", "r02.db")
 	st, err := Open(ctx, dbPath)
 	if err != nil {
 		t.Fatal(err)

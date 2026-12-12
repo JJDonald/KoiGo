@@ -73,7 +73,7 @@ func TestServeCommandLifecycleAndRestartRecoveryZeroResubmit(t *testing.T) {
 	defer mockWS.Close()
 
 	dir := t.TempDir()
-	dbPath := filepath.Join(dir, "state.db")
+	dbPath := filepath.Join(dir, "db", "state.db")
 
 	// Pre-seed a non-terminal queued task in SQLite to verify startup recovery before HTTP listen and ZERO auto-resubmit!
 	preStore, err := store.Open(context.Background(), dbPath)
@@ -333,7 +333,7 @@ func TestServeShutdownHaltsQueuedDispatchWithOpenSSEAndHeldUpgrade(t *testing.T)
 	}()
 
 	dir := t.TempDir()
-	dbPath := filepath.Join(dir, "r01.db")
+	dbPath := filepath.Join(dir, "db", "r01.db")
 	listenAddr := reserveFreeLoopbackAddr(t)
 
 	t.Setenv("R01_HMAC", "r01-hmac-secret-at-least-16-bytes")
@@ -554,7 +554,7 @@ func TestServeRealSubprocessKillAndCrashRecovery(t *testing.T) {
 	}()
 
 	dir := t.TempDir()
-	dbPath := filepath.Join(dir, "crash.db")
+	dbPath := filepath.Join(dir, "db", "crash.db")
 	listen1 := reserveFreeLoopbackAddr(t)
 	cfg1 := filepath.Join(dir, "serve1.yaml")
 	writeCfg := func(path, listen string) {

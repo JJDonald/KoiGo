@@ -48,7 +48,14 @@ func TestStoreOpenLockMigrationsAndRollback(t *testing.T) {
 	})
 
 	t.Run("upgrade synthetic v1 DB to v2 and reject unknown v99 DB", func(t *testing.T) {
-		dbPath := filepath.Join(t.TempDir(), "v1.db")
+		privDir := filepath.Join(t.TempDir(), "v1priv")
+		if err := os.Mkdir(privDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(privDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		dbPath := filepath.Join(privDir, "v1.db")
 		rawDB, err := sql.Open("sqlite", "file:"+filepath.ToSlash(dbPath))
 		if err != nil {
 			t.Fatal(err)
@@ -58,6 +65,9 @@ func TestStoreOpenLockMigrationsAndRollback(t *testing.T) {
 			t.Fatalf("apply synthetic v1: %v", err)
 		}
 		_ = rawDB.Close()
+		if err := os.Chmod(dbPath, 0o600); err != nil {
+			t.Fatal(err)
+		}
 
 		// Open must upgrade v1 -> v2 cleanly.
 		s, err := Open(ctx, dbPath)
@@ -86,7 +96,11 @@ func TestStoreOpenLockMigrationsAndRollback(t *testing.T) {
 	})
 
 	t.Run("failed migration rolls back atomically", func(t *testing.T) {
-		dbPath := filepath.Join(t.TempDir(), "badmig.db")
+		privDir := filepath.Join(t.TempDir(), "badmigpriv")
+		if err := os.Mkdir(privDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		dbPath := filepath.Join(privDir, "badmig.db")
 		rawDB, err := sql.Open("sqlite", "file:"+filepath.ToSlash(dbPath))
 		if err != nil {
 			t.Fatal(err)
@@ -119,7 +133,7 @@ func TestStoreOpenLockMigrationsAndRollback(t *testing.T) {
 
 func TestStoreConcurrentIdempotencyAndLastQuotaUnit(t *testing.T) {
 	ctx := context.Background()
-	s, err := Open(ctx, filepath.Join(t.TempDir(), "quota.db"))
+	s, err := Open(ctx, filepath.Join(t.TempDir(), "db", "quota.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -229,7 +243,7 @@ func TestStoreConcurrentIdempotencyAndLastQuotaUnit(t *testing.T) {
 
 func TestStoreStartupRecoveryAtAllThreeStatesAndZeroSecretPersistence(t *testing.T) {
 	ctx := context.Background()
-	dbPath := filepath.Join(t.TempDir(), "recover.db")
+	dbPath := filepath.Join(t.TempDir(), "db", "recover.db")
 	s, err := Open(ctx, dbPath)
 	if err != nil {
 		t.Fatal(err)

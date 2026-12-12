@@ -95,7 +95,7 @@ func TestHTTPSubStoreImportEndToEndIdempotencyNoSideEffectsAndZeroLeak(t *testin
 	}))
 	defer wsSrv.Close()
 
-	dbPath := filepath.Join(t.TempDir(), "importer_e2e.db")
+	dbPath := filepath.Join(t.TempDir(), "db", "importer_e2e.db")
 	st, err := store.Open(context.Background(), dbPath)
 	if err != nil {
 		t.Fatal(err)
@@ -345,7 +345,7 @@ func TestSensitiveDisplayNamesNeverPersistOrLeakAcrossSourcesR04(t *testing.T) {
 	}))
 	defer wsSrv.Close()
 
-	dbPath := filepath.Join(t.TempDir(), "r04_e2e.db")
+	dbPath := filepath.Join(t.TempDir(), "db", "r04_e2e.db")
 	st, err := store.Open(context.Background(), dbPath)
 	if err != nil {
 		t.Fatal(err)

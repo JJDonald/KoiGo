@@ -51,7 +51,7 @@ func TestStorageFaultsHaltDispatchAndRecoverCleanlyR06(t *testing.T) {
 		}))
 		defer ws.Close()
 
-		dbPath := filepath.Join(t.TempDir(), "r06_claim.db")
+		dbPath := filepath.Join(t.TempDir(), "db", "r06_claim.db")
 		st, err := store.Open(context.Background(), dbPath)
 		if err != nil {
 			t.Fatal(err)
@@ -156,7 +156,7 @@ func TestStorageFaultsHaltDispatchAndRecoverCleanlyR06(t *testing.T) {
 		}))
 		defer ws.Close()
 
-		dbPath := filepath.Join(t.TempDir(), "r06_progress.db")
+		dbPath := filepath.Join(t.TempDir(), "db", "r06_progress.db")
 		st, err := store.Open(context.Background(), dbPath)
 		if err != nil {
 			t.Fatal(err)
@@ -252,7 +252,7 @@ func TestAuthFailureHandshakeDetectionStaleTaskGuardAndTimeoutNonAuthR07(t *test
 		}))
 		defer ws.Close()
 
-		st, err := store.Open(context.Background(), filepath.Join(t.TempDir(), "r07_auth.db"))
+		st, err := store.Open(context.Background(), filepath.Join(t.TempDir(), "db", "r07_auth.db"))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -355,7 +355,7 @@ func TestAuthFailureHandshakeDetectionStaleTaskGuardAndTimeoutNonAuthR07(t *test
 		}))
 		defer ws.Close()
 
-		st, err := store.Open(context.Background(), filepath.Join(t.TempDir(), "r07_timeout.db"))
+		st, err := store.Open(context.Background(), filepath.Join(t.TempDir(), "db", "r07_timeout.db"))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -410,7 +410,7 @@ func TestAuthFailureHandshakeDetectionStaleTaskGuardAndTimeoutNonAuthR07(t *test
 // dispatching A (which removes A from principalOrder) MUST advance to B (not skip to C): A -> B -> C.
 // Also verifies a busy backend for one principal does not block another principal's schedulable unit.
 func TestThreePrincipalRoundRobinDoesNotSkipNextPrincipalR08(t *testing.T) {
-	st, err := store.Open(context.Background(), filepath.Join(t.TempDir(), "r08_rr.db"))
+	st, err := store.Open(context.Background(), filepath.Join(t.TempDir(), "db", "r08_rr.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

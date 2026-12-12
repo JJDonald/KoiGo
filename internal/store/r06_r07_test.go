@@ -12,7 +12,7 @@ import (
 
 func TestStorageWriteErrorsAndQuotaReadRollbackR06(t *testing.T) {
 	ctx := context.Background()
-	dbPath := filepath.Join(t.TempDir(), "r06_store.db")
+	dbPath := filepath.Join(t.TempDir(), "db", "r06_store.db")
 	st, err := Open(ctx, dbPath)
 	if err != nil {
 		t.Fatal(err)
