@@ -2,6 +2,7 @@ package config
 
 import (
 	"bytes"
+	"crypto/subtle"
 	"errors"
 	"fmt"
 	"math"
@@ -12,8 +13,10 @@ import (
 
 	"github.com/JJDonald/KoiGo/internal/access"
 	"github.com/JJDonald/KoiGo/internal/health"
+	"github.com/JJDonald/KoiGo/internal/management"
 	"github.com/JJDonald/KoiGo/internal/miaospeed"
 	"github.com/JJDonald/KoiGo/internal/scheduler"
+	"github.com/JJDonald/KoiGo/internal/store"
 	"gopkg.in/yaml.v3"
 )
 
@@ -40,6 +43,30 @@ type ServeFileConfig struct {
 	Backends            []ServeBackendConfig     `yaml:"backends" json:"backends"`
 	SubscriptionImport  SubscriptionImportConfig `yaml:"subscription_import" json:"subscription_import"`
 	SubStore            SubStoreConfig           `yaml:"substore" json:"substore"`
+	Management          ManagementConfig         `yaml:"management" json:"management"`
+}
+
+// ManagementConfig configures the optional M08 loopback-only single-subject portal grant listener
+// (disabled by default; never shares task API Bearer tokens or mounts routes on the task listener).
+type ManagementConfig struct {
+	Enabled      bool                      `yaml:"enabled" json:"enabled"`
+	Listen       string                    `yaml:"listen" json:"listen"`
+	DBPath       string                    `yaml:"db_path" json:"db_path"`
+	DataKeyEnv   string                    `yaml:"data_key_env" json:"data_key_env"`
+	IndexKeyEnv  string                    `yaml:"index_key_env" json:"index_key_env"`
+	MaxBodyBytes int64                     `yaml:"max_body_bytes" json:"max_body_bytes"`
+	Callers      []management.CallerConfig `yaml:"callers" json:"callers"`
+}
+
+// ResolvedManagementConfig holds validated runtime values for the M08 management listener.
+type ResolvedManagementConfig struct {
+	Enabled      bool
+	Listen       string
+	DBPath       string
+	Keys         *store.CryptoKeyRing
+	Authorizer   *management.Authorizer
+	MaxBodyBytes int64
+	CallerCount  int
 }
 
 // HealthCheckConfig configures optional T06 limited WebSocket handshake probing (disabled by default).
@@ -143,6 +170,7 @@ type ResolvedServeConfig struct {
 	SubscriptionImport  SubscriptionImportConfig
 	SubStore            SubStoreConfig
 	SubStoreAuthToken   string
+	Management          ResolvedManagementConfig
 }
 
 // LoadServeFile loads and validates a `koigo serve` YAML/JSON config file.
@@ -326,6 +354,11 @@ func ParseServeConfig(data []byte, baseDir string) (*ResolvedServeConfig, error)
 		ssToken = v
 	}
 
+	resolvedMgmt, err := resolveManagementConfig(fc.Management, baseDir, listen, dbPath, hmacEnv, hmacSecret, fc.Principals)
+	if err != nil {
+		return nil, err
+	}
+
 	return &ResolvedServeConfig{
 		BaseDir:             baseDir,
 		Listen:              listen,
@@ -346,5 +379,127 @@ func ParseServeConfig(data []byte, baseDir string) (*ResolvedServeConfig, error)
 		SubscriptionImport:  subCfg,
 		SubStore:            ssCfg,
 		SubStoreAuthToken:   ssToken,
+		Management:          resolvedMgmt,
 	}, nil
+}
+
+func resolveManagementConfig(
+	mc ManagementConfig,
+	baseDir, mainListen, mainDBPath, hmacEnv, hmacSecret string,
+	principals []access.PrincipalConfig,
+) (ResolvedManagementConfig, error) {
+	if !mc.Enabled {
+		return ResolvedManagementConfig{Enabled: false}, nil
+	}
+
+	mgmtListen := strings.TrimSpace(mc.Listen)
+	if _, _, err := management.ValidateLoopbackListenAddr(mgmtListen); err != nil {
+		return ResolvedManagementConfig{}, fmt.Errorf("serve config management.listen: %w", err)
+	}
+	if management.ListenAddrsConflict(mainListen, mgmtListen) {
+		return ResolvedManagementConfig{}, fmt.Errorf("serve config management.listen %q conflicts with main listen %q; management must use an independent loopback port", mgmtListen, mainListen)
+	}
+
+	if strings.TrimSpace(mc.DBPath) == "" {
+		return ResolvedManagementConfig{}, errors.New("serve config management.db_path is required when management is enabled (must explicitly bind to the initialized isolated database)")
+	}
+	mgmtDBPath := resolveRelativePath(baseDir, mc.DBPath)
+	sameDB, err := sameCanonicalDBPath(mainDBPath, mgmtDBPath)
+	if err != nil {
+		return ResolvedManagementConfig{}, fmt.Errorf("serve config management.db_path: %w", err)
+	}
+	if !sameDB {
+		return ResolvedManagementConfig{}, errors.New("serve config management.db_path must explicitly match serve db_path so a single instance holds the exclusive SQLite lock")
+	}
+
+	dataKeyEnv := strings.TrimSpace(mc.DataKeyEnv)
+	indexKeyEnv := strings.TrimSpace(mc.IndexKeyEnv)
+	keys, err := store.LoadCryptoKeyRingFromEnv(dataKeyEnv, indexKeyEnv)
+	if err != nil {
+		return ResolvedManagementConfig{}, fmt.Errorf("serve config management keys: %w", err)
+	}
+
+	rawDataKey, _ := os.LookupEnv(dataKeyEnv)
+	rawIndexKey, _ := os.LookupEnv(indexKeyEnv)
+	hmacDigest := management.TokenDigest(hmacSecret)
+	dataKeyDigest := management.TokenDigest(rawDataKey)
+	indexKeyDigest := management.TokenDigest(rawIndexKey)
+
+	if dataKeyEnv == hmacEnv || indexKeyEnv == hmacEnv ||
+		subtle.ConstantTimeCompare(dataKeyDigest[:], hmacDigest[:]) == 1 ||
+		subtle.ConstantTimeCompare(indexKeyDigest[:], hmacDigest[:]) == 1 {
+		return ResolvedManagementConfig{}, errors.New("serve config management data_key_env/index_key_env must not reuse hmac_secret_env")
+	}
+
+	forbiddenDigests := make([][32]byte, 0, len(principals)+3)
+	forbiddenDigests = append(forbiddenDigests, hmacDigest, dataKeyDigest, indexKeyDigest)
+	forbiddenEnvNames := map[string]struct{}{
+		hmacEnv:     {},
+		dataKeyEnv:  {},
+		indexKeyEnv: {},
+	}
+	for _, p := range principals {
+		envName := strings.TrimSpace(p.TokenEnv)
+		if envName == "" {
+			continue
+		}
+		forbiddenEnvNames[envName] = struct{}{}
+		if rawTok, ok := os.LookupEnv(envName); ok && strings.TrimSpace(rawTok) != "" {
+			pDigest := management.TokenDigest(rawTok)
+			if subtle.ConstantTimeCompare(dataKeyDigest[:], pDigest[:]) == 1 ||
+				subtle.ConstantTimeCompare(indexKeyDigest[:], pDigest[:]) == 1 {
+				return ResolvedManagementConfig{}, errors.New("serve config management encryption keys must not reuse task API principal tokens")
+			}
+			forbiddenDigests = append(forbiddenDigests, pDigest)
+		}
+	}
+
+	for _, c := range mc.Callers {
+		envName := strings.TrimSpace(c.TokenEnv)
+		if _, reused := forbiddenEnvNames[envName]; reused {
+			return ResolvedManagementConfig{}, fmt.Errorf("serve config management caller %q token_env %q must be independent from task API principals, hmac_secret_env, and encryption keys", strings.TrimSpace(c.ID), envName)
+		}
+	}
+
+	mgmtAuth, err := management.NewAuthorizer(mc.Callers, forbiddenDigests)
+	if err != nil {
+		return ResolvedManagementConfig{}, fmt.Errorf("serve config management: %w", err)
+	}
+
+	maxBody := mc.MaxBodyBytes
+	if maxBody <= 0 {
+		maxBody = management.DefaultMaxBodyBytes
+	}
+
+	return ResolvedManagementConfig{
+		Enabled:      true,
+		Listen:       mgmtListen,
+		DBPath:       mgmtDBPath,
+		Keys:         keys,
+		Authorizer:   mgmtAuth,
+		MaxBodyBytes: maxBody,
+		CallerCount:  len(mc.Callers),
+	}, nil
+}
+
+func sameCanonicalDBPath(a, b string) (bool, error) {
+	absA, err := filepath.Abs(a)
+	if err != nil {
+		return false, err
+	}
+	absB, err := filepath.Abs(b)
+	if err != nil {
+		return false, err
+	}
+	cleanA := filepath.Clean(absA)
+	cleanB := filepath.Clean(absB)
+	if cleanA == cleanB {
+		return true, nil
+	}
+	fiA, errA := os.Stat(cleanA)
+	fiB, errB := os.Stat(cleanB)
+	if errA == nil && errB == nil && os.SameFile(fiA, fiB) {
+		return true, nil
+	}
+	return false, nil
 }

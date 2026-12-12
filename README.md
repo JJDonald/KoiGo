@@ -2,7 +2,7 @@
 
 KoiGo 是一个用 Go 开发的测速控制中心。目标是让 Telegram 机器人和 Web 工作台共用同一套任务队列、权限和结果，实际测速由已有的 Miaospeed 后端执行。
 
-**当前开发：[v0.3.2 隔离试迁移与授权](docs/v0.3.2-spec.md)（M06 隔离试迁移、AES-256-GCM 加密与事务回滚已完成待中期验收，用法见 [v0.3.2 M06 使用与恢复说明](docs/v0.3.2-m06-usage.md)；M07/M08 待 M06 验收后启动）** · [开发交接](docs/handoff.md)。[v0.1 单后端 CLI](docs/v0.1-acceptance.md) 已实测，[v0.2 多后端服务](docs/v0.2-usage.md) 已通过独立离线验收及限定范围双后端延迟联调，[v0.3.1 只读预检（M01–M05）](docs/v0.3.1-usage.md) 已通过两轮真实配置独立只读验收。本项目独立开发，不是 Koipy 官方版本或分支。兼容范围以逐项验证结果为准；离线/回环测试通过不等于生产上线批准。
+**当前开发：[v0.3.2 隔离试迁移、Telegram 身份与门户授权接口](docs/v0.3.2-spec.md)（M06 已通过中期独立验收，M07/M08 已完成待综合验收；用法见 [M06 试迁移与恢复说明](docs/v0.3.2-m06-usage.md) 与 [M07/M08 身份与管理 API 说明](docs/v0.3.2-management-api.md)）** · [开发交接](docs/handoff.md)。[v0.1 单后端 CLI](docs/v0.1-acceptance.md) 已实测，[v0.2 多后端服务](docs/v0.2-usage.md) 已通过独立离线验收及限定范围双后端延迟联调，[v0.3.1 只读预检（M01–M05）](docs/v0.3.1-usage.md) 已通过两轮真实配置独立只读验收。本项目独立开发，不是 Koipy 官方版本或分支。兼容范围以逐项验证结果为准；离线/回环测试通过不等于生产上线批准或真实门户无缝接入。
 
 ## 架构概览
 
@@ -22,6 +22,7 @@ go vet ./...
 go build -o bin/koigo ./cmd/koigo
 ```
 
+- **[v0.3.2 隔离试迁移与恢复说明（M06）](docs/v0.3.2-m06-usage.md)** · **[M07/M08 身份与门户管理 API 说明](docs/v0.3.2-management-api.md)** · **[M08 合成配置示例](examples/serve-management.synthetic.yaml)**
 - **[v0.2 本地服务使用、字段迁移与信任边界](docs/v0.2-usage.md)** · **[合成服务配置示例](examples/serve.synthetic.yaml)**
 - **[v0.2 任务规格与验收标准](docs/v0.2-spec.md)** · [HTTP 与 SSE 契约](docs/v0.2-api.md) · [SQLite 与恢复设计](docs/v0.2-storage.md)
 - **[v0.1 CLI 使用与验收状态](docs/v0.1-cli.md)** · [v0.1 实测验收记录](docs/v0.1-acceptance.md)

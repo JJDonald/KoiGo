@@ -1,12 +1,16 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"crypto/subtle"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -155,6 +159,80 @@ func (s *Store) VerifyCryptoKeyRing(ctx context.Context, keys *CryptoKeyRing) er
 	db, err := s.activeDB()
 	if err != nil {
 		return err
+	}
+	return verifyCryptoKeyRingDB(ctx, db, keys)
+}
+
+// PrecheckInitializedManagementDB verifies strictly read-only (before acquiring locks or creating/upgrading
+// any files) that dbPath already exists as a regular schema-v3+ SQLite database initialized with matching
+// data/index key checks in `db_metadata`.
+func PrecheckInitializedManagementDB(ctx context.Context, dbPath string, keys *CryptoKeyRing) error {
+	if keys == nil {
+		return ErrWrongKey
+	}
+	if strings.TrimSpace(dbPath) == "" {
+		return ErrDBNotInitialized
+	}
+	absPath, err := filepath.Abs(dbPath)
+	if err != nil {
+		return fmt.Errorf("store: resolve management db_path: %w", err)
+	}
+	fi, err := os.Lstat(absPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return fmt.Errorf("%w: database file does not exist", ErrDBNotInitialized)
+		}
+		return fmt.Errorf("store: stat management db_path: %w", err)
+	}
+	if !fi.Mode().IsRegular() {
+		return ErrTargetNotRegularFile
+	}
+
+	f, err := os.Open(absPath)
+	if err != nil {
+		return fmt.Errorf("store: open management db read-only: %w", err)
+	}
+	var hdr [16]byte
+	n, readErr := io.ReadFull(f, hdr[:])
+	_ = f.Close()
+	if readErr != nil || n < len(sqliteHeaderMagic) || !bytes.Equal(hdr[:], sqliteHeaderMagic) {
+		return fmt.Errorf("%w: target is not an initialized SQLite database", ErrDBNotInitialized)
+	}
+
+	dsn := fmt.Sprintf("file:%s?mode=ro&_pragma=query_only(1)&_pragma=busy_timeout(2000)", sqliteURIPath(absPath))
+	if _, walErr := os.Lstat(absPath + "-wal"); os.IsNotExist(walErr) {
+		dsn = fmt.Sprintf("file:%s?mode=ro&immutable=1&_pragma=query_only(1)", sqliteURIPath(absPath))
+	}
+
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return fmt.Errorf("store: open management db sqlite ro: %w", err)
+	}
+	defer func() { _ = db.Close() }()
+	db.SetMaxOpenConns(1)
+
+	var hasSchemaTbl int
+	if err := db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='schema_migrations'`,
+	).Scan(&hasSchemaTbl); err != nil || hasSchemaTbl == 0 {
+		return ErrDBNotInitialized
+	}
+	var maxVer int
+	if err := db.QueryRowContext(ctx, `SELECT COALESCE(MAX(version), 0) FROM schema_migrations`).Scan(&maxVer); err != nil {
+		return ErrDBNotInitialized
+	}
+	if maxVer > CurrentSchemaVersion {
+		return fmt.Errorf("%w: db=%d supported=%d", ErrSchemaVersionTooNew, maxVer, CurrentSchemaVersion)
+	}
+	if maxVer < 3 {
+		return fmt.Errorf("%w: database schema version %d has no encrypted identity tables", ErrDBNotInitialized, maxVer)
+	}
+
+	var hasMetaTbl int
+	if err := db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='db_metadata'`,
+	).Scan(&hasMetaTbl); err != nil || hasMetaTbl == 0 {
+		return ErrDBNotInitialized
 	}
 	return verifyCryptoKeyRingDB(ctx, db, keys)
 }

@@ -515,6 +515,15 @@ func evaluateMigrationPlan(opts PlanOptions, forPlan bool) evaluatedMigrationPla
 				Path:     "--target",
 				Message:  "目标路径或其派生路径已存在且为目录、符号链接或非常规文件，拒绝作为试迁移目标",
 			})
+		case errors.Is(targetCheckErr, store.ErrDatabaseLocked):
+			planFindings = append(planFindings, PlanFinding{
+				Code:     "target_locked",
+				Severity: SeverityBlocker,
+				Impact:   ImpactDynamicBlock,
+				Scope:    "target",
+				Path:     "--target",
+				Message:  "目标库当前被另一运行中的进程/任务持锁，拒绝并发写入",
+			})
 		case errors.Is(targetCheckErr, store.ErrTargetStraySidecar):
 			planFindings = append(planFindings, PlanFinding{
 				Code:     "target_sidecar_exists",

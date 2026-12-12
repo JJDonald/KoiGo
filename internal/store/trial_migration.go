@@ -381,14 +381,38 @@ func CheckTargetDistinctFromSource(configPath, targetPath string) error {
 				return ErrTargetNotRegularFile
 			}
 			if suf == "-journal" {
+				if isLiveLocked(tBase + ".lock") {
+					return ErrDatabaseLocked
+				}
 				return ErrTargetStraySidecar
 			}
 			if !targetExists && (suf == "-wal" || suf == "-shm") {
+				if info2, err2 := os.Lstat(absTarget); err2 == nil {
+					if info2.IsDir() || info2.Mode()&os.ModeSymlink != 0 || !info2.Mode().IsRegular() {
+						return ErrTargetNotRegularFile
+					}
+					targetExists = true
+					continue
+				}
+				if isLiveLocked(tBase + ".lock") {
+					return ErrDatabaseLocked
+				}
 				return ErrTargetStraySidecar
 			}
 		}
 	}
 	return nil
+}
+
+func isLiveLocked(lockPath string) bool {
+	l, err := tryAcquireExistingFileLock(lockPath)
+	if err != nil {
+		return errors.Is(err, ErrDatabaseLocked)
+	}
+	if l != nil {
+		_ = l.Release()
+	}
+	return false
 }
 
 // CheckPlanTargetSidecars performs the read-only pre-flight check for `plan` that detects
@@ -959,6 +983,9 @@ func ApplyTrialMigration(ctx context.Context, targetPath, configPath string, key
 	}
 
 	if err := checkNewTargetNoStraySQLiteSidecars(absTarget); err != nil {
+		if errors.Is(err, ErrTargetStraySidecar) && isLiveLocked(absTarget+".lock") {
+			return TrialApplyResult{}, ErrDatabaseLocked
+		}
 		return TrialApplyResult{}, err
 	}
 	if err := preparePrivateDataDir(parentDir); err != nil {
@@ -996,6 +1023,9 @@ func ApplyTrialMigration(ctx context.Context, targetPath, configPath string, key
 
 	// Re-check no stray -journal/-wal/-shm appeared before creating the new DB file.
 	if err := checkNewTargetNoStraySQLiteSidecars(absTarget); err != nil {
+		if errors.Is(err, ErrTargetStraySidecar) && isLiveLocked(absTarget+".lock") {
+			return TrialApplyResult{}, ErrDatabaseLocked
+		}
 		return TrialApplyResult{}, err
 	}
 

@@ -18,6 +18,7 @@ import (
 	"github.com/JJDonald/KoiGo/internal/events"
 	"github.com/JJDonald/KoiGo/internal/health"
 	"github.com/JJDonald/KoiGo/internal/importer"
+	"github.com/JJDonald/KoiGo/internal/management"
 	"github.com/JJDonald/KoiGo/internal/scheduler"
 	"github.com/JJDonald/KoiGo/internal/store"
 )
@@ -50,12 +51,29 @@ func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		return exitFailed
 	}
 
+	if cfg.Management.Enabled {
+		// Strictly verify BEFORE store.Open that the target isolated DB already exists and is initialized
+		// with matching key checks, avoiding silently creating or upgrading an uninitialized DB.
+		if err := store.PrecheckInitializedManagementDB(ctx, cfg.DBPath, cfg.Management.Keys); err != nil {
+			fmt.Fprintf(stderr, "serve: management database precheck failed: %v\n", err)
+			return exitFailed
+		}
+	}
+
 	st, err := store.Open(ctx, cfg.DBPath)
 	if err != nil {
 		fmt.Fprintf(stderr, "serve: open database: %v\n", err)
 		return exitFailed
 	}
 	defer func() { _ = st.Close() }()
+
+	if cfg.Management.Enabled {
+		// Re-verify under the held exclusive process lock to prevent TOCTOU replacement.
+		if err := st.VerifyCryptoKeyRing(ctx, cfg.Management.Keys); err != nil {
+			fmt.Fprintf(stderr, "serve: management database key verification failed: %v\n", err)
+			return exitFailed
+		}
+	}
 
 	// Crash recovery MUST complete before opening the HTTP listener.
 	recRep, err := st.RecoverOnStartup(ctx, time.Now().UTC())
@@ -119,6 +137,37 @@ func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		return exitFailed
 	}
 
+	var (
+		mgmtSrv     *management.Server
+		mgmtLn      net.Listener
+		mgmtHTTPSrv *http.Server
+		mgmtErrCh   chan error
+	)
+	if cfg.Management.Enabled {
+		mgmtSrv = management.NewServer(management.Options{
+			Store:        st,
+			Keys:         cfg.Management.Keys,
+			Authorizer:   cfg.Management.Authorizer,
+			MaxBodyBytes: cfg.Management.MaxBodyBytes,
+		})
+		mgmtLn, err = net.Listen("tcp", cfg.Management.Listen)
+		if err != nil {
+			_ = ln.Close()
+			if prober != nil {
+				prober.Stop()
+			}
+			_ = sched.Shutdown(context.Background())
+			fmt.Fprintf(stderr, "serve: management listen %s: %v\n", cfg.Management.Listen, err)
+			return exitFailed
+		}
+		mgmtHTTPSrv = &http.Server{
+			Handler:           mgmtSrv,
+			ReadHeaderTimeout: 5 * time.Second,
+			IdleTimeout:       60 * time.Second,
+		}
+		mgmtErrCh = make(chan error, 1)
+	}
+
 	httpSrv := &http.Server{
 		Handler:           apiSrv,
 		ReadHeaderTimeout: 5 * time.Second,
@@ -135,44 +184,71 @@ func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		errCh <- nil
 	}()
 
+	if mgmtHTTPSrv != nil {
+		go func() {
+			fmt.Fprintf(stderr, "[serve] management listening on %s (callers=%d)\n", mgmtLn.Addr().String(), cfg.Management.CallerCount)
+			if err := mgmtHTTPSrv.Serve(mgmtLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				mgmtErrCh <- err
+				return
+			}
+			mgmtErrCh <- nil
+		}()
+	}
+
+	var (
+		serveErr     error
+		mgmtServeErr error
+		mainExited   bool
+		mgmtExited   bool
+	)
 	select {
 	case <-ctx.Done():
 		// R01: IMMEDIATELY prohibit new admissions/claims, cancel active units, and release SSE
 		// connections BEFORE printing the shutdown notice or waiting for HTTP drain!
 		sched.BeginShutdown()
 		apiSrv.BeginShutdown()
+		if mgmtSrv != nil {
+			mgmtSrv.BeginShutdown()
+		}
 		fmt.Fprintln(stderr, "[serve] shutting down gracefully...")
 	case err := <-errCh:
+		mainExited = true
+		serveErr = err
 		sched.BeginShutdown()
 		apiSrv.BeginShutdown()
-		if prober != nil {
-			prober.Stop()
+		if mgmtSrv != nil {
+			mgmtSrv.BeginShutdown()
 		}
-		_ = sched.Shutdown(context.Background())
-		if err != nil {
-			fmt.Fprintf(stderr, "serve: http error: %v\n", err)
-			return exitFailed
+	case err := <-mgmtErrCh:
+		mgmtExited = true
+		mgmtServeErr = err
+		sched.BeginShutdown()
+		apiSrv.BeginShutdown()
+		if mgmtSrv != nil {
+			mgmtSrv.BeginShutdown()
 		}
-		return exitOK
 	}
 
 	// Coordinated parallel shutdown under a shared deadline:
-	// HTTP listener/in-flight drain, prober stop, and scheduler worker flush/finalization run
-	// concurrently; SQLite is closed ONLY after all three have completed (no background DB writes).
+	// HTTP listeners/in-flight drain, prober stop, and scheduler worker flush/finalization run
+	// concurrently; SQLite is closed ONLY after all components have completed (no background DB writes).
 	shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
 	var (
-		httpErr  error
-		schedErr error
-		wg       sync.WaitGroup
+		httpErr     error
+		mgmtHTTPErr error
+		schedErr    error
+		wg          sync.WaitGroup
 	)
 	wg.Add(3)
 	go func() {
 		defer wg.Done()
-		httpErr = httpSrv.Shutdown(shutCtx)
-		if httpErr != nil {
-			_ = httpSrv.Close()
+		if !mainExited {
+			httpErr = httpSrv.Shutdown(shutCtx)
+			if httpErr != nil {
+				_ = httpSrv.Close()
+			}
 		}
 	}()
 	go func() {
@@ -185,12 +261,30 @@ func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		defer wg.Done()
 		schedErr = sched.Shutdown(shutCtx)
 	}()
+	if mgmtHTTPSrv != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if !mgmtExited {
+				mgmtHTTPErr = mgmtHTTPSrv.Shutdown(shutCtx)
+				if mgmtHTTPErr != nil {
+					_ = mgmtHTTPSrv.Close()
+				}
+			}
+		}()
+	}
 	wg.Wait()
 
-	serveErr := <-errCh
+	if !mainExited {
+		serveErr = <-errCh
+	}
+	if mgmtHTTPSrv != nil && !mgmtExited {
+		mgmtServeErr = <-mgmtErrCh
+	}
 	closeErr := st.Close()
-	if httpErr != nil || schedErr != nil || serveErr != nil || closeErr != nil {
-		fmt.Fprintf(stderr, "serve: shutdown error (http=%v sched=%v serve=%v store=%v)\n", httpErr, schedErr, serveErr, closeErr)
+	if httpErr != nil || mgmtHTTPErr != nil || schedErr != nil || serveErr != nil || mgmtServeErr != nil || closeErr != nil {
+		fmt.Fprintf(stderr, "serve: shutdown error (http=%v mgmt_http=%v sched=%v serve=%v mgmt_serve=%v store=%v)\n",
+			httpErr, mgmtHTTPErr, schedErr, serveErr, mgmtServeErr, closeErr)
 		return exitFailed
 	}
 	return exitOK

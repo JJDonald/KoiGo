@@ -1,0 +1,68 @@
+# KoiGo v0.3.2 纯合成服务端配置示例（含默认关闭以外显式启用 M08 回环门户授权管理监听器）
+# 警告：
+# 1. 仅用于本地隔离试迁移库与本机回环调试；严禁写入真实凭据、真实后端、真实 UID 或生产库路径。
+# 2. M08 管理监听器默认关闭（management.enabled: false）；启用时仅限本机回环地址，必须显式绑定
+#    已通过 `koigo migrate apply` 初始化（或带密钥校验元数据）的隔离 SQLite 库，由同一单实例持锁。
+# 3. 本接口为新单主体授权接口，不兼容旧门户 GET/PUT 整份 config.yaml + apply 流程，需门户侧后续适配。
+
+listen: "127.0.0.1:8787"
+db_path: "./private/trial.db"
+hmac_secret_env: "KOIGO_HMAC_SECRET"
+
+global_concurrency: 2
+max_request_body_bytes: 1048576
+
+principals:
+  - id: "alice"
+    name: "Synthetic Task API Principal"
+    role: "user"
+    token_env: "KOIGO_ALICE_TOKEN"
+    allowed_backends: ["east"]
+    allowed_modes: ["ping"]
+    max_concurrency: 1
+    max_queue_depth: 4
+    max_nodes_per_task: 50
+    daily_node_unit_limit: 200
+    daily_work_limit: 500
+
+backends:
+  - id: "east"
+    name: "Synthetic East (API v1)"
+    enabled: true
+    allowed_modes: ["ping"]
+    api_version: 1
+    invoker: "100001"
+    address: "wss://east-backend.example.invalid:443"
+    path: "/ws"
+    tls: true
+    token_env: "KOIGO_BACKEND_EAST_TOKEN"
+    max_concurrency: 1
+    ping_address: "https://cp.cloudflare.com/generate_204"
+    ping_average_over: 3
+    task_timeout_ms: 8000
+
+# M08 独立回环管理监听器（默认关闭；此处为本地合成演示显式开启）
+management:
+  enabled: true
+  # 仅允许本机回环地址（127.0.0.0/8、::1 或 localhost），且端口不得与主 serve.listen 冲突
+  listen: "127.0.0.1:8788"
+  # 必须显式填写且与顶层 db_path 指向同一已初始化隔离库（单实例独占 .lock）
+  db_path: "./private/trial.db"
+  # 独立 32 字节标准 Base64 数据加密键与索引 HMAC 键环境变量名（与 M06 试迁移一致，不得复用 hmac_secret_env 或任务令牌）
+  data_key_env: "KOIGO_TRIAL_DATA_KEY"
+  index_key_env: "KOIGO_TRIAL_INDEX_KEY"
+  # 单次管理请求体上限（字节），默认 65536 (64 KiB)
+  max_body_bytes: 65536
+  # 独立门户调用方 Bearer 令牌（严禁复用普通任务 API principal 令牌、hmac_secret_env 或加密密钥）
+  callers:
+    - id: "portal-redeem"
+      token_env: "KOIGO_MGMT_PORTAL_REDEEM_TOKEN"
+      scopes:
+        - "grants:lookup"
+        - "grants:change_use"
+        - "grants:change_full_ip"
+        - "grants:receipt"
+    - id: "portal-readonly-use"
+      token_env: "KOIGO_MGMT_PORTAL_READONLY_TOKEN"
+      scopes:
+        - "grants:lookup_use"
