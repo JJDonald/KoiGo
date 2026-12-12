@@ -1,0 +1,1545 @@
+package store
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/JJDonald/KoiGo/internal/task"
+	_ "modernc.org/sqlite"
+)
+
+// Store manages the dedicated single-instance v0.2 SQLite database.
+type Store struct {
+	db     *sql.DB
+	dbPath string
+	lock   *fileLock
+	mu     sync.Mutex // serializes write transactions in-process on top of MaxOpenConns(1)
+}
+
+// Open initializes a dedicated SQLite database at dbPath with 0700 data dir, exclusive process lock,
+// foreign keys, WAL mode, busy_timeout, and atomic versioned migrations.
+func Open(ctx context.Context, dbPath string) (*Store, error) {
+	if strings.TrimSpace(dbPath) == "" {
+		return nil, errors.New("store: db_path is required")
+	}
+	absPath, err := filepath.Abs(dbPath)
+	if err != nil {
+		return nil, fmt.Errorf("store: resolve db_path: %w", err)
+	}
+	dir := filepath.Dir(absPath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, fmt.Errorf("store: create data directory: %w", err)
+	}
+	_ = os.Chmod(dir, 0o700)
+
+	lock, err := acquireFileLock(absPath + ".lock")
+	if err != nil {
+		return nil, err
+	}
+
+	dsn := fmt.Sprintf("file:%s?_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)", filepath.ToSlash(absPath))
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		_ = lock.Release()
+		return nil, fmt.Errorf("store: open sqlite: %w", err)
+	}
+	// Single connection serializes writes cleanly without SQLITE_BUSY flakiness; transactions are kept short.
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+
+	pragmas := []string{
+		`PRAGMA foreign_keys = ON;`,
+		`PRAGMA journal_mode = WAL;`,
+		`PRAGMA synchronous = FULL;`,
+		`PRAGMA busy_timeout = 5000;`,
+	}
+	for _, p := range pragmas {
+		if _, err := db.ExecContext(ctx, p); err != nil {
+			_ = db.Close()
+			_ = lock.Release()
+			return nil, fmt.Errorf("store: apply pragma %q: %w", p, err)
+		}
+	}
+	_ = os.Chmod(absPath, 0o600)
+
+	if err := runMigrations(ctx, db); err != nil {
+		_ = db.Close()
+		_ = lock.Release()
+		return nil, err
+	}
+
+	return &Store{
+		db:     db,
+		dbPath: absPath,
+		lock:   lock,
+	}, nil
+}
+
+// Close cleanly checkpoints/closes SQLite and releases the exclusive process lock.
+func (s *Store) Close() error {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var firstErr error
+	if s.db != nil {
+		if err := s.db.Close(); err != nil {
+			firstErr = err
+		}
+		s.db = nil
+	}
+	if s.lock != nil {
+		if err := s.lock.Release(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		s.lock = nil
+	}
+	return firstErr
+}
+
+// SchemaVersion returns the highest applied migration version.
+func (s *Store) SchemaVersion(ctx context.Context) (int, error) {
+	var v int
+	if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(version), 0) FROM schema_migrations`).Scan(&v); err != nil {
+		return 0, err
+	}
+	return v, nil
+}
+
+// NewRandomID generates an opaque random hex identifier with an optional short prefix.
+func NewRandomID(prefix string) (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("generate random id: %w", err)
+	}
+	if prefix == "" {
+		return hex.EncodeToString(b[:]), nil
+	}
+	return prefix + "_" + hex.EncodeToString(b[:]), nil
+}
+
+// HMACHash computes a keyed HMAC-SHA256 hex digest over parts separated by NUL bytes.
+func HMACHash(secret []byte, parts ...string) string {
+	mac := hmac.New(sha256.New, secret)
+	for i, p := range parts {
+		if i > 0 {
+			_, _ = mac.Write([]byte{0})
+		}
+		_, _ = mac.Write([]byte(p))
+	}
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// LookupIdempotency checks (owner_id, idem_hash) before network import.
+// Returns (brief, true, nil) on exact match, ErrIdempotencyConflict on request_hash mismatch,
+// or (zero, false, nil) if not found.
+func (s *Store) LookupIdempotency(ctx context.Context, ownerID, idemHash, requestHash string) (TaskBrief, bool, error) {
+	var id, reqHash, status string
+	var seq int64
+	err := s.db.QueryRowContext(ctx,
+		`SELECT id, request_hash, status, seq FROM tasks WHERE owner_id = ? AND idem_hash = ?`,
+		ownerID, idemHash,
+	).Scan(&id, &reqHash, &status, &seq)
+	if errors.Is(err, sql.ErrNoRows) {
+		return TaskBrief{}, false, nil
+	}
+	if err != nil {
+		return TaskBrief{}, false, err
+	}
+	if reqHash != requestHash {
+		return TaskBrief{}, false, ErrIdempotencyConflict
+	}
+	return TaskBrief{ID: id, Status: TaskStatus(status), Seq: seq}, true, nil
+}
+
+// AdmitTask atomically checks idempotency, principal queue depth, and UTC daily quota,
+// creates task/units/initial pending slots, reserves quota, and inserts seq=1 task.created.
+func (s *Store) AdmitTask(ctx context.Context, in AdmitInput) (AdmitResult, error) {
+	if in.Now.IsZero() {
+		in.Now = time.Now().UTC()
+	}
+	nowMs := in.Now.UTC().UnixMilli()
+	utcDay := in.Now.UTC().Format("2006-01-02")
+
+	nodeCount := len(in.DisplayAliases)
+	unitCount := len(in.BackendIDs)
+	if nodeCount == 0 || unitCount == 0 {
+		return AdmitResult{}, errors.New("store: backends and nodes must be non-empty")
+	}
+
+	perUnitNodeCost := nodeCount
+	perUnitWorkCost := 0
+	if in.Mode == task.ModeSpeed {
+		perUnitWorkCost = nodeCount * int(in.DownloadDuration) * int(in.DownloadThreads)
+	}
+	totalNodeCost := perUnitNodeCost * unitCount
+	totalWorkCost := perUnitWorkCost * unitCount
+
+	taskID, err := NewRandomID("t")
+	if err != nil {
+		return AdmitResult{}, err
+	}
+	unitIDs := make([]string, unitCount)
+	for i := range unitIDs {
+		uid, err := NewRandomID("u")
+		if err != nil {
+			return AdmitResult{}, err
+		}
+		unitIDs[i] = uid
+	}
+
+	pubOptJSON, err := json.Marshal(in.PublicOptions)
+	if err != nil {
+		return AdmitResult{}, fmt.Errorf("marshal public options: %w", err)
+	}
+	initSummary := TaskSummary{Total: unitCount * nodeCount}
+	summaryJSON, err := json.Marshal(initSummary)
+	if err != nil {
+		return AdmitResult{}, err
+	}
+	initUnitStatsJSON, err := json.Marshal(UnitPublicStats{TotalNodes: nodeCount})
+	if err != nil {
+		return AdmitResult{}, err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return AdmitResult{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// 1. Re-check idempotency inside write transaction.
+	var existID, existReqHash, existStatus string
+	var existSeq int64
+	err = tx.QueryRowContext(ctx,
+		`SELECT id, request_hash, status, seq FROM tasks WHERE owner_id = ? AND idem_hash = ?`,
+		in.OwnerID, in.IdemHash,
+	).Scan(&existID, &existReqHash, &existStatus, &existSeq)
+	if err == nil {
+		if existReqHash != in.RequestHash {
+			return AdmitResult{}, ErrIdempotencyConflict
+		}
+		return AdmitResult{
+			Replayed: true,
+			Task:     TaskBrief{ID: existID, Status: TaskStatus(existStatus), Seq: existSeq},
+		}, nil
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return AdmitResult{}, err
+	}
+
+	// 2. Enforce principal active queue depth (queued + running tasks).
+	if in.Limits.MaxQueueDepth > 0 {
+		var activeTasks int
+		if err := tx.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM tasks WHERE owner_id = ? AND status IN ('queued','running')`,
+			in.OwnerID,
+		).Scan(&activeTasks); err != nil {
+			return AdmitResult{}, err
+		}
+		if activeTasks >= in.Limits.MaxQueueDepth {
+			return AdmitResult{}, ErrQueueFull
+		}
+	}
+
+	// 3. Enforce UTC daily node_cost and work_cost quotas atomically.
+	if _, err := tx.ExecContext(ctx,
+		`INSERT OR IGNORE INTO quota_daily(owner_id, utc_day, nodes_reserved, nodes_used, work_reserved, work_used) VALUES(?, ?, 0, 0, 0, 0)`,
+		in.OwnerID, utcDay,
+	); err != nil {
+		return AdmitResult{}, err
+	}
+	var q QuotaDaily
+	if err := tx.QueryRowContext(ctx,
+		`SELECT nodes_reserved, nodes_used, work_reserved, work_used FROM quota_daily WHERE owner_id = ? AND utc_day = ?`,
+		in.OwnerID, utcDay,
+	).Scan(&q.NodesReserved, &q.NodesUsed, &q.WorkReserved, &q.WorkUsed); err != nil {
+		return AdmitResult{}, err
+	}
+	if in.Limits.DailyNodeUnitLimit > 0 && q.NodesUsed+q.NodesReserved+totalNodeCost > in.Limits.DailyNodeUnitLimit {
+		return AdmitResult{}, ErrQuotaExceeded
+	}
+	if in.Limits.DailyWorkLimit > 0 && totalWorkCost > 0 && q.WorkUsed+q.WorkReserved+totalWorkCost > in.Limits.DailyWorkLimit {
+		return AdmitResult{}, ErrQuotaExceeded
+	}
+
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE quota_daily SET nodes_reserved = nodes_reserved + ?, work_reserved = work_reserved + ? WHERE owner_id = ? AND utc_day = ?`,
+		totalNodeCost, totalWorkCost, in.OwnerID, utcDay,
+	); err != nil {
+		return AdmitResult{}, err
+	}
+
+	// 4. Insert task row with seq=1.
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO tasks(id, owner_id, idem_hash, request_hash, mode, public_options_json, status, cancel_requested, seq, summary_json, created_at, reason_code)
+		 VALUES(?, ?, ?, ?, ?, ?, 'queued', 0, 1, ?, ?, '')`,
+		taskID, in.OwnerID, in.IdemHash, in.RequestHash, in.Mode, string(pubOptJSON), string(summaryJSON), nowMs,
+	); err != nil {
+		return AdmitResult{}, err
+	}
+
+	// 5. Insert units, initial pending slots, and quota_units rows.
+	for ord, backendID := range in.BackendIDs {
+		uid := unitIDs[ord]
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO units(id, task_id, ordinal, backend_id, status, final_frame_received, final_frame_incomplete, remote_cancel_confirmed, stats_json, reason_code)
+			 VALUES(?, ?, ?, ?, 'queued', 0, 0, 0, ?, '')`,
+			uid, taskID, ord, backendID, string(initUnitStatsJSON),
+		); err != nil {
+			return AdmitResult{}, err
+		}
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO quota_units(unit_id, owner_id, utc_day, node_cost, work_cost, state) VALUES(?, ?, ?, ?, ?, 'reserved')`,
+			uid, in.OwnerID, utcDay, perUnitNodeCost, perUnitWorkCost,
+		); err != nil {
+			return AdmitResult{}, err
+		}
+		for idx, alias := range in.DisplayAliases {
+			safeAlias := SanitizeDisplayAlias(alias, idx)
+			if _, err := tx.ExecContext(ctx,
+				`INSERT INTO slots(unit_id, input_index, display_alias, status, usable, metrics_json, reason_code, updated_at)
+				 VALUES(?, ?, ?, 'pending', 0, '[]', '', ?)`,
+				uid, idx, safeAlias, nowMs,
+			); err != nil {
+				return AdmitResult{}, err
+			}
+		}
+	}
+
+	// 6. Insert seq=1 task.created event.
+	deltaBytes, _ := json.Marshal(map[string]any{
+		"task_id": taskID,
+		"seq":     1,
+		"status":  TaskQueued,
+		"mode":    in.Mode,
+		"summary": initSummary,
+	})
+	ev := EventRecord{
+		TaskID:          taskID,
+		Seq:             1,
+		Kind:            "task.created",
+		PublicDeltaJSON: string(deltaBytes),
+		CreatedAtMs:     nowMs,
+	}
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO events(task_id, seq, kind, public_delta_json, created_at) VALUES(?, ?, ?, ?, ?)`,
+		ev.TaskID, ev.Seq, ev.Kind, ev.PublicDeltaJSON, ev.CreatedAtMs,
+	); err != nil {
+		return AdmitResult{}, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return AdmitResult{}, err
+	}
+
+	return AdmitResult{
+		Replayed: false,
+		Task:     TaskBrief{ID: taskID, Status: TaskQueued, Seq: 1},
+		UnitIDs:  unitIDs,
+		Events:   []EventRecord{ev},
+	}, nil
+}
+
+// ClaimUnit conditionally transitions one queued unit to running if its task is neither cancelled nor terminal,
+// atomically converting its quota from reserved to used and emitting unit.started.
+func (s *Store) ClaimUnit(ctx context.Context, unitID string, now time.Time) (ClaimResult, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	nowMs := now.UTC().UnixMilli()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return ClaimResult{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var taskID, backendID, unitStatus, taskStatus string
+	var cancelReq int
+	err = tx.QueryRowContext(ctx,
+		`SELECT u.task_id, u.backend_id, u.status, t.status, t.cancel_requested
+		 FROM units u JOIN tasks t ON u.task_id = t.id
+		 WHERE u.id = ?`,
+		unitID,
+	).Scan(&taskID, &backendID, &unitStatus, &taskStatus, &cancelReq)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ClaimResult{Claimed: false}, nil
+	}
+	if err != nil {
+		return ClaimResult{}, err
+	}
+	if cancelReq != 0 || TaskStatus(taskStatus).IsTerminal() || TaskStatus(unitStatus) != TaskQueued {
+		return ClaimResult{Claimed: false, TaskID: taskID, UnitID: unitID}, nil
+	}
+
+	res, err := tx.ExecContext(ctx,
+		`UPDATE units SET status = 'running', started_at = ? WHERE id = ? AND status = 'queued'`,
+		nowMs, unitID,
+	)
+	if err != nil {
+		return ClaimResult{}, err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil || affected != 1 {
+		return ClaimResult{Claimed: false, TaskID: taskID, UnitID: unitID}, err
+	}
+
+	// Atomically transition reserved -> used for this unit's quota.
+	if err := transitionUnitQuotaLocked(ctx, tx, unitID, "used"); err != nil {
+		return ClaimResult{}, err
+	}
+
+	if TaskStatus(taskStatus) == TaskQueued {
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE tasks SET status = 'running', started_at = COALESCE(started_at, ?) WHERE id = ? AND status = 'queued'`,
+			nowMs, taskID,
+		); err != nil {
+			return ClaimResult{}, err
+		}
+	}
+
+	ev, err := appendEventTx(ctx, tx, taskID, "unit.started", nowMs, func(seq int64) map[string]any {
+		return map[string]any{
+			"task_id":    taskID,
+			"seq":        seq,
+			"unit_id":    unitID,
+			"backend_id": backendID,
+			"status":     TaskRunning,
+		}
+	})
+	if err != nil {
+		return ClaimResult{}, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return ClaimResult{}, err
+	}
+	return ClaimResult{
+		Claimed: true,
+		TaskID:  taskID,
+		UnitID:  unitID,
+		Events:  []EventRecord{ev},
+	}, nil
+}
+
+// RecordQueueUpdate persists a sanitized unit.queue event.
+func (s *Store) RecordQueueUpdate(ctx context.Context, taskID, unitID string, queuing int, now time.Time) (EventRecord, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	nowMs := now.UTC().UnixMilli()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return EventRecord{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	ev, err := appendEventTx(ctx, tx, taskID, "unit.queue", nowMs, func(seq int64) map[string]any {
+		return map[string]any{
+			"task_id": taskID,
+			"seq":     seq,
+			"unit_id": unitID,
+			"queuing": queuing,
+		}
+	})
+	if err != nil {
+		return EventRecord{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return EventRecord{}, err
+	}
+	return ev, nil
+}
+
+// RecordSlotUpdate atomically updates one slot row, unit stats, task summary, seq, and appends slot.updated.
+func (s *Store) RecordSlotUpdate(ctx context.Context, taskID, unitID string, slot task.SlotResult, stats task.Stats, now time.Time) (EventRecord, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	nowMs := now.UTC().UnixMilli()
+
+	metrics := SanitizeSlotMetrics(slot)
+	metricsJSON, err := json.Marshal(metrics)
+	if err != nil {
+		return EventRecord{}, err
+	}
+	unitStatsJSON, err := json.Marshal(StatsToPublic(stats))
+	if err != nil {
+		return EventRecord{}, err
+	}
+	usableInt := 0
+	if slot.Usable {
+		usableInt = 1
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return EventRecord{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE slots SET status = ?, usable = ?, metrics_json = ?, reason_code = ?, updated_at = ?
+		 WHERE unit_id = ? AND input_index = ?`,
+		string(slot.Status), usableInt, string(metricsJSON), slot.ReasonCode, nowMs, unitID, slot.InputIndex,
+	); err != nil {
+		return EventRecord{}, err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE units SET stats_json = ? WHERE id = ?`, string(unitStatsJSON), unitID); err != nil {
+		return EventRecord{}, err
+	}
+
+	summary, err := recomputeTaskSummaryTx(ctx, tx, taskID)
+	if err != nil {
+		return EventRecord{}, err
+	}
+
+	ev, err := appendEventTx(ctx, tx, taskID, "slot.updated", nowMs, func(seq int64) map[string]any {
+		delta := map[string]any{
+			"task_id":     taskID,
+			"seq":         seq,
+			"unit_id":     unitID,
+			"input_index": slot.InputIndex,
+			"status":      string(slot.Status),
+			"usable":      slot.Usable,
+			"metrics":     metrics,
+			"summary":     summary,
+		}
+		if slot.ReasonCode != "" {
+			delta["reason_code"] = slot.ReasonCode
+		}
+		return delta
+	})
+	if err != nil {
+		return EventRecord{}, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return EventRecord{}, err
+	}
+	return ev, nil
+}
+
+// FinishUnit atomically finalizes one unit, fills any still-pending slots as missing, releases quota
+// only if still reserved (unclaimed), recomputes task summary, emits unit.finished, and if all units
+// are now terminal, finalizes the task and emits task.finished in the same transaction.
+func (s *Store) FinishUnit(ctx context.Context, in FinishUnitInput) ([]EventRecord, bool, error) {
+	if in.Now.IsZero() {
+		in.Now = time.Now().UTC()
+	}
+	nowMs := in.Now.UTC().UnixMilli()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var curUnitStatus, curTaskStatus string
+	var cancelReq int
+	if err := tx.QueryRowContext(ctx,
+		`SELECT u.status, t.status, t.cancel_requested FROM units u JOIN tasks t ON u.task_id = t.id WHERE u.id = ?`,
+		in.UnitID,
+	).Scan(&curUnitStatus, &curTaskStatus, &cancelReq); err != nil {
+		return nil, false, err
+	}
+	if TaskStatus(curUnitStatus).IsTerminal() {
+		return nil, TaskStatus(curTaskStatus).IsTerminal(), nil
+	}
+
+	// Persist any final reconciled slots (e.g., single-residual backfill) before marking leftovers missing.
+	for _, slot := range in.FinalSlots {
+		if slot.Status == task.SlotPending {
+			continue
+		}
+		metrics := SanitizeSlotMetrics(slot)
+		metricsJSON, err := json.Marshal(metrics)
+		if err != nil {
+			return nil, false, err
+		}
+		usableInt := 0
+		if slot.Usable {
+			usableInt = 1
+		}
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE slots SET status = ?, usable = ?, metrics_json = ?, reason_code = ?, updated_at = ?
+			 WHERE unit_id = ? AND input_index = ? AND status = 'pending'`,
+			string(slot.Status), usableInt, string(metricsJSON), slot.ReasonCode, nowMs, in.UnitID, slot.InputIndex,
+		); err != nil {
+			return nil, false, err
+		}
+	}
+
+	// Any remaining pending slots become missing.
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE slots SET status = 'missing', usable = 0, reason_code = 'missing', updated_at = ?
+		 WHERE unit_id = ? AND status = 'pending'`,
+		nowMs, in.UnitID,
+	); err != nil {
+		return nil, false, err
+	}
+
+	// If cancel was committed before finish, honour cancelled status for this unit.
+	unitStatus := in.Status
+	reasonCode := in.ReasonCode
+	if cancelReq != 0 && unitStatus != TaskCancelled {
+		unitStatus = TaskCancelled
+		reasonCode = "cancelled"
+	}
+
+	// Release quota ONLY if unit was never claimed (still reserved). Used quota is never refunded.
+	if err := releaseReservedUnitQuotaIfNeededTx(ctx, tx, in.UnitID); err != nil {
+		return nil, false, err
+	}
+
+	unitStatsJSON, err := json.Marshal(in.Stats)
+	if err != nil {
+		return nil, false, err
+	}
+	ffRecv := boolToInt(in.FinalFrameReceived)
+	ffInc := boolToInt(in.FinalFrameIncomplete)
+	remCancel := boolToInt(in.RemoteCancelConfirmed)
+
+	var protoVal any
+	if in.ProtocolStatus != nil {
+		protoVal = *in.ProtocolStatus
+	}
+
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE units
+		 SET status = ?, protocol_status = ?, finished_at = ?, final_frame_received = ?, final_frame_incomplete = ?,
+		     remote_cancel_confirmed = ?, stats_json = ?, reason_code = ?
+		 WHERE id = ?`,
+		string(unitStatus), protoVal, nowMs, ffRecv, ffInc, remCancel, string(unitStatsJSON), reasonCode, in.UnitID,
+	); err != nil {
+		return nil, false, err
+	}
+
+	summary, err := recomputeTaskSummaryTx(ctx, tx, in.TaskID)
+	if err != nil {
+		return nil, false, err
+	}
+
+	var emitted []EventRecord
+	evUnit, err := appendEventTx(ctx, tx, in.TaskID, "unit.finished", nowMs, func(seq int64) map[string]any {
+		d := map[string]any{
+			"task_id":                 in.TaskID,
+			"seq":                     seq,
+			"unit_id":                 in.UnitID,
+			"status":                  unitStatus,
+			"final_frame_received":    in.FinalFrameReceived,
+			"final_frame_incomplete":  in.FinalFrameIncomplete,
+			"remote_cancel_confirmed": in.RemoteCancelConfirmed,
+			"summary":                 summary,
+		}
+		if in.ProtocolStatus != nil {
+			d["protocol_status"] = *in.ProtocolStatus
+		}
+		if reasonCode != "" {
+			d["reason_code"] = reasonCode
+		}
+		return d
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	emitted = append(emitted, evUnit)
+
+	taskTerminal, evTask, err := maybeFinalizeTaskTx(ctx, tx, in.TaskID, nowMs, summary)
+	if err != nil {
+		return nil, false, err
+	}
+	if evTask != nil {
+		emitted = append(emitted, *evTask)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, false, err
+	}
+	return emitted, taskTerminal, nil
+}
+
+// RequestCancel atomically marks cancel_requested=1 (idempotently), cancels all still-queued units
+// with reserved quota release, and immediately finalizes the task as cancelled if no running units remain.
+func (s *Store) RequestCancel(ctx context.Context, ownerID, taskID string, now time.Time) (CancelResult, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	nowMs := now.UTC().UnixMilli()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return CancelResult{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var statusStr string
+	var cancelReq int
+	var seq int64
+	err = tx.QueryRowContext(ctx,
+		`SELECT status, cancel_requested, seq FROM tasks WHERE id = ? AND owner_id = ?`,
+		taskID, ownerID,
+	).Scan(&statusStr, &cancelReq, &seq)
+	if errors.Is(err, sql.ErrNoRows) {
+		return CancelResult{}, ErrNotFound
+	}
+	if err != nil {
+		return CancelResult{}, err
+	}
+
+	st := TaskStatus(statusStr)
+	if st.IsTerminal() {
+		return CancelResult{
+			AlreadyTerminal: true,
+			Task:            TaskBrief{ID: taskID, Status: st, Seq: seq},
+			TaskNowTerminal: true,
+		}, nil
+	}
+
+	// Collect running unit IDs so the scheduler can cancel their active contexts even on idempotent retry.
+	runningIDs, err := queryUnitIDsByStatusTx(ctx, tx, taskID, TaskRunning)
+	if err != nil {
+		return CancelResult{}, err
+	}
+
+	if cancelReq == 1 {
+		return CancelResult{
+			AlreadyTerminal: false,
+			Task:            TaskBrief{ID: taskID, Status: st, Seq: seq},
+			RunningUnitIDs:  runningIDs,
+		}, nil
+	}
+
+	if _, err := tx.ExecContext(ctx, `UPDATE tasks SET cancel_requested = 1 WHERE id = ?`, taskID); err != nil {
+		return CancelResult{}, err
+	}
+
+	var emitted []EventRecord
+	evReq, err := appendEventTx(ctx, tx, taskID, "task.cancel_requested", nowMs, func(s int64) map[string]any {
+		return map[string]any{
+			"task_id":                 taskID,
+			"seq":                     s,
+			"cancel_requested":        true,
+			"remote_cancel_confirmed": false,
+		}
+	})
+	if err != nil {
+		return CancelResult{}, err
+	}
+	emitted = append(emitted, evReq)
+
+	// Immediately cancel all still-queued units and release their reserved quotas.
+	queuedIDs, err := queryUnitIDsByStatusTx(ctx, tx, taskID, TaskQueued)
+	if err != nil {
+		return CancelResult{}, err
+	}
+	for _, uid := range queuedIDs {
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE slots SET status = 'missing', usable = 0, reason_code = 'missing', updated_at = ?
+			 WHERE unit_id = ? AND status = 'pending'`,
+			nowMs, uid,
+		); err != nil {
+			return CancelResult{}, err
+		}
+		if err := releaseReservedUnitQuotaIfNeededTx(ctx, tx, uid); err != nil {
+			return CancelResult{}, err
+		}
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE units SET status = 'cancelled', finished_at = ?, remote_cancel_confirmed = 0, reason_code = 'cancelled_while_queued'
+			 WHERE id = ? AND status = 'queued'`,
+			nowMs, uid,
+		); err != nil {
+			return CancelResult{}, err
+		}
+		summary, err := recomputeTaskSummaryTx(ctx, tx, taskID)
+		if err != nil {
+			return CancelResult{}, err
+		}
+		evUnit, err := appendEventTx(ctx, tx, taskID, "unit.finished", nowMs, func(s int64) map[string]any {
+			return map[string]any{
+				"task_id":                 taskID,
+				"seq":                     s,
+				"unit_id":                 uid,
+				"status":                  TaskCancelled,
+				"final_frame_received":    false,
+				"final_frame_incomplete":  false,
+				"remote_cancel_confirmed": false,
+				"reason_code":             "cancelled_while_queued",
+				"summary":                 summary,
+			}
+		})
+		if err != nil {
+			return CancelResult{}, err
+		}
+		emitted = append(emitted, evUnit)
+	}
+
+	summary, err := recomputeTaskSummaryTx(ctx, tx, taskID)
+	if err != nil {
+		return CancelResult{}, err
+	}
+	taskTerminal, evTask, err := maybeFinalizeTaskTx(ctx, tx, taskID, nowMs, summary)
+	if err != nil {
+		return CancelResult{}, err
+	}
+	if evTask != nil {
+		emitted = append(emitted, *evTask)
+	}
+
+	// Re-read final status and seq inside the transaction.
+	var finalStatus string
+	var finalSeq int64
+	if err := tx.QueryRowContext(ctx, `SELECT status, seq FROM tasks WHERE id = ?`, taskID).Scan(&finalStatus, &finalSeq); err != nil {
+		return CancelResult{}, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return CancelResult{}, err
+	}
+	return CancelResult{
+		AlreadyTerminal: false,
+		Task:            TaskBrief{ID: taskID, Status: TaskStatus(finalStatus), Seq: finalSeq},
+		Events:          emitted,
+		RunningUnitIDs:  runningIDs,
+		CancelledQueued: len(queuedIDs),
+		TaskNowTerminal: taskTerminal,
+	}, nil
+}
+
+// RecoverOnStartup marks all leftover non-terminal tasks/units as interrupted (or cancelled if
+// cancel_requested=1), retains committed slots, fills pending slots as missing, releases only
+// reserved (unclaimed) quotas, preserves completed sibling units, and is idempotent on repeat runs.
+func (s *Store) RecoverOnStartup(ctx context.Context, now time.Time) (RecoveryReport, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	nowMs := now.UTC().UnixMilli()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return RecoveryReport{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	type pendingTask struct {
+		id        string
+		cancelReq int
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT id, cancel_requested FROM tasks WHERE status IN ('queued','running') ORDER BY created_at ASC, id ASC`)
+	if err != nil {
+		return RecoveryReport{}, err
+	}
+	var tasks []pendingTask
+	for rows.Next() {
+		var pt pendingTask
+		if err := rows.Scan(&pt.id, &pt.cancelReq); err != nil {
+			_ = rows.Close()
+			return RecoveryReport{}, err
+		}
+		tasks = append(tasks, pt)
+	}
+	_ = rows.Close()
+	if err := rows.Err(); err != nil {
+		return RecoveryReport{}, err
+	}
+
+	var report RecoveryReport
+	for _, pt := range tasks {
+		report.RecoveredTasks++
+		targetStatus := TaskInterrupted
+		reason := "process_restarted"
+		if pt.cancelReq != 0 {
+			targetStatus = TaskCancelled
+			reason = "cancelled_before_restart"
+		}
+
+		uRows, err := tx.QueryContext(ctx, `SELECT id, status FROM units WHERE task_id = ? AND status IN ('queued','running') ORDER BY ordinal ASC`, pt.id)
+		if err != nil {
+			return RecoveryReport{}, err
+		}
+		var nonTermUnits []string
+		for uRows.Next() {
+			var uid, ust string
+			if err := uRows.Scan(&uid, &ust); err != nil {
+				_ = uRows.Close()
+				return RecoveryReport{}, err
+			}
+			nonTermUnits = append(nonTermUnits, uid)
+		}
+		_ = uRows.Close()
+		if err := uRows.Err(); err != nil {
+			return RecoveryReport{}, err
+		}
+
+		for _, uid := range nonTermUnits {
+			// Retain all already-committed slots; only mark remaining pending slots missing.
+			if _, err := tx.ExecContext(ctx,
+				`UPDATE slots SET status = 'missing', usable = 0, reason_code = 'missing', updated_at = ?
+				 WHERE unit_id = ? AND status = 'pending'`,
+				nowMs, uid,
+			); err != nil {
+				return RecoveryReport{}, err
+			}
+
+			released, err := releaseReservedUnitQuotaCheckTx(ctx, tx, uid)
+			if err != nil {
+				return RecoveryReport{}, err
+			}
+			if released {
+				report.ReleasedQuotaRows++
+			}
+
+			if _, err := tx.ExecContext(ctx,
+				`UPDATE units SET status = ?, finished_at = ?, remote_cancel_confirmed = 0, reason_code = ?
+				 WHERE id = ?`,
+				string(targetStatus), nowMs, reason, uid,
+			); err != nil {
+				return RecoveryReport{}, err
+			}
+			if targetStatus == TaskCancelled {
+				report.CancelledUnits++
+			} else {
+				report.InterruptedUnits++
+			}
+
+			summary, err := recomputeTaskSummaryTx(ctx, tx, pt.id)
+			if err != nil {
+				return RecoveryReport{}, err
+			}
+			if _, err := appendEventTx(ctx, tx, pt.id, "unit.finished", nowMs, func(seq int64) map[string]any {
+				return map[string]any{
+					"task_id":                 pt.id,
+					"seq":                     seq,
+					"unit_id":                 uid,
+					"status":                  targetStatus,
+					"remote_cancel_confirmed": false,
+					"reason_code":             reason,
+					"summary":                 summary,
+				}
+			}); err != nil {
+				return RecoveryReport{}, err
+			}
+		}
+
+		summary, err := recomputeTaskSummaryTx(ctx, tx, pt.id)
+		if err != nil {
+			return RecoveryReport{}, err
+		}
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE tasks SET status = ?, finished_at = ?, summary_json = ?, reason_code = ? WHERE id = ?`,
+			string(targetStatus), nowMs, mustMarshalJSON(summary), reason, pt.id,
+		); err != nil {
+			return RecoveryReport{}, err
+		}
+		if _, err := appendEventTx(ctx, tx, pt.id, "task.finished", nowMs, func(seq int64) map[string]any {
+			return map[string]any{
+				"task_id":     pt.id,
+				"seq":         seq,
+				"status":      targetStatus,
+				"reason_code": reason,
+				"summary":     summary,
+			}
+		}); err != nil {
+			return RecoveryReport{}, err
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return RecoveryReport{}, err
+	}
+	return report, nil
+}
+
+// GetTaskSnapshot returns a consistent owner-scoped snapshot (task + units + slots + seq)
+// fetched within a single read transaction.
+func (s *Store) GetTaskSnapshot(ctx context.Context, ownerID, taskID string) (*TaskSnapshot, error) {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var snap TaskSnapshot
+	var statusStr, summaryStr string
+	var cancelReq int
+	var createdMs int64
+	var startedMs, finishedMs sql.NullInt64
+
+	err = tx.QueryRowContext(ctx,
+		`SELECT id, owner_id, status, seq, mode, cancel_requested, reason_code, summary_json, created_at, started_at, finished_at
+		 FROM tasks WHERE id = ? AND owner_id = ?`,
+		taskID, ownerID,
+	).Scan(&snap.ID, &snap.OwnerID, &statusStr, &snap.Seq, &snap.Mode, &cancelReq, &snap.ReasonCode, &summaryStr, &createdMs, &startedMs, &finishedMs)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	snap.Status = TaskStatus(statusStr)
+	snap.CancelRequested = cancelReq != 0
+	snap.CreatedAt = time.UnixMilli(createdMs).UTC()
+	if startedMs.Valid {
+		t := time.UnixMilli(startedMs.Int64).UTC()
+		snap.StartedAt = &t
+	}
+	if finishedMs.Valid {
+		t := time.UnixMilli(finishedMs.Int64).UTC()
+		snap.FinishedAt = &t
+	}
+	_ = json.Unmarshal([]byte(summaryStr), &snap.Summary)
+
+	uRows, err := tx.QueryContext(ctx,
+		`SELECT id, backend_id, ordinal, status, protocol_status, started_at, finished_at,
+		        final_frame_received, final_frame_incomplete, remote_cancel_confirmed, stats_json, reason_code
+		 FROM units WHERE task_id = ? ORDER BY ordinal ASC`,
+		taskID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	var units []UnitSnapshot
+	for uRows.Next() {
+		var u UnitSnapshot
+		var uStatus, statsStr string
+		var proto sql.NullString
+		var uStart, uFin sql.NullInt64
+		var ffRecv, ffInc, remCancel int
+		if err := uRows.Scan(&u.ID, &u.BackendID, &u.Ordinal, &uStatus, &proto, &uStart, &uFin, &ffRecv, &ffInc, &remCancel, &statsStr, &u.ReasonCode); err != nil {
+			_ = uRows.Close()
+			return nil, err
+		}
+		u.Status = TaskStatus(uStatus)
+		if proto.Valid {
+			p := proto.String
+			u.ProtocolStatus = &p
+		}
+		if uStart.Valid {
+			t := time.UnixMilli(uStart.Int64).UTC()
+			u.StartedAt = &t
+		}
+		if uFin.Valid {
+			t := time.UnixMilli(uFin.Int64).UTC()
+			u.FinishedAt = &t
+		}
+		u.FinalFrameReceived = ffRecv != 0
+		u.FinalFrameIncomplete = ffInc != 0
+		u.RemoteCancelConfirmed = remCancel != 0
+		_ = json.Unmarshal([]byte(statsStr), &u.Stats)
+		units = append(units, u)
+	}
+	_ = uRows.Close()
+	if err := uRows.Err(); err != nil {
+		return nil, err
+	}
+
+	for i := range units {
+		sRows, err := tx.QueryContext(ctx,
+			`SELECT input_index, display_alias, status, usable, metrics_json, reason_code
+			 FROM slots WHERE unit_id = ? ORDER BY input_index ASC`,
+			units[i].ID,
+		)
+		if err != nil {
+			return nil, err
+		}
+		slots := make([]SlotSnapshot, 0)
+		for sRows.Next() {
+			var sl SlotSnapshot
+			var usableInt int
+			var mStr string
+			if err := sRows.Scan(&sl.InputIndex, &sl.Name, &sl.Status, &usableInt, &mStr, &sl.ReasonCode); err != nil {
+				_ = sRows.Close()
+				return nil, err
+			}
+			sl.Usable = usableInt != 0
+			sl.Metrics = []PublicMetric{}
+			_ = json.Unmarshal([]byte(mStr), &sl.Metrics)
+			slots = append(slots, sl)
+		}
+		_ = sRows.Close()
+		if err := sRows.Err(); err != nil {
+			return nil, err
+		}
+		units[i].Slots = slots
+	}
+	snap.Units = units
+	return &snap, nil
+}
+
+// GetTaskMeta returns owner-verified task status, current seq, and earliest retained event seq.
+func (s *Store) GetTaskMeta(ctx context.Context, ownerID, taskID string) (TaskStatus, int64, int64, error) {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return "", 0, 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var statusStr string
+	var seq int64
+	err = tx.QueryRowContext(ctx, `SELECT status, seq FROM tasks WHERE id = ? AND owner_id = ?`, taskID, ownerID).Scan(&statusStr, &seq)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", 0, 0, ErrNotFound
+	}
+	if err != nil {
+		return "", 0, 0, err
+	}
+	var earliest int64
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MIN(seq), 0) FROM events WHERE task_id = ?`, taskID).Scan(&earliest); err != nil {
+		return "", 0, 0, err
+	}
+	return TaskStatus(statusStr), seq, earliest, nil
+}
+
+// ListTasks returns owner-scoped task summaries ordered by created_at DESC, id DESC.
+func (s *Store) ListTasks(ctx context.Context, ownerID string, limit int, hasCursor bool, cursorCreatedMs int64, cursorID string) ([]TaskListItem, bool, int64, string, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 20
+	}
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if hasCursor {
+		rows, err = s.db.QueryContext(ctx,
+			`SELECT id, status, seq, mode, cancel_requested, reason_code, summary_json, created_at, started_at, finished_at
+			 FROM tasks
+			 WHERE owner_id = ? AND (created_at < ? OR (created_at = ? AND id < ?))
+			 ORDER BY created_at DESC, id DESC
+			 LIMIT ?`,
+			ownerID, cursorCreatedMs, cursorCreatedMs, cursorID, limit+1,
+		)
+	} else {
+		rows, err = s.db.QueryContext(ctx,
+			`SELECT id, status, seq, mode, cancel_requested, reason_code, summary_json, created_at, started_at, finished_at
+			 FROM tasks
+			 WHERE owner_id = ?
+			 ORDER BY created_at DESC, id DESC
+			 LIMIT ?`,
+			ownerID, limit+1,
+		)
+	}
+	if err != nil {
+		return nil, false, 0, "", err
+	}
+	defer rows.Close()
+
+	items := make([]TaskListItem, 0, limit)
+	var lastCreatedMs int64
+	var lastID string
+	hasMore := false
+
+	for rows.Next() {
+		if len(items) == limit {
+			hasMore = true
+			break
+		}
+		var it TaskListItem
+		var statusStr, summaryStr string
+		var cancelReq int
+		var createdMs int64
+		var startedMs, finishedMs sql.NullInt64
+		if err := rows.Scan(&it.ID, &statusStr, &it.Seq, &it.Mode, &cancelReq, &it.ReasonCode, &summaryStr, &createdMs, &startedMs, &finishedMs); err != nil {
+			return nil, false, 0, "", err
+		}
+		it.Status = TaskStatus(statusStr)
+		it.CancelRequested = cancelReq != 0
+		it.CreatedAt = time.UnixMilli(createdMs).UTC()
+		if startedMs.Valid {
+			t := time.UnixMilli(startedMs.Int64).UTC()
+			it.StartedAt = &t
+		}
+		if finishedMs.Valid {
+			t := time.UnixMilli(finishedMs.Int64).UTC()
+			it.FinishedAt = &t
+		}
+		_ = json.Unmarshal([]byte(summaryStr), &it.Summary)
+		items = append(items, it)
+		lastCreatedMs = createdMs
+		lastID = it.ID
+	}
+	if err := rows.Err(); err != nil {
+		return nil, false, 0, "", err
+	}
+	return items, hasMore, lastCreatedMs, lastID, nil
+}
+
+// ListEventsAfter reads committed events strictly after afterSeq in ascending seq order,
+// along with the earliest retained event seq and current task status.
+func (s *Store) ListEventsAfter(ctx context.Context, ownerID, taskID string, afterSeq int64, limit int) ([]EventRecord, int64, TaskStatus, int64, error) {
+	if limit <= 0 {
+		limit = 200
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, 0, "", 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var statusStr string
+	var curSeq int64
+	err = tx.QueryRowContext(ctx, `SELECT status, seq FROM tasks WHERE id = ? AND owner_id = ?`, taskID, ownerID).Scan(&statusStr, &curSeq)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, 0, "", 0, ErrNotFound
+	}
+	if err != nil {
+		return nil, 0, "", 0, err
+	}
+
+	var earliestSeq int64
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MIN(seq), 0) FROM events WHERE task_id = ?`, taskID).Scan(&earliestSeq); err != nil {
+		return nil, 0, "", 0, err
+	}
+
+	rows, err := tx.QueryContext(ctx,
+		`SELECT task_id, seq, kind, public_delta_json, created_at
+		 FROM events WHERE task_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?`,
+		taskID, afterSeq, limit,
+	)
+	if err != nil {
+		return nil, 0, "", 0, err
+	}
+	defer rows.Close()
+
+	var events []EventRecord
+	for rows.Next() {
+		var ev EventRecord
+		if err := rows.Scan(&ev.TaskID, &ev.Seq, &ev.Kind, &ev.PublicDeltaJSON, &ev.CreatedAtMs); err != nil {
+			return nil, 0, "", 0, err
+		}
+		events = append(events, ev)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, "", 0, err
+	}
+	return events, earliestSeq, TaskStatus(statusStr), curSeq, nil
+}
+
+// GetQuotaDaily returns the UTC daily quota counters for ownerID.
+func (s *Store) GetQuotaDaily(ctx context.Context, ownerID, utcDay string) (QuotaDaily, error) {
+	q := QuotaDaily{OwnerID: ownerID, UTCDay: utcDay}
+	err := s.db.QueryRowContext(ctx,
+		`SELECT nodes_reserved, nodes_used, work_reserved, work_used FROM quota_daily WHERE owner_id = ? AND utc_day = ?`,
+		ownerID, utcDay,
+	).Scan(&q.NodesReserved, &q.NodesUsed, &q.WorkReserved, &q.WorkUsed)
+	if errors.Is(err, sql.ErrNoRows) {
+		return q, nil
+	}
+	return q, err
+}
+
+// PruneEventsBefore deletes events with seq <= maxSeq for testing stale-cursor SSE reset behavior.
+func (s *Store) PruneEventsBefore(ctx context.Context, taskID string, maxSeq int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, err := s.db.ExecContext(ctx, `DELETE FROM events WHERE task_id = ? AND seq <= ?`, taskID, maxSeq)
+	return err
+}
+
+// Internal transaction helpers.
+
+func appendEventTx(ctx context.Context, tx *sql.Tx, taskID, kind string, nowMs int64, buildDelta func(seq int64) map[string]any) (EventRecord, error) {
+	var curSeq int64
+	if err := tx.QueryRowContext(ctx, `SELECT seq FROM tasks WHERE id = ?`, taskID).Scan(&curSeq); err != nil {
+		return EventRecord{}, err
+	}
+	nextSeq := curSeq + 1
+	if _, err := tx.ExecContext(ctx, `UPDATE tasks SET seq = ? WHERE id = ?`, nextSeq, taskID); err != nil {
+		return EventRecord{}, err
+	}
+	delta := buildDelta(nextSeq)
+	deltaBytes, err := json.Marshal(delta)
+	if err != nil {
+		return EventRecord{}, err
+	}
+	ev := EventRecord{
+		TaskID:          taskID,
+		Seq:             nextSeq,
+		Kind:            kind,
+		PublicDeltaJSON: string(deltaBytes),
+		CreatedAtMs:     nowMs,
+	}
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO events(task_id, seq, kind, public_delta_json, created_at) VALUES(?, ?, ?, ?, ?)`,
+		ev.TaskID, ev.Seq, ev.Kind, ev.PublicDeltaJSON, ev.CreatedAtMs,
+	); err != nil {
+		return EventRecord{}, err
+	}
+	return ev, nil
+}
+
+func recomputeTaskSummaryTx(ctx context.Context, tx *sql.Tx, taskID string) (TaskSummary, error) {
+	rows, err := tx.QueryContext(ctx,
+		`SELECT s.status, s.usable FROM slots s JOIN units u ON s.unit_id = u.id WHERE u.task_id = ?`,
+		taskID,
+	)
+	if err != nil {
+		return TaskSummary{}, err
+	}
+	defer rows.Close()
+
+	var sum TaskSummary
+	for rows.Next() {
+		var st string
+		var usable int
+		if err := rows.Scan(&st, &usable); err != nil {
+			return TaskSummary{}, err
+		}
+		sum.Total++
+		switch st {
+		case string(task.SlotCompleted):
+			sum.Completed++
+			if usable != 0 {
+				sum.Usable++
+			}
+		case string(task.SlotMissing):
+			sum.Missing++
+		case string(task.SlotNodeFailed), string(task.SlotConflict):
+			sum.Failed++
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return TaskSummary{}, err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE tasks SET summary_json = ? WHERE id = ?`, mustMarshalJSON(sum), taskID); err != nil {
+		return TaskSummary{}, err
+	}
+	return sum, nil
+}
+
+func maybeFinalizeTaskTx(ctx context.Context, tx *sql.Tx, taskID string, nowMs int64, summary TaskSummary) (bool, *EventRecord, error) {
+	var taskStatus string
+	var cancelReq int
+	if err := tx.QueryRowContext(ctx, `SELECT status, cancel_requested FROM tasks WHERE id = ?`, taskID).Scan(&taskStatus, &cancelReq); err != nil {
+		return false, nil, err
+	}
+	if TaskStatus(taskStatus).IsTerminal() {
+		return true, nil, nil
+	}
+
+	rows, err := tx.QueryContext(ctx, `SELECT status FROM units WHERE task_id = ?`, taskID)
+	if err != nil {
+		return false, nil, err
+	}
+	allSucceeded := true
+	anyInterrupted := false
+	unitCount := 0
+	for rows.Next() {
+		var uSt string
+		if err := rows.Scan(&uSt); err != nil {
+			_ = rows.Close()
+			return false, nil, err
+		}
+		unitCount++
+		st := TaskStatus(uSt)
+		if !st.IsTerminal() {
+			_ = rows.Close()
+			return false, nil, nil
+		}
+		if st != TaskSucceeded {
+			allSucceeded = false
+		}
+		if st == TaskInterrupted {
+			anyInterrupted = true
+		}
+	}
+	_ = rows.Close()
+	if err := rows.Err(); err != nil {
+		return false, nil, err
+	}
+	if unitCount == 0 {
+		return false, nil, nil
+	}
+
+	var finalStatus TaskStatus
+	var reason string
+	switch {
+	case cancelReq != 0:
+		finalStatus = TaskCancelled
+		reason = "cancelled"
+	case anyInterrupted:
+		finalStatus = TaskInterrupted
+		reason = "interrupted"
+	case allSucceeded:
+		finalStatus = TaskSucceeded
+		reason = ""
+	case summary.Usable > 0:
+		finalStatus = TaskPartial
+		reason = "partial_usable"
+	default:
+		finalStatus = TaskFailed
+		reason = "no_usable_results"
+	}
+
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE tasks SET status = ?, finished_at = ?, summary_json = ?, reason_code = ? WHERE id = ?`,
+		string(finalStatus), nowMs, mustMarshalJSON(summary), reason, taskID,
+	); err != nil {
+		return false, nil, err
+	}
+
+	ev, err := appendEventTx(ctx, tx, taskID, "task.finished", nowMs, func(seq int64) map[string]any {
+		d := map[string]any{
+			"task_id": taskID,
+			"seq":     seq,
+			"status":  finalStatus,
+			"summary": summary,
+		}
+		if reason != "" {
+			d["reason_code"] = reason
+		}
+		return d
+	})
+	if err != nil {
+		return false, nil, err
+	}
+	return true, &ev, nil
+}
+
+func transitionUnitQuotaLocked(ctx context.Context, tx *sql.Tx, unitID, targetState string) error {
+	var ownerID, utcDay, curState string
+	var nodeCost, workCost int
+	err := tx.QueryRowContext(ctx,
+		`SELECT owner_id, utc_day, node_cost, work_cost, state FROM quota_units WHERE unit_id = ?`,
+		unitID,
+	).Scan(&ownerID, &utcDay, &nodeCost, &workCost, &curState)
+	if err != nil {
+		return err
+	}
+	if curState != "reserved" {
+		return nil
+	}
+	res, err := tx.ExecContext(ctx,
+		`UPDATE quota_units SET state = ? WHERE unit_id = ? AND state = 'reserved'`,
+		targetState, unitID,
+	)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n != 1 {
+		return nil
+	}
+	switch targetState {
+	case "used":
+		_, err = tx.ExecContext(ctx,
+			`UPDATE quota_daily
+			 SET nodes_reserved = nodes_reserved - ?, nodes_used = nodes_used + ?,
+			     work_reserved = work_reserved - ?, work_used = work_used + ?
+			 WHERE owner_id = ? AND utc_day = ?`,
+			nodeCost, nodeCost, workCost, workCost, ownerID, utcDay,
+		)
+	case "released":
+		_, err = tx.ExecContext(ctx,
+			`UPDATE quota_daily
+			 SET nodes_reserved = nodes_reserved - ?, work_reserved = work_reserved - ?
+			 WHERE owner_id = ? AND utc_day = ?`,
+			nodeCost, workCost, ownerID, utcDay,
+		)
+	}
+	return err
+}
+
+func releaseReservedUnitQuotaIfNeededTx(ctx context.Context, tx *sql.Tx, unitID string) error {
+	_, err := releaseReservedUnitQuotaCheckTx(ctx, tx, unitID)
+	return err
+}
+
+func releaseReservedUnitQuotaCheckTx(ctx context.Context, tx *sql.Tx, unitID string) (bool, error) {
+	var ownerID, utcDay, curState string
+	var nodeCost, workCost int
+	err := tx.QueryRowContext(ctx,
+		`SELECT owner_id, utc_day, node_cost, work_cost, state FROM quota_units WHERE unit_id = ?`,
+		unitID,
+	).Scan(&ownerID, &utcDay, &nodeCost, &workCost, &curState)
+	if errors.Is(err, sql.ErrNoRows) || curState != "reserved" {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	res, err := tx.ExecContext(ctx,
+		`UPDATE quota_units SET state = 'released' WHERE unit_id = ? AND state = 'reserved'`,
+		unitID,
+	)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	if n != 1 {
+		return false, nil
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE quota_daily SET nodes_reserved = nodes_reserved - ?, work_reserved = work_reserved - ? WHERE owner_id = ? AND utc_day = ?`,
+		nodeCost, workCost, ownerID, utcDay,
+	); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func queryUnitIDsByStatusTx(ctx context.Context, tx *sql.Tx, taskID string, st TaskStatus) ([]string, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT id FROM units WHERE task_id = ? AND status = ? ORDER BY ordinal ASC`, taskID, string(st))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+func mustMarshalJSON(v any) string {
+	b, err := json.Marshal(v)
+	if err != nil {
+		panic(err)
+	}
+	return string(b)
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
