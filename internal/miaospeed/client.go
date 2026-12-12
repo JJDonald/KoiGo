@@ -76,7 +76,8 @@ type EndpointConfig struct {
 	ClientKeyPath      string
 	InsecureSkipVerify bool
 
-	// HTTPProxy optionally tunnels the WebSocket connection through an HTTP/HTTPS proxy.
+	// HTTPProxy optionally tunnels the WebSocket connection through an HTTP CONNECT proxy (http:// scheme).
+	// Note: HTTPS proxy scheme (https://) is rejected in v0.1; wss:// backend targets work over http:// proxies.
 	HTTPProxy string
 
 	// Credentials used only for signing (never logged or returned in errors).
@@ -92,6 +93,9 @@ type EndpointConfig struct {
 	Headers        http.Header
 	MarshalOptions MarshalOptions
 	Preflight      PreflightPolicy
+
+	// NetDialContext optionally overrides the underlying TCP dialer (primarily for testing).
+	NetDialContext func(ctx context.Context, network, addr string) (net.Conn, error)
 }
 
 // BuildWSURL constructs the forward WebSocket URL without losing path or reverse proxy prefixes.
@@ -211,7 +215,7 @@ type Client struct {
 
 // NewClient validates endpoint transport settings (URL, TLS, proxy) and creates a reusable forward Client.
 func NewClient(cfg EndpointConfig) (*Client, error) {
-	redactor := NewRedactorForEndpoint(cfg.Token, cfg.BuildToken, cfg.HTTPProxy)
+	redactor := NewRedactorForEndpoint(cfg.Token, cfg.BuildToken, cfg.HTTPProxy, cfg.Address)
 
 	wsURL, err := BuildWSURL(cfg)
 	if err != nil {
@@ -221,6 +225,9 @@ func NewClient(cfg EndpointConfig) (*Client, error) {
 			Err:     redactor.RedactError(err),
 		}
 	}
+
+	// Include any query credentials from the parsed WS URL as well.
+	redactor = NewRedactorForEndpoint(cfg.Token, cfg.BuildToken, cfg.HTTPProxy, wsURL.String())
 
 	dialTimeout := cfg.DialTimeout
 	if dialTimeout <= 0 {
@@ -233,12 +240,17 @@ func NewClient(cfg EndpointConfig) (*Client, error) {
 		cfg.IdleTimeout = DefaultIdleTimeout
 	}
 
-	dialer := &websocket.Dialer{
-		HandshakeTimeout: dialTimeout,
-		NetDialContext: (&net.Dialer{
+	netDial := cfg.NetDialContext
+	if netDial == nil {
+		netDial = (&net.Dialer{
 			Timeout:   dialTimeout,
 			KeepAlive: 30 * time.Second,
-		}).DialContext,
+		}).DialContext
+	}
+
+	dialer := &websocket.Dialer{
+		HandshakeTimeout: dialTimeout,
+		NetDialContext:   netDial,
 	}
 
 	if wsURL.Scheme == "wss" {
@@ -264,12 +276,26 @@ func NewClient(cfg EndpointConfig) (*Client, error) {
 				Err:      redactor.RedactError(err),
 			}
 		}
-		scheme := strings.ToLower(proxyURL.Scheme)
-		if scheme != "http" && scheme != "https" {
+		if proxyURL.Host == "" {
 			return nil, &TransportError{
 				Stage:    StagePreflight,
 				Endpoint: RedactURL(wsURL.String()),
-				Message:  fmt.Sprintf("unsupported proxy scheme %q (expected http or https)", proxyURL.Scheme),
+				Message:  "HTTP proxy URL must include host",
+			}
+		}
+		scheme := strings.ToLower(proxyURL.Scheme)
+		if scheme == "https" {
+			return nil, &TransportError{
+				Stage:    StagePreflight,
+				Endpoint: RedactURL(wsURL.String()),
+				Message:  "HTTPS proxy scheme (https://) is not supported in v0.1 (gorilla/websocket only supports http:// CONNECT proxies; wss:// targets still use TLS end-to-end through an http:// proxy)",
+			}
+		}
+		if scheme != "http" {
+			return nil, &TransportError{
+				Stage:    StagePreflight,
+				Endpoint: RedactURL(wsURL.String()),
+				Message:  fmt.Sprintf("unsupported proxy scheme %q (v0.1 supports http:// CONNECT proxies only)", proxyURL.Scheme),
 			}
 		}
 		dialer.Proxy = http.ProxyURL(proxyURL)
@@ -284,7 +310,7 @@ func NewClient(cfg EndpointConfig) (*Client, error) {
 	}, nil
 }
 
-// EndpointURL returns the credential-redacted WebSocket URL string.
+// EndpointURL returns the safe, credential-redacted WebSocket URL string (no userinfo, query, or fragment).
 func (c *Client) EndpointURL() string {
 	return RedactURL(c.wsURL.String())
 }
@@ -301,16 +327,32 @@ type Session struct {
 	idleTimeout  time.Duration
 	totalEnd     time.Time
 	redactor     *Redactor
-	stage        ConnectionStage
-	wsUpgradedAt time.Time
 	dialDuration time.Duration
 
 	closeOnce sync.Once
 	closedCh  chan struct{}
 }
 
+func earliestDeadline(candidates ...time.Time) time.Time {
+	var best time.Time
+	for _, t := range candidates {
+		if t.IsZero() {
+			continue
+		}
+		if best.IsZero() || t.Before(best) {
+			best = t
+		}
+	}
+	return best
+}
+
 // DialAndSubmit validates and signs req, opens a fresh WebSocket connection, and sends the JSON request frame.
-// One connection is dedicated to one execution unit so local cancellation cannot cross-talk with other tasks.
+//
+// Cancellation & deadline invariants:
+//   - Dial, upgrade, and request write all obey the earliest of ctx deadline, TotalTimeout, and stage timeout.
+//   - If ctx or TotalTimeout expires before WriteMessage begins, the upgraded connection is closed without sending the request.
+//   - If ctx or TotalTimeout expires while WriteMessage is blocked, the underlying connection is immediately aborted to unblock it.
+//   - Never retries automatically.
 func (c *Client) DialAndSubmit(ctx context.Context, req Request) (*Session, error) {
 	if req.RandomSequence == "" {
 		seq, err := GenerateRandomSequence()
@@ -340,15 +382,25 @@ func (c *Client) DialAndSubmit(ctx context.Context, req Request) (*Session, erro
 		}
 	}
 
+	// Enforce earliest deadline across parent ctx and TotalTimeout from the very start.
+	runCtx := ctx
+	var cancelRun context.CancelFunc
 	var totalEnd time.Time
 	if c.cfg.TotalTimeout > 0 {
 		totalEnd = time.Now().Add(c.cfg.TotalTimeout)
+		runCtx, cancelRun = context.WithDeadline(ctx, totalEnd)
+		defer cancelRun()
 	}
 
-	dialCtx := ctx
+	if err := runCtx.Err(); err != nil {
+		return nil, c.classifyPreOrDuringDialCancel(ctx, totalEnd, StageDialing, err)
+	}
+
+	dialCtx := runCtx
 	var cancelDial context.CancelFunc
 	if c.cfg.DialTimeout > 0 {
-		dialCtx, cancelDial = context.WithTimeout(ctx, c.cfg.DialTimeout)
+		dialEnd := earliestDeadline(time.Now().Add(c.cfg.DialTimeout), totalEnd)
+		dialCtx, cancelDial = context.WithDeadline(runCtx, dialEnd)
 		defer cancelDial()
 	}
 
@@ -356,6 +408,17 @@ func (c *Client) DialAndSubmit(ctx context.Context, req Request) (*Session, erro
 	conn, resp, err := c.dialer.DialContext(dialCtx, c.wsURL.String(), c.cfg.Headers)
 	dialDuration := time.Since(dialStart)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if !totalEnd.IsZero() && (errors.Is(runCtx.Err(), context.DeadlineExceeded) || !time.Now().Before(totalEnd)) {
+			return nil, &TransportError{
+				Stage:    StageDialing,
+				Endpoint: c.EndpointURL(),
+				Message:  "total task deadline exceeded during dial/handshake",
+				Err:      context.DeadlineExceeded,
+			}
+		}
 		httpStatus := 0
 		stage := StageDialing
 		if resp != nil {
@@ -373,39 +436,89 @@ func (c *Client) DialAndSubmit(ctx context.Context, req Request) (*Session, erro
 		}
 	}
 
+	// Guard right after upgrade: if cancelled or total deadline expired during handshake,
+	// close immediately WITHOUT writing/submitting the request!
+	if err := runCtx.Err(); err != nil {
+		_ = conn.Close()
+		return nil, c.classifyPreOrDuringDialCancel(ctx, totalEnd, StageRequestSend, err)
+	}
+
 	sess := &Session{
 		conn:         conn,
 		endpoint:     c.EndpointURL(),
 		idleTimeout:  c.cfg.IdleTimeout,
 		totalEnd:     totalEnd,
 		redactor:     c.redactor,
-		stage:        StageWSUpgrade,
-		wsUpgradedAt: time.Now(),
 		dialDuration: dialDuration,
 		closedCh:     make(chan struct{}),
 	}
 
-	// Ensure cancellation unblocks write or subsequent reads immediately by closing the connection.
-	writeDeadline := time.Now().Add(c.cfg.WriteTimeout)
-	if dl, ok := ctx.Deadline(); ok && dl.Before(writeDeadline) {
-		writeDeadline = dl
+	var ctxDL time.Time
+	if dl, ok := runCtx.Deadline(); ok {
+		ctxDL = dl
 	}
-	if !totalEnd.IsZero() && totalEnd.Before(writeDeadline) {
-		writeDeadline = totalEnd
-	}
+	writeDeadline := earliestDeadline(time.Now().Add(c.cfg.WriteTimeout), ctxDL, totalEnd)
 	_ = conn.SetWriteDeadline(writeDeadline)
 
-	if err := conn.WriteMessage(websocket.TextMessage, wireBytes); err != nil {
-		_ = sess.Close()
+	// Watch runCtx during WriteMessage so cancellation or TotalTimeout immediately aborts a blocked TCP write.
+	stopWriteWatch := make(chan struct{})
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		select {
+		case <-runCtx.Done():
+			sess.abort()
+		case <-stopWriteWatch:
+		case <-sess.closedCh:
+		}
+	}()
+
+	writeErr := conn.WriteMessage(websocket.TextMessage, wireBytes)
+	close(stopWriteWatch)
+	<-watchDone
+
+	if writeErr != nil {
+		sess.abort()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if !totalEnd.IsZero() && (errors.Is(runCtx.Err(), context.DeadlineExceeded) || !time.Now().Before(totalEnd)) {
+			return nil, &TransportError{
+				Stage:    StageRequestSend,
+				Endpoint: sess.endpoint,
+				Message:  "total task deadline exceeded while sending request (remote state unknown)",
+				Err:      context.DeadlineExceeded,
+			}
+		}
 		return nil, &TransportError{
 			Stage:    StageRequestSend,
 			Endpoint: sess.endpoint,
-			Message:  c.redactor.RedactString(err.Error()),
-			Err:      c.redactor.RedactError(err),
+			Message:  c.redactor.RedactString(writeErr.Error()),
+			Err:      c.redactor.RedactError(writeErr),
 		}
 	}
-	sess.stage = StageStreaming
+
 	return sess, nil
+}
+
+func (c *Client) classifyPreOrDuringDialCancel(parentCtx context.Context, totalEnd time.Time, stage ConnectionStage, err error) error {
+	if parentCtx.Err() != nil {
+		return parentCtx.Err()
+	}
+	if !totalEnd.IsZero() && errors.Is(err, context.DeadlineExceeded) {
+		return &TransportError{
+			Stage:    stage,
+			Endpoint: c.EndpointURL(),
+			Message:  "total task deadline exceeded",
+			Err:      context.DeadlineExceeded,
+		}
+	}
+	return &TransportError{
+		Stage:    stage,
+		Endpoint: c.EndpointURL(),
+		Message:  c.redactor.RedactString(err.Error()),
+		Err:      c.redactor.RedactError(err),
+	}
 }
 
 // DialDuration returns the WebSocket TCP/TLS/upgrade handshake latency (not node RTT).
@@ -417,30 +530,40 @@ func (s *Session) DialDuration() time.Duration {
 // or an idle/total timeout or transport disconnect occurs.
 func (s *Session) ReadFrame(ctx context.Context) (ParsedFrame, error) {
 	if err := ctx.Err(); err != nil {
-		_ = s.Close()
+		s.abort()
 		return ParsedFrame{}, err
 	}
+	if !s.totalEnd.IsZero() && !time.Now().Before(s.totalEnd) {
+		s.abort()
+		return ParsedFrame{}, &TransportError{
+			Stage:    StageStreaming,
+			Endpoint: s.endpoint,
+			Message:  "total task deadline exceeded",
+			Err:      context.DeadlineExceeded,
+		}
+	}
 
-	// Watch ctx cancellation so an in-flight ReadMessage unblocks immediately.
+	// Watch ctx cancellation so an in-flight ReadMessage unblocks immediately via abort().
 	stopWatch := make(chan struct{})
+	watchDone := make(chan struct{})
 	go func() {
+		defer close(watchDone)
 		select {
 		case <-ctx.Done():
-			_ = s.Close()
+			s.abort()
 		case <-stopWatch:
 		case <-s.closedCh:
 		}
 	}()
-	defer close(stopWatch)
 
-	deadline := time.Now().Add(s.idleTimeout)
-	if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
-		deadline = dl
+	var ctxDL time.Time
+	if dl, ok := ctx.Deadline(); ok {
+		ctxDL = dl
 	}
-	if !s.totalEnd.IsZero() && s.totalEnd.Before(deadline) {
-		deadline = s.totalEnd
-	}
+	deadline := earliestDeadline(time.Now().Add(s.idleTimeout), ctxDL, s.totalEnd)
 	if err := s.conn.SetReadDeadline(deadline); err != nil {
+		close(stopWatch)
+		<-watchDone
 		if ctx.Err() != nil {
 			return ParsedFrame{}, ctx.Err()
 		}
@@ -453,11 +576,14 @@ func (s *Session) ReadFrame(ctx context.Context) (ParsedFrame, error) {
 	}
 
 	msgType, raw, err := s.conn.ReadMessage()
+	close(stopWatch)
+	<-watchDone
+
 	if err != nil {
 		if ctx.Err() != nil {
 			return ParsedFrame{}, ctx.Err()
 		}
-		if !s.totalEnd.IsZero() && time.Now().After(s.totalEnd) {
+		if !s.totalEnd.IsZero() && !time.Now().Before(s.totalEnd) {
 			return ParsedFrame{}, &TransportError{
 				Stage:    StageStreaming,
 				Endpoint: s.endpoint,
@@ -495,13 +621,23 @@ func cErrRedact(r *Redactor, err error) error {
 	return r.RedactError(err)
 }
 
+// abort closes the underlying socket immediately without sending a WebSocket close control frame,
+// ensuring concurrency-safe instantaneous unblocking of an in-flight WriteMessage or ReadMessage.
+func (s *Session) abort() {
+	s.closeOnce.Do(func() {
+		close(s.closedCh)
+		if s.conn != nil {
+			_ = s.conn.Close()
+		}
+	})
+}
+
 // Close closes the underlying WebSocket connection and releases resources.
 // Closing the connection triggers Miaospeed's server-side cleanup of queued items,
 // though the protocol provides no per-task remote stop acknowledgement.
 func (s *Session) Close() error {
 	var closeErr error
 	s.closeOnce.Do(func() {
-		s.stage = StageClosed
 		close(s.closedCh)
 		if s.conn != nil {
 			_ = s.conn.WriteControl(

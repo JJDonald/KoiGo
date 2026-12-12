@@ -126,3 +126,99 @@ func TestRejectRemoteSubscriptionURLInV01(t *testing.T) {
 		t.Fatal("expected remote subscription URL to be rejected in v0.1")
 	}
 }
+
+func TestExplicitEnvVarsMustBeSetAndNonEmpty(t *testing.T) {
+	t.Setenv("TEST_PRESENT_TOK", "tok-val")
+
+	t.Run("missing http_proxy_env fails instead of falling back to direct", func(t *testing.T) {
+		rawCfg := `
+backend:
+  address: slave.example.invalid:8443
+  invoker: "1"
+  token_env: TEST_PRESENT_TOK
+  http_proxy_env: TEST_MISSING_PROXY_VAR
+`
+		if _, err := ParseConfig([]byte(rawCfg), t.TempDir()); err == nil || !strings.Contains(err.Error(), "TEST_MISSING_PROXY_VAR") {
+			t.Fatalf("expected error for unset http_proxy_env, got %v", err)
+		}
+	})
+
+	t.Run("empty http_proxy_env fails instead of falling back to direct", func(t *testing.T) {
+		t.Setenv("TEST_EMPTY_PROXY_VAR", "   ")
+		rawCfg := `
+backend:
+  address: slave.example.invalid:8443
+  invoker: "1"
+  token_env: TEST_PRESENT_TOK
+  http_proxy_env: TEST_EMPTY_PROXY_VAR
+`
+		if _, err := ParseConfig([]byte(rawCfg), t.TempDir()); err == nil || !strings.Contains(err.Error(), "TEST_EMPTY_PROXY_VAR") {
+			t.Fatalf("expected error for empty http_proxy_env, got %v", err)
+		}
+	})
+
+	t.Run("missing build_token_env fails instead of silently altering signature", func(t *testing.T) {
+		rawCfg := `
+backend:
+  address: slave.example.invalid:8443
+  invoker: "1"
+  token_env: TEST_PRESENT_TOK
+  build_token_env: TEST_MISSING_BUILD_VAR
+`
+		if _, err := ParseConfig([]byte(rawCfg), t.TempDir()); err == nil || !strings.Contains(err.Error(), "TEST_MISSING_BUILD_VAR") {
+			t.Fatalf("expected error for unset build_token_env, got %v", err)
+		}
+	})
+
+	t.Run("omitted proxy and build_token allow direct connection without build token", func(t *testing.T) {
+		rawCfg := `
+backend:
+  address: slave.example.invalid:8443
+  invoker: "1"
+  token_env: TEST_PRESENT_TOK
+`
+		cfg, err := ParseConfig([]byte(rawCfg), t.TempDir())
+		if err != nil {
+			t.Fatalf("unexpected error when proxy and build_token are omitted: %v", err)
+		}
+		if cfg.Endpoint.HTTPProxy != "" || cfg.Endpoint.BuildToken != "" {
+			t.Fatalf("expected empty proxy and build token, got proxy=%q build=%q", cfg.Endpoint.HTTPProxy, cfg.Endpoint.BuildToken)
+		}
+	})
+
+	t.Run("defaults.ping_average_over overflow rejected", func(t *testing.T) {
+		rawCfg := `
+backend:
+  address: slave.example.invalid:8443
+  invoker: "1"
+  token_env: TEST_PRESENT_TOK
+defaults:
+  ping_average_over: 65537
+`
+		if _, err := ParseConfig([]byte(rawCfg), t.TempDir()); err == nil || !strings.Contains(err.Error(), "ping_average_over") {
+			t.Fatalf("expected overflow error for defaults.ping_average_over=65537, got %v", err)
+		}
+	})
+}
+
+func TestPublicSummaryStripsQueryAndFragmentFromEndpointAndProxy(t *testing.T) {
+	rawCfg := `
+backend:
+  address: wss://slave.example.invalid:8443/?token=DEMO_QUERY#frag
+  path: /miaospeed/ws
+  invoker: "1"
+  token: DIFFERENT_BACKEND_TOKEN
+  http_proxy: http://proxyuser:proxypass@127.0.0.1:8080/?secret=PROXY_Q#pfrag
+`
+	cfg, err := ParseConfig([]byte(rawCfg), t.TempDir())
+	if err != nil {
+		t.Fatalf("ParseConfig: %v", err)
+	}
+	summary := cfg.PublicSummary()
+	if summary.Endpoint != "wss://slave.example.invalid:8443/miaospeed/ws" {
+		t.Fatalf("PublicSummary.Endpoint leaked query/fragment: %q", summary.Endpoint)
+	}
+	if summary.HTTPProxy != "http://127.0.0.1:8080/" {
+		t.Fatalf("PublicSummary.HTTPProxy leaked creds/query/fragment: %q", summary.HTTPProxy)
+	}
+}

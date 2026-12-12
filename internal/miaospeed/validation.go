@@ -9,9 +9,9 @@ import (
 
 // AirportR 4.8.0 (73799a5) SlaveRequestConfigsV1.Check() boundaries and fallback defaults.
 const (
-	MinDownloadDurationSec  int64  = 1
-	MaxDownloadDurationSec  int64  = 30
-	DefaultDownloadDuration int64  = 3
+	MinDownloadDurationSec  int64 = 1
+	MaxDownloadDurationSec  int64 = 30
+	DefaultDownloadDuration int64 = 3
 
 	MinDownloadThreading     uint = 1
 	MaxDownloadThreading     uint = 32

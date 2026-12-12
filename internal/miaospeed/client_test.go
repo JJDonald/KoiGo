@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -418,4 +419,307 @@ func TestClientCancelReleasesConnectionAndRedactsProxySecrets(t *testing.T) {
 			t.Fatalf("error leaked secret %q: %s", secret, err.Error())
 		}
 	}
+}
+
+func TestRedactURLStripsUserInfoQueryAndFragment(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"wss://user:pass@example.invalid:8443/miaospeed/ws?token=DEMO_QUERY&sig=abc#frag", "wss://example.invalid:8443/miaospeed/ws"},
+		{"https://cdn.example.invalid/file.bin?auth=SECRET_DL#top", "https://cdn.example.invalid/file.bin"},
+		{"http://u:p@127.0.0.1:8080/?k=v", "http://127.0.0.1:8080/"},
+		{"DYNAMIC:INTL", "DYNAMIC:INTL"},
+		{"", ""},
+	}
+	for _, tc := range cases {
+		if got := RedactURL(tc.in); got != tc.want {
+			t.Fatalf("RedactURL(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	// Verify actual WS request still receives the real query parameter while EndpointURL and errors hide it.
+	var receivedQuery string
+	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		receivedQuery = r.URL.RawQuery
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _, _ = conn.ReadMessage()
+		_ = conn.WriteJSON(map[string]any{"ID": "ok", "Result": map[string]any{"Results": []any{}}})
+	}))
+	defer srv.Close()
+
+	wsAddr := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws?token=QUERY_ONLY_SECRET#frag"
+	client, err := NewClient(EndpointConfig{
+		Address: wsAddr,
+		Token:   "DIFFERENT_BACKEND_TOKEN",
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	if strings.Contains(client.EndpointURL(), "QUERY_ONLY_SECRET") || strings.Contains(client.EndpointURL(), "frag") {
+		t.Fatalf("EndpointURL leaked query/fragment: %s", client.EndpointURL())
+	}
+
+	sess, err := client.DialAndSubmit(context.Background(), Request{
+		Basics:  RequestBasics{ID: "q1", Invoker: "1"},
+		Options: RequestOptions{Matrices: []MatrixEntry{{Type: MatrixRTTPing}}},
+		Configs: RequestConfigs{ApiVersion: APIV1},
+		Nodes:   []RequestNode{{Name: "n1", Payload: "name: n1\n"}},
+	})
+	if err != nil {
+		t.Fatalf("DialAndSubmit: %v", err)
+	}
+	defer sess.Close()
+	if receivedQuery != "token=QUERY_ONLY_SECRET" {
+		t.Fatalf("server received query %q, want token=QUERY_ONLY_SECRET", receivedQuery)
+	}
+}
+
+func TestHTTPSProxyRejectedAtPreflight(t *testing.T) {
+	_, err := NewClient(EndpointConfig{
+		Address:   "wss://slave.example.invalid:8443/ws",
+		HTTPProxy: "https://127.0.0.1:1",
+		Token:     "tok",
+	})
+	var te *TransportError
+	if !errors.As(err, &te) || te.Stage != StagePreflight || !strings.Contains(te.Message, "https://") {
+		t.Fatalf("expected StagePreflight error rejecting https:// proxy, got %v", err)
+	}
+
+	// Verify wss:// target with http:// CONNECT proxy passes preflight cleanly.
+	c, err := NewClient(EndpointConfig{
+		Address:   "wss://slave.example.invalid:8443/ws",
+		HTTPProxy: "http://127.0.0.1:8080",
+		Token:     "tok",
+	})
+	if err != nil {
+		t.Fatalf("wss:// target over http:// proxy should pass preflight, got %v", err)
+	}
+	if !strings.HasPrefix(c.EndpointURL(), "wss://") {
+		t.Fatalf("target TLS scheme altered: %s", c.EndpointURL())
+	}
+}
+
+type blockingWriteAfterUpgradeConn struct {
+	net.Conn
+	mu             sync.Mutex
+	blockNextWrite bool
+	writeStarted   chan struct{}
+	startOnce      sync.Once
+	closed         chan struct{}
+	closeOnce      sync.Once
+}
+
+func (c *blockingWriteAfterUpgradeConn) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	shouldBlock := c.blockNextWrite
+	c.mu.Unlock()
+	if !shouldBlock {
+		// Allow HTTP WebSocket upgrade request through, then block subsequent WS frame writes.
+		n, err := c.Conn.Write(p)
+		c.mu.Lock()
+		c.blockNextWrite = true
+		c.mu.Unlock()
+		return n, err
+	}
+	c.startOnce.Do(func() { close(c.writeStarted) })
+	<-c.closed
+	return 0, net.ErrClosed
+}
+
+func (c *blockingWriteAfterUpgradeConn) Close() error {
+	c.closeOnce.Do(func() { close(c.closed) })
+	return c.Conn.Close()
+}
+
+func TestDialAndSubmitEnforcesTotalTimeoutAndCancelDuringHandshakeAndWrite(t *testing.T) {
+	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+
+	t.Run("delayed handshake obeys TotalTimeout earlier than DialTimeout", func(t *testing.T) {
+		releaseServer := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case <-releaseServer:
+			case <-time.After(2 * time.Second):
+			}
+			conn, err := upgrader.Upgrade(w, r, nil)
+			if err == nil {
+				_ = conn.Close()
+			}
+		}))
+		defer func() {
+			close(releaseServer)
+			srv.Close()
+		}()
+
+		client, err := NewClient(EndpointConfig{
+			Address:      "ws" + strings.TrimPrefix(srv.URL, "http"),
+			Token:        "tok",
+			DialTimeout:  5 * time.Second,
+			TotalTimeout: 120 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+
+		start := time.Now()
+		_, err = client.DialAndSubmit(context.Background(), Request{
+			Basics:  RequestBasics{ID: "slow-hs", Invoker: "1"},
+			Options: RequestOptions{Matrices: []MatrixEntry{{Type: MatrixRTTPing}}},
+			Configs: RequestConfigs{ApiVersion: APIV1},
+			Nodes:   []RequestNode{{Name: "n1", Payload: "name: n1\n"}},
+		})
+		elapsed := time.Since(start)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected context.DeadlineExceeded, got %v", err)
+		}
+		if elapsed > 1*time.Second {
+			t.Fatalf("handshake waited too long (%v); TotalTimeout (120ms) was not enforced", elapsed)
+		}
+	})
+
+	t.Run("cancel during blocked write unblocks immediately instead of waiting for WriteTimeout", func(t *testing.T) {
+		var receivedFrames int
+		var mu sync.Mutex
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			conn, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			if _, _, err := conn.ReadMessage(); err == nil {
+				mu.Lock()
+				receivedFrames++
+				mu.Unlock()
+			}
+		}))
+		defer srv.Close()
+
+		writeStarted := make(chan struct{})
+		client, err := NewClient(EndpointConfig{
+			Address:      "ws" + strings.TrimPrefix(srv.URL, "http"),
+			Token:        "tok",
+			DialTimeout:  5 * time.Second,
+			WriteTimeout: 10 * time.Second,
+			NetDialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				rawConn, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+				if err != nil {
+					return nil, err
+				}
+				return &blockingWriteAfterUpgradeConn{
+					Conn:         rawConn,
+					writeStarted: writeStarted,
+					closed:       make(chan struct{}),
+				}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() {
+			<-writeStarted
+			cancel()
+		}()
+
+		start := time.Now()
+		_, err = client.DialAndSubmit(ctx, Request{
+			Basics:  RequestBasics{ID: "blocked-write", Invoker: "1"},
+			Options: RequestOptions{Matrices: []MatrixEntry{{Type: MatrixRTTPing}}},
+			Configs: RequestConfigs{ApiVersion: APIV1},
+			Nodes:   []RequestNode{{Name: "n1", Payload: "name: n1\n"}},
+		})
+		elapsed := time.Since(start)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		if elapsed > 1*time.Second {
+			t.Fatalf("blocked write did not unblock promptly on cancel (%v)", elapsed)
+		}
+		mu.Lock()
+		gotFrames := receivedFrames
+		mu.Unlock()
+		if gotFrames != 0 {
+			t.Fatalf("server received %d frames despite blocked write cancel, want 0", gotFrames)
+		}
+	})
+
+	t.Run("cancel right before upgrade finishes does not submit request frame", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var receivedFrames int
+		var mu sync.Mutex
+		doneCh := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			defer close(doneCh)
+			conn, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			// Cancel context immediately after sending 101 Switching Protocols response.
+			cancel()
+			_ = conn.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+			if _, _, err := conn.ReadMessage(); err == nil {
+				mu.Lock()
+				receivedFrames++
+				mu.Unlock()
+			}
+		}))
+		defer srv.Close()
+
+		// Wrap NetDialContext so Read returns the 101 response slightly after server triggers cancel().
+		client, err := NewClient(EndpointConfig{
+			Address:     "ws" + strings.TrimPrefix(srv.URL, "http"),
+			Token:       "tok",
+			DialTimeout: 5 * time.Second,
+			NetDialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
+				rawConn, err := (&net.Dialer{}).DialContext(dctx, network, addr)
+				if err != nil {
+					return nil, err
+				}
+				return &delayedReadConn{Conn: rawConn, delay: 40 * time.Millisecond}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+
+		_, err = client.DialAndSubmit(ctx, Request{
+			Basics:  RequestBasics{ID: "pre-write-cancel", Invoker: "1"},
+			Options: RequestOptions{Matrices: []MatrixEntry{{Type: MatrixRTTPing}}},
+			Configs: RequestConfigs{ApiVersion: APIV1},
+			Nodes:   []RequestNode{{Name: "n1", Payload: "name: n1\n"}},
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		<-doneCh
+		mu.Lock()
+		gotFrames := receivedFrames
+		mu.Unlock()
+		if gotFrames != 0 {
+			t.Fatalf("server received %d task frames even though context was cancelled before write, want 0", gotFrames)
+		}
+	})
+}
+
+type delayedReadConn struct {
+	net.Conn
+	delay time.Duration
+	once  sync.Once
+}
+
+func (c *delayedReadConn) Read(p []byte) (int, error) {
+	c.once.Do(func() {
+		time.Sleep(c.delay)
+	})
+	return c.Conn.Read(p)
 }

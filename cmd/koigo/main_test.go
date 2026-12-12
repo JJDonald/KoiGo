@@ -293,3 +293,323 @@ nodes:
 		}
 	})
 }
+
+func TestCLIReviewRegressions01To08(t *testing.T) {
+	dir := t.TempDir()
+	nodesFile := filepath.Join(dir, "nodes.yaml")
+	if err := os.WriteFile(nodesFile, []byte(`
+proxies:
+  - name: N0
+    type: trojan
+    server: 192.0.2.1
+    port: 443
+    password: fake-node-password
+  - name: N1
+    type: trojan
+    server: 192.0.2.2
+    port: 443
+    password: fake-node-password-2
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("P1-01 short token '1' and key-colliding token 'status' never corrupt JSON keys or numbers", func(t *testing.T) {
+		for _, tok := range []string{"1", "status"} {
+			cfgFile := filepath.Join(dir, "cfg-tok-"+tok+".yaml")
+			cfgYAML := fmt.Sprintf(`
+backend:
+  id: b1
+  name: Test
+  address: 127.0.0.1:1
+  tls: false
+  api_version: 2
+  invoker: "1"
+  token: %q
+  build_token: "one|two"
+  http_proxy: "http://status:PROX_SECRET@127.0.0.1:1"
+`, tok)
+			if err := os.WriteFile(cfgFile, []byte(cfgYAML), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			var stdout, stderr bytes.Buffer
+			code := runMain(context.Background(), []string{
+				"run", "--config", cfgFile, "--nodes", nodesFile, "--api-version", "4",
+			}, &stdout, &stderr)
+			if code != exitFailed {
+				t.Fatalf("token=%q: expected exitFailed (1), got %d", tok, code)
+			}
+
+			// Must decode cleanly as valid JSON with intact keys and numeric fields!
+			var rawMap map[string]any
+			if err := json.Unmarshal(stdout.Bytes(), &rawMap); err != nil {
+				t.Fatalf("token=%q: stdout JSON corrupted: %v\n%s", tok, err, stdout.String())
+			}
+			if rawMap["status"] != string(task.StatusFailed) {
+				t.Fatalf("token=%q: top-level 'status' key corrupted: %#v", tok, rawMap["status"])
+			}
+			var rep task.Report
+			if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil {
+				t.Fatalf("token=%q: decode Report failed: %v", tok, err)
+			}
+			if rep.ConfigAudit.APIVersion != 4 || rep.Stats.TotalNodes != 2 || rep.ConfigAudit.TaskRetry != 1 {
+				t.Fatalf("token=%q: numeric fields corrupted: audit=%+v stats=%+v", tok, rep.ConfigAudit, rep.Stats)
+			}
+			if strings.Contains(stdout.String(), "PROX_SECRET") || strings.Contains(stderr.String(), "PROX_SECRET") {
+				t.Fatalf("token=%q: proxy password leaked", tok)
+			}
+		}
+	})
+
+	t.Run("P1-02 URL query credentials and fragments stripped from validate and run outputs", func(t *testing.T) {
+		cfgFile := filepath.Join(dir, "cfg-query.yaml")
+		if err := os.WriteFile(cfgFile, []byte(`
+backend:
+  id: q-slave
+  address: wss://127.0.0.1:1/?token=DEMO_QUERY#frag_secret
+  path: /miaospeed/ws
+  api_version: 2
+  invoker: "1"
+  token: DIFFERENT_BACKEND_TOKEN
+defaults:
+  download_url: https://cdn.example.invalid/file.bin?sig=DL_QUERY_SECRET#dlfrag
+  ping_address: http://ping.example.invalid/204?key=PING_QUERY_SECRET#pfrag
+`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		for _, cmdArgs := range [][]string{
+			{"validate", "--config", cfgFile, "--nodes", nodesFile},
+			{"run", "--config", cfgFile, "--nodes", nodesFile, "--api-version", "4"},
+		} {
+			var stdout, stderr bytes.Buffer
+			_ = runMain(context.Background(), cmdArgs, &stdout, &stderr)
+			combined := stdout.String() + "\n" + stderr.String()
+			for _, secret := range []string{"DEMO_QUERY", "frag_secret", "DL_QUERY_SECRET", "dlfrag", "PING_QUERY_SECRET", "pfrag", "DIFFERENT_BACKEND_TOKEN"} {
+				if strings.Contains(combined, secret) {
+					t.Fatalf("cmd %v leaked %q:\nstdout=%s\nstderr=%s", cmdArgs, secret, stdout.String(), stderr.String())
+				}
+			}
+		}
+	})
+
+	t.Run("P1-03 explicit unset http_proxy_env and build_token_env fail before dialing", func(t *testing.T) {
+		cfgProxy := filepath.Join(dir, "cfg-missing-proxy-env.yaml")
+		if err := os.WriteFile(cfgProxy, []byte(`
+backend:
+  address: 127.0.0.1:8765
+  tls: false
+  invoker: "1"
+  token: tok
+  http_proxy_env: KOIGO_DEFINITELY_UNSET_PROXY_ENV
+`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var stdout, stderr bytes.Buffer
+		if code := runMain(context.Background(), []string{"validate", "--config", cfgProxy, "--nodes", nodesFile}, &stdout, &stderr); code != exitFailed {
+			t.Fatalf("expected validate exitFailed on unset http_proxy_env, got %d", code)
+		}
+		stdout.Reset()
+		stderr.Reset()
+		if code := runMain(context.Background(), []string{"run", "--config", cfgProxy, "--nodes", nodesFile}, &stdout, &stderr); code != exitFailed {
+			t.Fatalf("expected run exitFailed on unset http_proxy_env, got %d", code)
+		}
+
+		cfgBuild := filepath.Join(dir, "cfg-missing-build-env.yaml")
+		if err := os.WriteFile(cfgBuild, []byte(`
+backend:
+  address: 127.0.0.1:8765
+  tls: false
+  invoker: "1"
+  token: tok
+  build_token_env: KOIGO_DEFINITELY_UNSET_BUILD_ENV
+`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		stdout.Reset()
+		stderr.Reset()
+		if code := runMain(context.Background(), []string{"validate", "--config", cfgBuild, "--nodes", nodesFile}, &stdout, &stderr); code != exitFailed {
+			t.Fatalf("expected validate exitFailed on unset build_token_env, got %d", code)
+		}
+	})
+
+	t.Run("P1-04 short final Result frame exits 2 (partial) with FinalFrameIncomplete=true", func(t *testing.T) {
+		upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			conn, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			_, _, _ = conn.ReadMessage()
+			slot0 := miaospeed.SlaveEntrySlot{
+				ProxyInfo:      miaospeed.ProxyInfo{Name: "N0", Type: "Trojan"},
+				InvokeDuration: 40,
+				Matrices:       []miaospeed.MatrixResponse{{Type: miaospeed.MatrixRTTPing, Payload: `{"Value":10}`}},
+			}
+			slot1 := miaospeed.SlaveEntrySlot{
+				ProxyInfo:      miaospeed.ProxyInfo{Name: "N1", Type: "Trojan"},
+				InvokeDuration: 55,
+				Matrices:       []miaospeed.MatrixResponse{{Type: miaospeed.MatrixRTTPing, Payload: `{"Value":20}`}},
+			}
+			_ = conn.WriteJSON(map[string]any{"ID": "short-r", "Progress": map[string]any{"Index": 0, "Record": slot0}})
+			_ = conn.WriteJSON(map[string]any{"ID": "short-r", "Progress": map[string]any{"Index": 1, "Record": slot1}})
+			// Short final frame: only 1 of 2 records!
+			_ = conn.WriteJSON(map[string]any{"ID": "short-r", "Result": map[string]any{"Results": []miaospeed.SlaveEntrySlot{slot0}}})
+		}))
+		defer srv.Close()
+
+		cfgFile := filepath.Join(dir, "cfg-short-final.yaml")
+		if err := os.WriteFile(cfgFile, []byte(fmt.Sprintf(`
+backend:
+  address: %s
+  api_version: 2
+  invoker: "1"
+  token: tok
+`, "ws"+strings.TrimPrefix(srv.URL, "http"))), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		var stdout, stderr bytes.Buffer
+		code := runMain(context.Background(), []string{"run", "--config", cfgFile, "--nodes", nodesFile}, &stdout, &stderr)
+		if code != exitPartial {
+			t.Fatalf("expected exitPartial (2) for incomplete final frame, got %d\nstdout=%s\nstderr=%s", code, stdout.String(), stderr.String())
+		}
+		var rep task.Report
+		if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil {
+			t.Fatalf("decode Report: %v", err)
+		}
+		if rep.Status != task.StatusPartial || !rep.FinalFrameIncomplete || rep.FinalFrameMissing || rep.Stats.MissingFinalRecords != 1 || rep.Stats.CompletedSlots != 2 {
+			t.Fatalf("unexpected report: status=%s incomplete=%v missing=%v stats=%+v", rep.Status, rep.FinalFrameIncomplete, rep.FinalFrameMissing, rep.Stats)
+		}
+	})
+
+	t.Run("P2-06 HTTPS proxy rejected during validate", func(t *testing.T) {
+		cfgFile := filepath.Join(dir, "cfg-https-proxy.yaml")
+		if err := os.WriteFile(cfgFile, []byte(`
+backend:
+  address: wss://127.0.0.1:1/ws
+  invoker: "1"
+  token: tok
+  http_proxy: https://127.0.0.1:1
+`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var stdout, stderr bytes.Buffer
+		code := runMain(context.Background(), []string{"validate", "--config", cfgFile, "--nodes", nodesFile}, &stdout, &stderr)
+		if code != exitFailed {
+			t.Fatalf("expected validate exitFailed for https proxy, got %d\nstdout=%s", code, stdout.String())
+		}
+		if !strings.Contains(stdout.String(), "https://") {
+			t.Fatalf("expected clear https proxy diagnostic in validate stdout: %s", stdout.String())
+		}
+	})
+
+	t.Run("P2-07 --ping-average-over 65537 rejected instead of silently truncating to 1", func(t *testing.T) {
+		cfgFile := filepath.Join(dir, "cfg-overflow.yaml")
+		if err := os.WriteFile(cfgFile, []byte(`
+backend:
+  address: 127.0.0.1:1
+  tls: false
+  invoker: "1"
+  token: tok
+`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		for _, sub := range []string{"validate", "run"} {
+			var stdout, stderr bytes.Buffer
+			code := runMain(context.Background(), []string{
+				sub, "--config", cfgFile, "--nodes", nodesFile, "--ping-average-over", "65537",
+			}, &stdout, &stderr)
+			if code != exitFailed {
+				t.Fatalf("%s --ping-average-over 65537 expected exitFailed, got %d", sub, code)
+			}
+			if !strings.Contains(stderr.String(), "overflows uint16") {
+				t.Fatalf("%s expected overflow message on stderr, got: %s", sub, stderr.String())
+			}
+		}
+	})
+
+	t.Run("P2-08 preflight boundary warnings emitted before submission for text/jsonl and silent for none", func(t *testing.T) {
+		upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			conn, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			_, _, _ = conn.ReadMessage()
+			slot0 := miaospeed.SlaveEntrySlot{
+				ProxyInfo:      miaospeed.ProxyInfo{Name: "N0", Type: "Trojan"},
+				InvokeDuration: 40,
+				Matrices:       []miaospeed.MatrixResponse{{Type: miaospeed.MatrixAverageSpeed, Payload: `{"Value":1000}`}},
+			}
+			_ = conn.WriteJSON(map[string]any{"ID": "w1", "Progress": map[string]any{"Index": 0, "Record": slot0}})
+			_ = conn.WriteJSON(map[string]any{"ID": "w1", "Result": map[string]any{"Results": []miaospeed.SlaveEntrySlot{slot0}}})
+		}))
+		defer srv.Close()
+
+		cfgFile := filepath.Join(dir, "cfg-warn.yaml")
+		if err := os.WriteFile(cfgFile, []byte(fmt.Sprintf(`
+backend:
+  address: %s
+  api_version: 2
+  invoker: "1"
+  token: tok
+nodes:
+  - name: N0
+    payload: "name: N0\ntype: trojan\n"
+`, "ws"+strings.TrimPrefix(srv.URL, "http"))), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// text mode: [warn] must precede [running].
+		var stdout, stderr bytes.Buffer
+		code := runMain(context.Background(), []string{
+			"run", "--config", cfgFile, "--mode", "speed", "--duration", "45", "--progress", "text",
+		}, &stdout, &stderr)
+		if code != exitOK {
+			t.Fatalf("text mode exit=%d stderr=%s", code, stderr.String())
+		}
+		warnIdx := strings.Index(stderr.String(), "[warn] DOWNLOAD_DURATION_OUT_OF_CHECK_BOUNDS")
+		runIdx := strings.Index(stderr.String(), "[running]")
+		if warnIdx < 0 || runIdx < 0 || warnIdx > runIdx {
+			t.Fatalf("text warning must appear BEFORE [running], got stderr:\n%s", stderr.String())
+		}
+
+		// jsonl mode: preflight_warning must precede started.
+		stdout.Reset()
+		stderr.Reset()
+		code = runMain(context.Background(), []string{
+			"run", "--config", cfgFile, "--mode", "speed", "--duration", "45", "--progress", "jsonl",
+		}, &stdout, &stderr)
+		if code != exitOK {
+			t.Fatalf("jsonl mode exit=%d stderr=%s", code, stderr.String())
+		}
+		pwIdx := strings.Index(stderr.String(), `"type":"preflight_warning"`)
+		stIdx := strings.Index(stderr.String(), `"type":"started"`)
+		if pwIdx < 0 || stIdx < 0 || pwIdx > stIdx {
+			t.Fatalf("jsonl preflight_warning must appear BEFORE started, got stderr:\n%s", stderr.String())
+		}
+
+		// none mode: stderr must be completely silent while audit report keeps warning.
+		stdout.Reset()
+		stderr.Reset()
+		code = runMain(context.Background(), []string{
+			"run", "--config", cfgFile, "--mode", "speed", "--duration", "45", "--progress", "none",
+		}, &stdout, &stderr)
+		if code != exitOK {
+			t.Fatalf("none mode exit=%d", code)
+		}
+		if stderr.Len() != 0 {
+			t.Fatalf("none mode must be silent on stderr, got:\n%s", stderr.String())
+		}
+		var rep task.Report
+		if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil {
+			t.Fatalf("decode none mode report: %v", err)
+		}
+		if len(rep.ConfigAudit.Warnings) == 0 {
+			t.Fatal("expected ConfigAudit.Warnings to retain boundary warning in none mode")
+		}
+	})
+}

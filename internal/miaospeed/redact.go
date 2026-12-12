@@ -8,9 +8,13 @@ import (
 	"strings"
 )
 
-var urlUserInfoPattern = regexp.MustCompile(`(?i)\b((?:https?|wss?|socks5h?)://)([^/\s@]+)@`)
+var (
+	urlTokenPattern    = regexp.MustCompile(`(?i)\b(?:https?|wss?|socks5h?)://[^\s"'<>]+`)
+	urlUserInfoPattern = regexp.MustCompile(`(?i)\b((?:https?|wss?|socks5h?)://)([^/\s@]+)@`)
+)
 
-// Redactor scrubs sensitive tokens, build token segments, and proxy credentials from logs and error messages.
+// Redactor scrubs sensitive tokens, build token segments, and URL credentials from free-text logs and error messages.
+// It must NEVER be applied to serialized JSON output; apply only to free-text error/warning strings before marshaling.
 type Redactor struct {
 	secrets []string
 }
@@ -36,8 +40,9 @@ func NewRedactor(secrets ...string) *Redactor {
 	return &Redactor{secrets: uniq}
 }
 
-// NewRedactorForEndpoint builds a Redactor covering token, build token (full and per-segment), and proxy userinfo.
-func NewRedactorForEndpoint(token, buildToken, proxyURL string) *Redactor {
+// NewRedactorForEndpoint builds a Redactor covering backend token, build token (full and per-segment),
+// proxy password/userinfo, and any explicit query credentials embedded in rawEndpointURL.
+func NewRedactorForEndpoint(token, buildToken, proxyURL string, extraRawURLs ...string) *Redactor {
 	secrets := []string{token, buildToken}
 	if bt := strings.TrimSpace(buildToken); bt != "" {
 		for _, seg := range strings.Split(bt, "|") {
@@ -47,22 +52,42 @@ func NewRedactorForEndpoint(token, buildToken, proxyURL string) *Redactor {
 			}
 		}
 	}
-	if pu := strings.TrimSpace(proxyURL); pu != "" {
-		if parsed, err := url.Parse(pu); err == nil && parsed.User != nil {
-			if user := parsed.User.Username(); user != "" {
-				secrets = append(secrets, user)
-			}
-			if pass, ok := parsed.User.Password(); ok && pass != "" {
+	for _, rawU := range append([]string{proxyURL}, extraRawURLs...) {
+		u, err := url.Parse(strings.TrimSpace(rawU))
+		if err != nil || u.Scheme == "" {
+			continue
+		}
+		if u.User != nil {
+			if pass, ok := u.User.Password(); ok && pass != "" {
 				secrets = append(secrets, pass)
+			}
+			if user := u.User.Username(); user != "" {
+				secrets = append(secrets, u.User.String()+"@")
+			}
+		}
+		if u.RawQuery != "" {
+			secrets = append(secrets, u.RawQuery)
+			for _, vals := range u.Query() {
+				for _, v := range vals {
+					if len(v) >= 3 {
+						secrets = append(secrets, v)
+					}
+				}
 			}
 		}
 	}
 	return NewRedactor(secrets...)
 }
 
-// RedactString masks URL userinfo and all registered secrets in s.
+// RedactString strips URL credentials/query/fragments and masks registered secrets in free-text strings.
 func (r *Redactor) RedactString(s string) string {
-	out := urlUserInfoPattern.ReplaceAllString(s, `${1}***@`)
+	out := urlTokenPattern.ReplaceAllStringFunc(s, func(match string) string {
+		// Preserve trailing punctuation commonly attached to URLs inside error sentences.
+		trimmed := strings.TrimRight(match, ",.;:)]}")
+		suffix := match[len(trimmed):]
+		return RedactURL(trimmed) + suffix
+	})
+	out = urlUserInfoPattern.ReplaceAllString(out, `${1}`)
 	if r == nil {
 		return out
 	}
@@ -75,7 +100,7 @@ func (r *Redactor) RedactString(s string) string {
 	return out
 }
 
-// RedactError returns an error with all sensitive strings scrubbed.
+// RedactError returns an error with sensitive URL parts and secrets scrubbed from its message.
 func (r *Redactor) RedactError(err error) error {
 	if err == nil {
 		return nil
@@ -87,17 +112,27 @@ func (r *Redactor) RedactError(err error) error {
 	return errors.New(redacted)
 }
 
-// RedactURL returns a safe printable form of rawURL with any userinfo stripped.
+// RedactURL returns a safe public representation of rawURL with userinfo, query string, and fragment stripped.
+// Non-URL symbolic values such as "DYNAMIC:INTL" are returned unchanged.
 func RedactURL(rawURL string) string {
-	if strings.TrimSpace(rawURL) == "" {
-		return ""
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" || !strings.Contains(trimmed, "://") {
+		return trimmed
 	}
-	u, err := url.Parse(rawURL)
-	if err != nil {
-		return urlUserInfoPattern.ReplaceAllString(rawURL, `${1}***@`)
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		// Best-effort strip query, fragment, and userinfo on malformed URLs.
+		cleaned := trimmed
+		if idx := strings.IndexAny(cleaned, "?#"); idx >= 0 {
+			cleaned = cleaned[:idx]
+		}
+		cleaned = urlUserInfoPattern.ReplaceAllString(cleaned, `${1}`)
+		return cleaned
 	}
-	if u.User != nil {
-		u.User = url.User("***")
-	}
+	u.User = nil
+	u.RawQuery = ""
+	u.ForceQuery = false
+	u.Fragment = ""
+	u.RawFragment = ""
 	return u.String()
 }

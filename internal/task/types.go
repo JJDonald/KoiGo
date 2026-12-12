@@ -71,36 +71,38 @@ type SlotResult struct {
 type EventType string
 
 const (
-	EventQueued        EventType = "queued"
-	EventStarted       EventType = "started"
-	EventQueueUpdate   EventType = "queue_update"
-	EventSlotCompleted EventType = "slot_completed"
-	EventSlotFailed    EventType = "slot_node_failed"
-	EventSlotDuplicate EventType = "slot_duplicate"
-	EventSlotConflict  EventType = "slot_conflict"
-	EventOutOfBounds   EventType = "out_of_bounds"
-	EventBackendError  EventType = "backend_error"
-	EventFinalReceived EventType = "final_received"
-	EventCancelled     EventType = "cancelled"
-	EventFinished      EventType = "finished"
+	EventQueued           EventType = "queued"
+	EventPreflightWarning EventType = "preflight_warning"
+	EventStarted          EventType = "started"
+	EventQueueUpdate      EventType = "queue_update"
+	EventSlotCompleted    EventType = "slot_completed"
+	EventSlotFailed       EventType = "slot_node_failed"
+	EventSlotDuplicate    EventType = "slot_duplicate"
+	EventSlotConflict     EventType = "slot_conflict"
+	EventOutOfBounds      EventType = "out_of_bounds"
+	EventBackendError     EventType = "backend_error"
+	EventFinalReceived    EventType = "final_received"
+	EventCancelled        EventType = "cancelled"
+	EventFinished         EventType = "finished"
 )
 
 // Event is a structured progress/lifecycle notification emitted to CLI stderr or future SSE streams.
 type Event struct {
-	Type                  EventType  `json:"type"`
-	Timestamp             time.Time  `json:"timestamp"`
-	TaskID                string     `json:"task_id"`
-	UnitID                string     `json:"unit_id"`
-	RemoteTaskID          string     `json:"remote_task_id,omitempty"`
-	Status                Status     `json:"status,omitempty"`
-	SlotIndex             *int       `json:"slot_index,omitempty"`
-	InputName             string     `json:"input_name,omitempty"`
-	SlotStatus            SlotStatus `json:"slot_status,omitempty"`
-	CompletedCount        int        `json:"completed_count"`
-	TotalNodes            int        `json:"total_nodes"`
-	Queuing               int        `json:"queuing,omitempty"`
-	RemoteCancelConfirmed bool       `json:"remote_cancel_confirmed,omitempty"`
-	Message               string     `json:"message,omitempty"`
+	Type                  EventType                   `json:"type"`
+	Timestamp             time.Time                   `json:"timestamp"`
+	TaskID                string                      `json:"task_id"`
+	UnitID                string                      `json:"unit_id"`
+	RemoteTaskID          string                      `json:"remote_task_id,omitempty"`
+	Status                Status                      `json:"status,omitempty"`
+	SlotIndex             *int                        `json:"slot_index,omitempty"`
+	InputName             string                      `json:"input_name,omitempty"`
+	SlotStatus            SlotStatus                  `json:"slot_status,omitempty"`
+	CompletedCount        int                         `json:"completed_count"`
+	TotalNodes            int                         `json:"total_nodes"`
+	Queuing               int                         `json:"queuing,omitempty"`
+	RemoteCancelConfirmed bool                        `json:"remote_cancel_confirmed,omitempty"`
+	Warning               *miaospeed.PreflightWarning `json:"warning,omitempty"`
+	Message               string                      `json:"message,omitempty"`
 }
 
 // EventHandler receives real-time task events synchronously during execution.
@@ -117,6 +119,8 @@ type Stats struct {
 	OutOfBoundsFrames     int `json:"out_of_bounds_frames"`
 	QueuingFrames         int `json:"queuing_frames"`
 	LastQueuingCount      int `json:"last_queuing_count"`
+	FinalResultRecords    int `json:"final_result_records"`
+	MissingFinalRecords   int `json:"missing_final_records"`
 	UnmatchedFinalRecords int `json:"unmatched_final_records"`
 	FinalReconciledSlots  int `json:"final_reconciled_slots"`
 	MatrixDecodeErrors    int `json:"matrix_decode_errors"`
@@ -149,6 +153,7 @@ type Report struct {
 	Status                Status                    `json:"status"`
 	FinalFrameReceived    bool                      `json:"final_frame_received"`
 	FinalFrameMissing     bool                      `json:"final_frame_missing"`
+	FinalFrameIncomplete  bool                      `json:"final_frame_incomplete"`
 	RemoteCancelConfirmed bool                      `json:"remote_cancel_confirmed"`
 	FirstRealNodeReceived bool                      `json:"first_real_node_received"`
 	DialDurationMs        int64                     `json:"dial_duration_ms,omitempty"`

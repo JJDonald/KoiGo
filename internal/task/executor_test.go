@@ -496,3 +496,138 @@ func TestExecutorIntegrationDownloadSpeedDisconnectAndCancel(t *testing.T) {
 		}
 	})
 }
+
+func TestMergerBidirectionalFinalFrameCompleteness(t *testing.T) {
+	nodes := []miaospeed.RequestNode{
+		{Name: "Node-A", Payload: "name: Node-A\n"},
+		{Name: "Node-B", Payload: "name: Node-B\n"},
+	}
+	recA := rttRecord("Node-A", 20, 40)
+	recB := rttRecord("Node-B", 35, 60)
+	recX := rttRecord("Node-B", 99, 150)
+
+	t.Run("final Result missing one record [A] marks partial and FinalFrameIncomplete while retaining A and B", func(t *testing.T) {
+		m := NewMerger("t-short", "u1", nodes, nil)
+		m.ApplyFrame(miaospeed.ParsedFrame{Kind: miaospeed.FrameNodeProgress, ProgressIndex: 0, Record: &recA}, time.Now())
+		m.ApplyFrame(miaospeed.ParsedFrame{Kind: miaospeed.FrameNodeProgress, ProgressIndex: 1, Record: &recB}, time.Now())
+		m.ApplyFrame(miaospeed.ParsedFrame{Kind: miaospeed.FrameResult, FinalResults: []miaospeed.SlaveEntrySlot{recA}}, time.Now())
+
+		rep := m.Finalize(time.Now())
+		if rep.Status != StatusPartial {
+			t.Fatalf("Status = %s, want partial", rep.Status)
+		}
+		if !rep.FinalFrameReceived || rep.FinalFrameMissing || !rep.FinalFrameIncomplete {
+			t.Fatalf("flags mismatch: received=%v missing=%v incomplete=%v", rep.FinalFrameReceived, rep.FinalFrameMissing, rep.FinalFrameIncomplete)
+		}
+		if rep.Stats.CompletedSlots != 2 || rep.Stats.MissingSlots != 0 || rep.Stats.FinalResultRecords != 1 || rep.Stats.MissingFinalRecords != 1 || rep.Stats.UnmatchedFinalRecords != 0 {
+			t.Fatalf("unexpected stats: %+v", rep.Stats)
+		}
+	})
+
+	t.Run("final Result empty [] marks partial with MissingFinalRecords=2 while retaining A and B", func(t *testing.T) {
+		m := NewMerger("t-empty-final", "u1", nodes, nil)
+		m.ApplyFrame(miaospeed.ParsedFrame{Kind: miaospeed.FrameNodeProgress, ProgressIndex: 0, Record: &recA}, time.Now())
+		m.ApplyFrame(miaospeed.ParsedFrame{Kind: miaospeed.FrameNodeProgress, ProgressIndex: 1, Record: &recB}, time.Now())
+		m.ApplyFrame(miaospeed.ParsedFrame{Kind: miaospeed.FrameResult, FinalResults: []miaospeed.SlaveEntrySlot{}}, time.Now())
+
+		rep := m.Finalize(time.Now())
+		if rep.Status != StatusPartial || !rep.FinalFrameIncomplete || rep.FinalFrameMissing {
+			t.Fatalf("unexpected report: status=%s incomplete=%v missing=%v", rep.Status, rep.FinalFrameIncomplete, rep.FinalFrameMissing)
+		}
+		if rep.Stats.CompletedSlots != 2 || rep.Stats.MissingFinalRecords != 2 {
+			t.Fatalf("unexpected stats: %+v", rep.Stats)
+		}
+	})
+
+	t.Run("final Result mismatched content [A, X] reports both MissingFinalRecords=1 and UnmatchedFinalRecords=1", func(t *testing.T) {
+		m := NewMerger("t-mismatch-final", "u1", nodes, nil)
+		m.ApplyFrame(miaospeed.ParsedFrame{Kind: miaospeed.FrameNodeProgress, ProgressIndex: 0, Record: &recA}, time.Now())
+		m.ApplyFrame(miaospeed.ParsedFrame{Kind: miaospeed.FrameNodeProgress, ProgressIndex: 1, Record: &recB}, time.Now())
+		m.ApplyFrame(miaospeed.ParsedFrame{Kind: miaospeed.FrameResult, FinalResults: []miaospeed.SlaveEntrySlot{recA, recX}}, time.Now())
+
+		rep := m.Finalize(time.Now())
+		if rep.Status != StatusPartial || !rep.FinalFrameIncomplete {
+			t.Fatalf("expected partial+incomplete, got status=%s incomplete=%v", rep.Status, rep.FinalFrameIncomplete)
+		}
+		if rep.Stats.MissingFinalRecords != 1 || rep.Stats.UnmatchedFinalRecords != 1 {
+			t.Fatalf("expected missing=1 unmatched=1, got %+v", rep.Stats)
+		}
+	})
+}
+
+func TestExecutorEmitsPreflightWarningsBeforeDialAndSanitizesAuditURLs(t *testing.T) {
+	const token = "tok"
+	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+
+	var sequence []string
+	var seqMu sync.Mutex
+	addStep := func(s string) {
+		seqMu.Lock()
+		sequence = append(sequence, s)
+		seqMu.Unlock()
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		addStep("server_dialed")
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _, err = conn.ReadMessage()
+		if err != nil {
+			return
+		}
+		slot := rttRecord("N0", 20, 40)
+		_ = conn.WriteJSON(map[string]any{"ID": "r1", "Progress": map[string]any{"Index": 0, "Record": slot}})
+		_ = conn.WriteJSON(map[string]any{"ID": "r1", "Result": map[string]any{"Results": []miaospeed.SlaveEntrySlot{slot}}})
+	}))
+	defer srv.Close()
+
+	client, err := miaospeed.NewClient(miaospeed.EndpointConfig{
+		Address: "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws?token=WS_QUERY_SECRET",
+		Token:   token,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	exec := NewExecutor(MiaospeedClientAdapter{Client: client})
+	rep := exec.Execute(context.Background(), ExecuteInput{
+		TaskID: "warn-order",
+		Token:  token,
+		OnEvent: func(ev Event) {
+			if ev.Type == EventPreflightWarning || ev.Type == EventStarted {
+				addStep(string(ev.Type))
+			}
+		},
+		Request: miaospeed.Request{
+			Basics:  miaospeed.RequestBasics{Invoker: "1"},
+			Options: miaospeed.RequestOptions{Matrices: []miaospeed.MatrixEntry{{Type: miaospeed.MatrixAverageSpeed}}},
+			Configs: miaospeed.RequestConfigs{
+				DownloadURL:       "https://cdn.example.invalid/test.bin?sig=DL_SECRET_VAL#frag",
+				PingAddress:       "http://ping.example.invalid/204?key=PING_SECRET_VAL",
+				DownloadDuration:  45, // triggers Check() warning
+				DownloadThreading: 1,
+				ApiVersion:        miaospeed.APIV2,
+			},
+			Nodes: []miaospeed.RequestNode{{Name: "N0", Payload: "name: N0\n"}},
+		},
+	})
+
+	if rep.Status != StatusSucceeded {
+		t.Fatalf("unexpected status: %s err=%s", rep.Status, rep.TransportError)
+	}
+	if len(sequence) < 3 || sequence[0] != "preflight_warning" || sequence[1] != "started" || sequence[2] != "server_dialed" {
+		t.Fatalf("preflight warning must occur BEFORE started & server dial, got sequence=%v", sequence)
+	}
+	if rep.ConfigAudit.DownloadURL != "https://cdn.example.invalid/test.bin" {
+		t.Fatalf("ConfigAudit.DownloadURL leaked query/fragment: %q", rep.ConfigAudit.DownloadURL)
+	}
+	if rep.ConfigAudit.PingAddress != "http://ping.example.invalid/204" {
+		t.Fatalf("ConfigAudit.PingAddress leaked query: %q", rep.ConfigAudit.PingAddress)
+	}
+	if strings.Contains(rep.Endpoint, "WS_QUERY_SECRET") {
+		t.Fatalf("Report.Endpoint leaked query secret: %q", rep.Endpoint)
+	}
+}

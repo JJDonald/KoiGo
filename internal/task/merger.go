@@ -31,6 +31,7 @@ type Merger struct {
 	rawRecords []*miaospeed.SlaveEntrySlot // canonical raw record per slot for exact equality matching
 
 	finalFrameReceived    bool
+	finalFrameIncomplete  bool
 	firstRealNodeReceived bool
 	resultSummary         *miaospeed.RequestSummary
 	backendError          string
@@ -152,7 +153,8 @@ func (m *Merger) ApplyFrame(frame miaospeed.ParsedFrame, now time.Time) []Event 
 			RemoteTaskID:   m.remoteTaskID,
 			CompletedCount: m.stats.CompletedSlots,
 			TotalNodes:     m.stats.TotalNodes,
-			Message:        fmt.Sprintf("final_results=%d unmatched=%d", len(frame.FinalResults), m.stats.UnmatchedFinalRecords),
+			Message: fmt.Sprintf("final_results=%d missing_in_final=%d unmatched=%d",
+				len(frame.FinalResults), m.stats.MissingFinalRecords, m.stats.UnmatchedFinalRecords),
 		})
 		return events
 
@@ -273,9 +275,10 @@ func (m *Merger) applySlotRecord(idx int, rec miaospeed.SlaveEntrySlot, source S
 	}}
 }
 
-// reconcileFinalResults compares unordered Result.Results against already-received progress slots.
-// It NEVER assigns records by array index or duplicate display names.
+// reconcileFinalResults performs bidirectional reconciliation between unordered Result.Results
+// and received progress slots. It NEVER assigns records by array index or duplicate display names.
 func (m *Merger) reconcileFinalResults(finalResults []miaospeed.SlaveEntrySlot, now time.Time) []Event {
+	m.stats.FinalResultRecords = len(finalResults)
 	matchedSlot := make([]bool, len(m.slots))
 	matchedCount := 0
 	unmatched := make([]miaospeed.SlaveEntrySlot, 0)
@@ -305,6 +308,7 @@ func (m *Merger) reconcileFinalResults(finalResults []miaospeed.SlaveEntrySlot, 
 		}
 	}
 
+	var events []Event
 	// Only backfill when mathematically provable (1-to-1 unique residual after matching all N-1 other slots).
 	if m.opts.AllowSingleResidualBackfill &&
 		len(finalResults) == len(m.slots) &&
@@ -315,7 +319,23 @@ func (m *Merger) reconcileFinalResults(finalResults []miaospeed.SlaveEntrySlot, 
 		len(unmatched) == 1 {
 		idx := pendingIndices[0]
 		m.stats.FinalReconciledSlots++
-		return m.applySlotRecord(idx, unmatched[0], SlotSourceFinalReconciled, now)
+		events = m.applySlotRecord(idx, unmatched[0], SlotSourceFinalReconciled, now)
+		matchedSlot[idx] = true
+		matchedCount++
+		unmatched = nil
+		pendingIndices = nil
+	}
+
+	missingFromFinal := len(m.slots) - matchedCount
+	if missingFromFinal < 0 {
+		missingFromFinal = 0
+	}
+	if missingFromFinal > 0 {
+		m.stats.MissingFinalRecords += missingFromFinal
+		m.warnings = append(m.warnings, fmt.Sprintf(
+			"final Result frame is incomplete: missing %d of %d expected slot record(s) (received %d record(s) in Result.Results)",
+			missingFromFinal, len(m.slots), len(finalResults),
+		))
 	}
 
 	if len(unmatched) > 0 {
@@ -325,7 +345,12 @@ func (m *Merger) reconcileFinalResults(finalResults []miaospeed.SlaveEntrySlot, 
 			len(unmatched), len(pendingIndices),
 		))
 	}
-	return nil
+
+	if missingFromFinal > 0 || len(unmatched) > 0 || len(finalResults) != len(m.slots) {
+		m.finalFrameIncomplete = true
+	}
+
+	return events
 }
 
 // MarkCancelled records local user cancellation (remote stop is unconfirmed by forward protocol).
@@ -379,7 +404,7 @@ func (m *Merger) Finalize(finishedAt time.Time) Report {
 		} else {
 			status = StatusFailed
 		}
-	case stats.ConflictSlots > 0 || stats.MissingSlots > 0 || stats.NodeFailedSlots > 0 || stats.UnmatchedFinalRecords > 0 || stats.OutOfBoundsFrames > 0:
+	case stats.ConflictSlots > 0 || stats.MissingSlots > 0 || stats.NodeFailedSlots > 0 || stats.UnmatchedFinalRecords > 0 || stats.MissingFinalRecords > 0 || m.finalFrameIncomplete || stats.OutOfBoundsFrames > 0:
 		if stats.CompletedSlots > 0 {
 			status = StatusPartial
 		} else {
@@ -413,6 +438,7 @@ func (m *Merger) Finalize(finishedAt time.Time) Report {
 		Status:                status,
 		FinalFrameReceived:    m.finalFrameReceived,
 		FinalFrameMissing:     finalFrameMissing,
+		FinalFrameIncomplete:  m.finalFrameIncomplete,
 		RemoteCancelConfirmed: false, // Forward Miaospeed protocol provides no per-task stop acknowledgement.
 		FirstRealNodeReceived: m.firstRealNodeReceived,
 		BackendError:          m.backendError,

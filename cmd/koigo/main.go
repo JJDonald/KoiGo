@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/signal"
 	"runtime"
@@ -98,7 +99,7 @@ type commonFlags struct {
 	hasThreads     bool
 	downloadURL    string
 	pingAddress    string
-	pingAverage    uint
+	pingAverage    uint64
 	hasPingAverage bool
 	taskRetry      uint
 	hasTaskRetry   bool
@@ -124,7 +125,7 @@ func bindCommonFlags(fs *flag.FlagSet, f *commonFlags, includeRuntime bool) {
 	fs.UintVar(&f.threads, "threads", 0, "Override download threading count")
 	fs.StringVar(&f.downloadURL, "download-url", "", "Override download speed test URL")
 	fs.StringVar(&f.pingAddress, "ping-address", "", "Override HTTP ping URL")
-	fs.UintVar(&f.pingAverage, "ping-average-over", 0, "Override ping sample count")
+	fs.Uint64Var(&f.pingAverage, "ping-average-over", 0, "Override ping sample count (uint16: 0-65535)")
 	fs.UintVar(&f.taskRetry, "task-retry", 0, "Override backend task retry count")
 	fs.UintVar(&f.taskTimeoutMs, "task-timeout-ms", 0, "Override backend per-node TaskTimeout in milliseconds")
 	fs.BoolVar(&f.pretty, "pretty", true, "Pretty-print JSON output on stdout")
@@ -229,11 +230,17 @@ func buildRequestFromConfig(cfg *config.ResolvedConfig, nodes []miaospeed.Reques
 		threads = f.threads
 	}
 
-	pingAvg := d.PingAverageOver
+	if d.PingAverageOver < 0 || d.PingAverageOver > math.MaxUint16 {
+		return miaospeed.Request{}, fmt.Errorf("defaults.ping_average_over (%d) out of valid uint16 range [0, %d]", d.PingAverageOver, math.MaxUint16)
+	}
+	pingAvg := uint16(d.PingAverageOver)
 	if pingAvg == 0 {
 		pingAvg = 1
 	}
 	if f.hasPingAverage {
+		if f.pingAverage > math.MaxUint16 {
+			return miaospeed.Request{}, fmt.Errorf("--ping-average-over %d overflows uint16 range [0, %d]", f.pingAverage, math.MaxUint16)
+		}
 		pingAvg = uint16(f.pingAverage)
 	}
 
@@ -360,7 +367,16 @@ func validateCommand(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "validate: %v\n", err)
 		return exitFailed
 	}
-	redactor := miaospeed.NewRedactorForEndpoint(cfg.Endpoint.Token, cfg.Endpoint.BuildToken, cfg.Endpoint.HTTPProxy)
+	redactor := miaospeed.NewRedactorForEndpoint(
+		cfg.Endpoint.Token,
+		cfg.Endpoint.BuildToken,
+		cfg.Endpoint.HTTPProxy,
+		cfg.Endpoint.Address,
+		cfg.Raw.Defaults.DownloadURL,
+		cfg.Raw.Defaults.PingAddress,
+		f.downloadURL,
+		f.pingAddress,
+	)
 
 	nodes, err := cfg.LoadNodes(f.nodesPath)
 	if err != nil {
@@ -394,6 +410,14 @@ func validateCommand(args []string, stdout, stderr io.Writer) int {
 		} else {
 			signingBytesLen = len(projBytes)
 		}
+	}
+
+	for i, e := range preflight.Errors {
+		preflight.Errors[i] = redactor.RedactString(e)
+	}
+	for i, w := range preflight.Warnings {
+		w.Note = redactor.RedactString(w.Note)
+		preflight.Warnings[i] = w
 	}
 
 	summary := cfg.PublicSummary()
@@ -446,7 +470,16 @@ func runCommand(ctx context.Context, args []string, stdout, stderr io.Writer) in
 		fmt.Fprintf(stderr, "run: %v\n", err)
 		return exitFailed
 	}
-	redactor := miaospeed.NewRedactorForEndpoint(cfg.Endpoint.Token, cfg.Endpoint.BuildToken, cfg.Endpoint.HTTPProxy)
+	redactor := miaospeed.NewRedactorForEndpoint(
+		cfg.Endpoint.Token,
+		cfg.Endpoint.BuildToken,
+		cfg.Endpoint.HTTPProxy,
+		cfg.Endpoint.Address,
+		cfg.Raw.Defaults.DownloadURL,
+		cfg.Raw.Defaults.PingAddress,
+		f.downloadURL,
+		f.pingAddress,
+	)
 
 	if err := applyTimeoutOverrides(cfg, &f); err != nil {
 		fmt.Fprintf(stderr, "run: %s\n", redactor.RedactString(err.Error()))
@@ -471,25 +504,30 @@ func runCommand(ctx context.Context, args []string, stdout, stderr io.Writer) in
 		return exitFailed
 	}
 
+	var extraWarns []miaospeed.PreflightWarning
+	if cfg.Endpoint.InsecureSkipVerify {
+		extraWarns = append(extraWarns, miaospeed.PreflightWarning{
+			Code:  "TLS_INSECURE_SKIP_VERIFY",
+			Field: "backend.insecure_skip_verify",
+			Note:  "TLS certificate verification is disabled; prefer setting backend.ca_cert_path for private CAs",
+		})
+	}
+
 	exec := task.NewExecutor(task.MiaospeedClientAdapter{Client: client})
 	report := exec.Execute(ctx, task.ExecuteInput{
-		TaskID:      req.Basics.ID,
-		BackendID:   cfg.Raw.Backend.ID,
-		BackendName: cfg.Raw.Backend.Name,
-		Token:       cfg.Endpoint.Token,
-		Request:     req,
-		Preflight:   cfg.Endpoint.Preflight,
-		RedactIPs:   !f.showFullIP,
+		TaskID:              req.Basics.ID,
+		BackendID:           cfg.Raw.Backend.ID,
+		BackendName:         cfg.Raw.Backend.Name,
+		Token:               cfg.Endpoint.Token,
+		Request:             req,
+		Preflight:           cfg.Endpoint.Preflight,
+		ExtraPreflightWarns: extraWarns,
+		RedactIPs:           !f.showFullIP,
 		OnEvent: func(ev task.Event) {
 			writeProgressEvent(stderr, progressMode, ev, redactor)
 		},
 	})
 
-	for _, w := range report.ConfigAudit.Warnings {
-		if progressMode == "text" {
-			fmt.Fprintf(stderr, "[warn] %s (%s): %s\n", w.Code, w.Field, redactor.RedactString(w.Note))
-		}
-	}
 	if report.BackendError != "" && progressMode == "text" {
 		fmt.Fprintf(stderr, "[error] backend: %s\n", redactor.RedactString(report.BackendError))
 	}
@@ -497,16 +535,17 @@ func runCommand(ctx context.Context, args []string, stdout, stderr io.Writer) in
 		fmt.Fprintf(stderr, "[error] transport: %s\n", redactor.RedactString(report.TransportError))
 	}
 
+	// Never run global string replacement over marshaled JSON; sensitive fields are sanitized before marshaling.
 	jsonBytes, err := config.MarshalJSONString(report, f.pretty)
 	if err != nil {
 		fmt.Fprintf(stderr, "run: encode JSON report: %v\n", err)
 		return exitFailed
 	}
-	fmt.Fprintln(stdout, redactor.RedactString(string(jsonBytes)))
+	fmt.Fprintln(stdout, string(jsonBytes))
 
 	switch report.Status {
 	case task.StatusSucceeded:
-		if report.FinalFrameMissing {
+		if report.FinalFrameMissing || report.FinalFrameIncomplete {
 			return exitPartial
 		}
 		return exitOK
@@ -523,8 +562,15 @@ func writeProgressEvent(w io.Writer, mode string, ev task.Event, redactor *miaos
 	if mode == "none" {
 		return
 	}
-	if redactor != nil && ev.Message != "" {
-		ev.Message = redactor.RedactString(ev.Message)
+	if redactor != nil {
+		if ev.Message != "" {
+			ev.Message = redactor.RedactString(ev.Message)
+		}
+		if ev.Warning != nil {
+			wCopy := *ev.Warning
+			wCopy.Note = redactor.RedactString(wCopy.Note)
+			ev.Warning = &wCopy
+		}
 	}
 	if mode == "jsonl" {
 		b, _ := json.Marshal(ev)
@@ -536,6 +582,16 @@ func writeProgressEvent(w io.Writer, mode string, ev task.Event, redactor *miaos
 	switch ev.Type {
 	case task.EventQueued:
 		fmt.Fprintf(w, "[queued] task=%s nodes=%d\n", ev.TaskID, ev.TotalNodes)
+	case task.EventPreflightWarning:
+		if ev.Warning != nil {
+			if ev.Warning.RequestedValue != nil {
+				fmt.Fprintf(w, "[warn] %s (%s requested=%v): %s\n", ev.Warning.Code, ev.Warning.Field, ev.Warning.RequestedValue, ev.Warning.Note)
+			} else {
+				fmt.Fprintf(w, "[warn] %s (%s): %s\n", ev.Warning.Code, ev.Warning.Field, ev.Warning.Note)
+			}
+		} else {
+			fmt.Fprintf(w, "[warn] %s\n", ev.Message)
+		}
 	case task.EventStarted:
 		fmt.Fprintf(w, "[running] task=%s submitting %d node(s)\n", ev.TaskID, ev.TotalNodes)
 	case task.EventQueueUpdate:

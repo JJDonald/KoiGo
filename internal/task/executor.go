@@ -42,16 +42,17 @@ func (a MiaospeedClientAdapter) Redactor() *miaospeed.Redactor {
 
 // ExecuteInput defines all parameters for running one single-backend task execution unit.
 type ExecuteInput struct {
-	TaskID        string
-	UnitID        string
-	BackendID     string
-	BackendName   string
-	Token         string
-	Request       miaospeed.Request
-	Preflight     miaospeed.PreflightPolicy
-	MergerOptions *MergerOptions
-	OnEvent       EventHandler
-	RedactIPs     bool
+	TaskID              string
+	UnitID              string
+	BackendID           string
+	BackendName         string
+	Token               string
+	Request             miaospeed.Request
+	Preflight           miaospeed.PreflightPolicy
+	ExtraPreflightWarns []miaospeed.PreflightWarning
+	MergerOptions       *MergerOptions
+	OnEvent             EventHandler
+	RedactIPs           bool
 }
 
 // Executor executes single-backend tasks with strict event merging and zero auto-resubmission.
@@ -108,7 +109,7 @@ func (e *Executor) Execute(ctx context.Context, in ExecuteInput) Report {
 		TotalNodes: len(req.Nodes),
 	})
 
-	audit := buildConfigAudit(req, nil)
+	audit := buildConfigAudit(req, nil, e.client)
 	finalizeWithMeta := func(dialDur time.Duration) Report {
 		rep := merger.Finalize(time.Now().UTC())
 		rep.BackendID = in.BackendID
@@ -118,6 +119,12 @@ func (e *Executor) Execute(ctx context.Context, in ExecuteInput) Report {
 		}
 		rep.DialDurationMs = dialDur.Milliseconds()
 		rep.ConfigAudit = audit
+		// Field-level redaction on free-text error/warning messages only (never on marshaled JSON).
+		rep.BackendError = redactIfPossible(e.client, rep.BackendError)
+		rep.TransportError = redactIfPossible(e.client, rep.TransportError)
+		for i, w := range rep.Warnings {
+			rep.Warnings[i] = redactIfPossible(e.client, w)
+		}
 		if in.RedactIPs {
 			rep = rep.RedactedCopy()
 		}
@@ -161,14 +168,30 @@ func (e *Executor) Execute(ctx context.Context, in ExecuteInput) Report {
 	}
 
 	preflight := miaospeed.ValidateRequest(req, in.Token, in.Preflight)
-	audit = buildConfigAudit(req, preflight.Warnings)
+	allWarnings := make([]miaospeed.PreflightWarning, 0, len(in.ExtraPreflightWarns)+len(preflight.Warnings))
+	allWarnings = append(allWarnings, in.ExtraPreflightWarns...)
+	allWarnings = append(allWarnings, preflight.Warnings...)
+	audit = buildConfigAudit(req, allWarnings, e.client)
 	if !preflight.OK() {
-		errMsg := preflight.Err().Error()
-		if e.client != nil && e.client.Redactor() != nil {
-			errMsg = e.client.Redactor().RedactString(errMsg)
-		}
+		errMsg := redactIfPossible(e.client, preflight.Err().Error())
 		merger.SetTransportError(errMsg)
 		return finalizeWithMeta(0)
+	}
+
+	// Emit preflight boundary warnings BEFORE dialing/submitting so callers see budget/fallback impact upfront.
+	for i := range audit.Warnings {
+		w := audit.Warnings[i]
+		wCopy := w
+		emit(Event{
+			Type:       EventPreflightWarning,
+			Timestamp:  time.Now().UTC(),
+			TaskID:     taskID,
+			UnitID:     unitID,
+			Status:     StatusQueued,
+			TotalNodes: len(req.Nodes),
+			Warning:    &wCopy,
+			Message:    fmt.Sprintf("%s (%s): %s", w.Code, w.Field, w.Note),
+		})
 	}
 
 	emit(Event{
@@ -245,20 +268,25 @@ func redactIfPossible(c Client, s string) string {
 	return s
 }
 
-func buildConfigAudit(req miaospeed.Request, warnings []miaospeed.PreflightWarning) ConfigAudit {
+func buildConfigAudit(req miaospeed.Request, warnings []miaospeed.PreflightWarning, client Client) ConfigAudit {
 	matrices := make([]miaospeed.MatrixEntry, len(req.Options.Matrices))
 	copy(matrices, req.Options.Matrices)
+	safeWarnings := make([]miaospeed.PreflightWarning, len(warnings))
+	for i, w := range warnings {
+		w.Note = redactIfPossible(client, w.Note)
+		safeWarnings[i] = w
+	}
 	return ConfigAudit{
 		APIVersion:        req.Configs.ApiVersion,
 		Vendor:            req.Vendor,
 		Matrices:          matrices,
-		DownloadURL:       req.Configs.DownloadURL,
+		DownloadURL:       miaospeed.RedactURL(req.Configs.DownloadURL),
 		DownloadDuration:  req.Configs.DownloadDuration,
 		DownloadThreading: req.Configs.DownloadThreading,
-		PingAddress:       req.Configs.PingAddress,
+		PingAddress:       miaospeed.RedactURL(req.Configs.PingAddress),
 		PingAverageOver:   req.Configs.PingAverageOver,
 		TaskRetry:         req.Configs.TaskRetry,
 		TaskTimeoutMs:     req.Configs.TaskTimeout,
-		Warnings:          warnings,
+		Warnings:          safeWarnings,
 	}
 }

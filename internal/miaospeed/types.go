@@ -48,20 +48,20 @@ const (
 	MatrixInboundGeoIP  MatrixType = "GEOIP_INBOUND"
 	MatrixOutboundGeoIP MatrixType = "GEOIP_OUTBOUND"
 
-	MatrixScriptTest     MatrixType = "TEST_SCRIPT"
-	MatrixHTTPPing       MatrixType = "TEST_PING_CONN"
-	MatrixRTTPing        MatrixType = "TEST_PING_RTT"
-	MatrixMaxHTTPPing    MatrixType = "TEST_PING_MAX_CONN" // Unregistered in AirportR/miaospeed 4.8.0 (73799a5)
-	MatrixMaxRTTPing     MatrixType = "TEST_PING_MAX_RTT"
-	MatrixTotalHTTPPing  MatrixType = "TEST_PING_TOTAL_CONN"
-	MatrixTotalRTTPing   MatrixType = "TEST_PING_TOTAL_RTT"
-	MatrixSDRTT          MatrixType = "TEST_PING_SD_RTT"
-	MatrixSDHTTP         MatrixType = "TEST_PING_SD_CONN"
-	MatrixHTTPCode       MatrixType = "TEST_HTTP_CODE"
-	MatrixPacketLoss     MatrixType = "TEST_PING_PACKET_LOSS"
-	MatrixHijack         MatrixType = "TEST_HIJACK_DETECTION"
-	MatrixSleep          MatrixType = "DEBUG_SLEEP"
-	MatrixInvalid        MatrixType = "INVALID"
+	MatrixScriptTest    MatrixType = "TEST_SCRIPT"
+	MatrixHTTPPing      MatrixType = "TEST_PING_CONN"
+	MatrixRTTPing       MatrixType = "TEST_PING_RTT"
+	MatrixMaxHTTPPing   MatrixType = "TEST_PING_MAX_CONN" // Unregistered in AirportR/miaospeed 4.8.0 (73799a5)
+	MatrixMaxRTTPing    MatrixType = "TEST_PING_MAX_RTT"
+	MatrixTotalHTTPPing MatrixType = "TEST_PING_TOTAL_CONN"
+	MatrixTotalRTTPing  MatrixType = "TEST_PING_TOTAL_RTT"
+	MatrixSDRTT         MatrixType = "TEST_PING_SD_RTT"
+	MatrixSDHTTP        MatrixType = "TEST_PING_SD_CONN"
+	MatrixHTTPCode      MatrixType = "TEST_HTTP_CODE"
+	MatrixPacketLoss    MatrixType = "TEST_PING_PACKET_LOSS"
+	MatrixHijack        MatrixType = "TEST_HIJACK_DETECTION"
+	MatrixSleep         MatrixType = "DEBUG_SLEEP"
+	MatrixInvalid       MatrixType = "INVALID"
 )
 
 // IsKnown reports whether m is one of the 20 documented matrices, DEBUG_SLEEP, or INVALID.
@@ -301,11 +301,11 @@ type SlaveTask struct {
 
 // RequestSummary holds non-sensitive metadata extracted from an echoed Result.Request.
 type RequestSummary struct {
-	BasicsID   string     `json:"basics_id,omitempty"`
-	Slave      string     `json:"slave,omitempty"`
-	APIVersion APIVersion `json:"api_version"`
-	NodeCount  int        `json:"node_count"`
-	MatrixCount int       `json:"matrix_count"`
+	BasicsID    string     `json:"basics_id,omitempty"`
+	Slave       string     `json:"slave,omitempty"`
+	APIVersion  APIVersion `json:"api_version"`
+	NodeCount   int        `json:"node_count"`
+	MatrixCount int        `json:"matrix_count"`
 }
 
 // rawSlaveTask is used internally during JSON unmarshaling so we can inspect metadata

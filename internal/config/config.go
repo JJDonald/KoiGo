@@ -1,9 +1,11 @@
 package config
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,6 +14,8 @@ import (
 	"github.com/JJDonald/KoiGo/internal/miaospeed"
 	"gopkg.in/yaml.v3"
 )
+
+var utf8BOM = []byte{0xEF, 0xBB, 0xBF}
 
 // FileConfig is the local private configuration schema for KoiGo v0.1 CLI.
 // Secrets may be provided directly or via *_env references so config files can stay secret-free.
@@ -40,14 +44,14 @@ type BackendConfig struct {
 	HTTPProxy    string `yaml:"http_proxy" json:"http_proxy"`
 	HTTPProxyEnv string `yaml:"http_proxy_env" json:"http_proxy_env"`
 
-	APIVersion            *int `yaml:"api_version" json:"api_version"`
-	AllowLegacyV0         bool `yaml:"allow_legacy_v0" json:"allow_legacy_v0"`
-	OmitV1ApiVersionWire  bool `yaml:"omit_v1_api_version_on_wire" json:"omit_v1_api_version_on_wire"`
-	Invoker               string `yaml:"invoker" json:"invoker"`
-	Token                 string `yaml:"token" json:"token"`
-	TokenEnv              string `yaml:"token_env" json:"token_env"`
-	BuildToken            string `yaml:"build_token" json:"build_token"`
-	BuildTokenEnv         string `yaml:"build_token_env" json:"build_token_env"`
+	APIVersion           *int   `yaml:"api_version" json:"api_version"`
+	AllowLegacyV0        bool   `yaml:"allow_legacy_v0" json:"allow_legacy_v0"`
+	OmitV1ApiVersionWire bool   `yaml:"omit_v1_api_version_on_wire" json:"omit_v1_api_version_on_wire"`
+	Invoker              string `yaml:"invoker" json:"invoker"`
+	Token                string `yaml:"token" json:"token"`
+	TokenEnv             string `yaml:"token_env" json:"token_env"`
+	BuildToken           string `yaml:"build_token" json:"build_token"`
+	BuildTokenEnv        string `yaml:"build_token_env" json:"build_token_env"`
 
 	DialTimeout  string `yaml:"dial_timeout" json:"dial_timeout"`
 	WriteTimeout string `yaml:"write_timeout" json:"write_timeout"`
@@ -72,7 +76,7 @@ type DefaultsConfig struct {
 	DownloadURL       string         `yaml:"download_url" json:"download_url"`
 	DownloadDuration  int64          `yaml:"download_duration" json:"download_duration"`
 	DownloadThreading uint           `yaml:"download_threading" json:"download_threading"`
-	PingAverageOver   uint16         `yaml:"ping_average_over" json:"ping_average_over"`
+	PingAverageOver   int64          `yaml:"ping_average_over" json:"ping_average_over"`
 	PingAddress       string         `yaml:"ping_address" json:"ping_address"`
 	TaskRetry         uint           `yaml:"task_retry" json:"task_retry"`
 	DNSServers        []string       `yaml:"dns_servers" json:"dns_servers"`
@@ -128,15 +132,29 @@ func LoadFile(path string) (*ResolvedConfig, error) {
 
 // ParseConfig parses YAML/JSON config bytes and resolves relative cert/script paths against baseDir.
 func ParseConfig(data []byte, baseDir string) (*ResolvedConfig, error) {
+	data = bytes.TrimPrefix(data, utf8BOM)
 	var fc FileConfig
 	if err := yaml.Unmarshal(data, &fc); err != nil {
 		return nil, fmt.Errorf("parse config: %w", err)
 	}
 
 	b := fc.Backend
-	token := resolveSecret(b.Token, b.TokenEnv)
-	buildToken := resolveSecret(b.BuildToken, b.BuildTokenEnv)
-	proxyURL := resolveSecret(b.HTTPProxy, b.HTTPProxyEnv)
+	token, err := resolveConfigSecret("backend.token_env", b.Token, b.TokenEnv)
+	if err != nil {
+		return nil, err
+	}
+	buildToken, err := resolveConfigSecret("backend.build_token_env", b.BuildToken, b.BuildTokenEnv)
+	if err != nil {
+		return nil, err
+	}
+	proxyURL, err := resolveConfigSecret("backend.http_proxy_env", b.HTTPProxy, b.HTTPProxyEnv)
+	if err != nil {
+		return nil, err
+	}
+
+	if fc.Defaults.PingAverageOver < 0 || fc.Defaults.PingAverageOver > math.MaxUint16 {
+		return nil, fmt.Errorf("defaults.ping_average_over (%d) out of valid uint16 range [0, %d]", fc.Defaults.PingAverageOver, math.MaxUint16)
+	}
 
 	useTLS := true
 	if b.TLS != nil {
@@ -295,6 +313,7 @@ func LoadNodesFromFile(path string) ([]miaospeed.RequestNode, error) {
 //  2. YAML/JSON object containing `nodes: [{name, payload}]`, or
 //  3. YAML/JSON top-level array `[{name, payload}]` (or array of raw Clash proxy mappings).
 func ParseNodes(data []byte) ([]miaospeed.RequestNode, error) {
+	data = bytes.TrimPrefix(data, utf8BOM)
 	var root yaml.Node
 	if err := yaml.Unmarshal(data, &root); err != nil {
 		return nil, fmt.Errorf("parse nodes YAML/JSON: %w", err)
@@ -418,14 +437,19 @@ func findMappingValue(m *yaml.Node, key string) *yaml.Node {
 	return nil
 }
 
-func resolveSecret(inline, envKey string) string {
+func resolveConfigSecret(fieldName, inline, envKey string) (string, error) {
 	if inline != "" {
-		return inline
+		return inline, nil
 	}
-	if envKey != "" {
-		return os.Getenv(envKey)
+	envKey = strings.TrimSpace(envKey)
+	if envKey == "" {
+		return "", nil
 	}
-	return ""
+	val, ok := os.LookupEnv(envKey)
+	if !ok || strings.TrimSpace(val) == "" {
+		return "", fmt.Errorf("%s references environment variable %q which is unset or empty", fieldName, envKey)
+	}
+	return val, nil
 }
 
 func resolveRelativePath(baseDir, p string) string {
