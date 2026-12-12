@@ -35,6 +35,7 @@ const (
 	StatusUnsupported    ResolveStatus = "unsupported"
 	StatusNeedsSelection ResolveStatus = "needs_selection"
 	StatusCandidateReady ResolveStatus = "candidate_ready"
+	StatusReady          ResolveStatus = "ready"
 )
 
 // MissingItem constants in deterministic resolution order (Spec §2).
@@ -248,6 +249,25 @@ type PreviewQuota struct {
 	Conditions []string `json:"conditions,omitempty"`
 }
 
+// PreviewConversion summarizes the controlled external subconverter decision without echoing URLs.
+type PreviewConversion struct {
+	Action     string `json:"action"` // none | skipped_nocvt | skipped_has_target | converted | not_applicable
+	ReasonCode string `json:"reason_code,omitempty"`
+}
+
+// PreviewPreparedNodes summarizes the immutable M10 node snapshot after input-cap validation,
+// RE2 include/exclude filtering, and post-filter limit enforcement.
+// Raw node names containing unsafe markers/IPs/domains/URLs are replaced by store.SanitizeDisplayAlias.
+type PreviewPreparedNodes struct {
+	RawCount        int               `json:"raw_count"`
+	FilteredCount   int               `json:"filtered_count"`
+	InputHardLimit  int               `json:"input_hard_limit"`
+	PostFilterLimit int               `json:"post_filter_limit,omitempty"`
+	OriginalIndices []int             `json:"original_indices"`
+	DisplayAliases  []string          `json:"display_aliases"`
+	Conversion      PreviewConversion `json:"conversion"`
+}
+
 // PreviewTextReply summarizes a `text_only` command's static reply without echoing raw config text
 // (which might contain URLs or sensitive strings) into loggable sanitized PlanPreview JSON.
 // Business adapters retrieve the actual reply text via ResolvedPlan.TextReplyContent().
@@ -261,30 +281,33 @@ type PreviewTextReply struct {
 // raw static text bodies, unknown config values, regex patterns, node plaintexts, IPs, DNS server
 // addresses, credentials, or JS script source code.
 type PlanPreview struct {
-	SchemaVersion int               `json:"schema_version"`
-	Status        ResolveStatus     `json:"status"`
-	MissingItems  []string          `json:"missing_items"`
-	OwnerID       string            `json:"owner_id,omitempty"` // opaque internal "tg:<id>" ONLY
-	AuthRevision  int64             `json:"auth_revision,omitempty"`
-	CommandKind   CommandKind       `json:"command_kind"`
-	CommandRef    string            `json:"command_ref,omitempty"`
-	TemplateRef   string            `json:"template_ref,omitempty"`
-	Source        PreviewSource     `json:"source"`
-	Backends      PreviewBackends   `json:"backends"`
-	Checks        PreviewChecks     `json:"checks"`
-	Sort          PreviewSort       `json:"sort"`
-	Filters       PreviewFilters    `json:"filters"`
-	Parameters    PreviewParameters `json:"parameters"`
-	FullIP        PreviewFullIP     `json:"full_ip"`
-	Quota         PreviewQuota      `json:"quota"`
-	Capabilities  CapabilitySummary `json:"capabilities"`
-	Diagnostics   []Diagnostic      `json:"diagnostics"`
-	TextReply     *PreviewTextReply `json:"text_reply,omitempty"`
+	SchemaVersion int                   `json:"schema_version"`
+	Status        ResolveStatus         `json:"status"`
+	MissingItems  []string              `json:"missing_items"`
+	OwnerID       string                `json:"owner_id,omitempty"` // opaque internal "tg:<id>" ONLY
+	AuthRevision  int64                 `json:"auth_revision,omitempty"`
+	CommandKind   CommandKind           `json:"command_kind"`
+	CommandRef    string                `json:"command_ref,omitempty"`
+	TemplateRef   string                `json:"template_ref,omitempty"`
+	SnapshotRef   string                `json:"snapshot_ref,omitempty"` // opaque internal "snap_..." ONLY (never a credential)
+	Source        PreviewSource         `json:"source"`
+	PreparedNodes *PreviewPreparedNodes `json:"prepared_nodes,omitempty"`
+	Backends      PreviewBackends       `json:"backends"`
+	Checks        PreviewChecks         `json:"checks"`
+	Sort          PreviewSort           `json:"sort"`
+	Filters       PreviewFilters        `json:"filters"`
+	Parameters    PreviewParameters     `json:"parameters"`
+	FullIP        PreviewFullIP         `json:"full_ip"`
+	Quota         PreviewQuota          `json:"quota"`
+	Capabilities  CapabilitySummary     `json:"capabilities"`
+	Diagnostics   []Diagnostic          `json:"diagnostics"`
+	TextReply     *PreviewTextReply     `json:"text_reply,omitempty"`
 }
 
 // resolvedPrivateData holds sensitive execution-only fields strictly inside ResolvedPlan.
 // It is unexported and never reachable by JSON serialization.
 type resolvedPrivateData struct {
+	actor            access.VerifiedTelegramIdentity
 	rawText          string
 	rawCommand       string
 	hasTextReply     bool
@@ -306,6 +329,7 @@ type resolvedPrivateData struct {
 	ownerIdentityID  string
 	ownerNamespaceID string
 	authRevision     int64
+	cleared          bool
 }
 
 // ResolvedPlan is the in-process output of M09 Resolve combining a sanitized public projection
@@ -321,38 +345,35 @@ func (p *ResolvedPlan) MarshalJSON() ([]byte, error) {
 	return nil, errors.New("command: ResolvedPlan holds private execution data and cannot be JSON-serialized directly; call Preview()")
 }
 
-// Preview returns a deep-copied, strictly sanitized public summary safe for JSON serialization and display.
-func (p *ResolvedPlan) Preview() PlanPreview {
-	if p == nil {
-		return PlanPreview{
-			SchemaVersion: PreviewSchemaVersion,
-			Status:        StatusBlocked,
-			MissingItems:  []string{},
-			Diagnostics:   []Diagnostic{},
-		}
+func clonePlanPreview(src PlanPreview) PlanPreview {
+	cp := src
+	cp.MissingItems = append([]string{}, src.MissingItems...)
+	if src.PreparedNodes != nil {
+		pn := *src.PreparedNodes
+		pn.OriginalIndices = append([]int{}, src.PreparedNodes.OriginalIndices...)
+		pn.DisplayAliases = append([]string{}, src.PreparedNodes.DisplayAliases...)
+		cp.PreparedNodes = &pn
 	}
-	cp := p.preview
-	cp.MissingItems = append([]string{}, p.preview.MissingItems...)
-	cp.Backends.Selected = clonePreviewBackends(p.preview.Backends.Selected)
-	cp.Backends.Candidates = clonePreviewBackends(p.preview.Backends.Candidates)
-	cp.Checks.Items = append([]PreviewCheck{}, p.preview.Checks.Items...)
-	cp.Sort.CompatibleOptions = append([]string{}, p.preview.Sort.CompatibleOptions...)
-	cp.Parameters.Duration = cloneIntParamView(p.preview.Parameters.Duration)
-	cp.Parameters.Threads = cloneIntParamView(p.preview.Parameters.Threads)
-	cp.Parameters.Realtime = cloneBoolParamView(p.preview.Parameters.Realtime)
-	cp.Parameters.DisableSubCvt = cloneBoolParamView(p.preview.Parameters.DisableSubCvt)
-	cp.Parameters.DNSInject = cloneBoolParamView(p.preview.Parameters.DNSInject)
-	cp.Quota.NodeCount = cloneIntPtr(p.preview.Quota.NodeCount)
-	cp.Quota.NodeUnits = cloneIntPtr(p.preview.Quota.NodeUnits)
-	cp.Quota.WorkUnits = cloneInt64Ptr(p.preview.Quota.WorkUnits)
-	cp.Quota.Conditions = append([]string{}, p.preview.Quota.Conditions...)
-	cp.Capabilities.ParseReasons = append([]string{}, p.preview.Capabilities.ParseReasons...)
-	cp.Capabilities.PreviewReasons = append([]string{}, p.preview.Capabilities.PreviewReasons...)
-	cp.Capabilities.ExecuteReasons = append([]string{}, p.preview.Capabilities.ExecuteReasons...)
-	cp.Capabilities.RenderReasons = append([]string{}, p.preview.Capabilities.RenderReasons...)
-	cp.Diagnostics = append([]Diagnostic{}, p.preview.Diagnostics...)
-	if p.preview.TextReply != nil {
-		tr := *p.preview.TextReply
+	cp.Backends.Selected = clonePreviewBackends(src.Backends.Selected)
+	cp.Backends.Candidates = clonePreviewBackends(src.Backends.Candidates)
+	cp.Checks.Items = append([]PreviewCheck{}, src.Checks.Items...)
+	cp.Sort.CompatibleOptions = append([]string{}, src.Sort.CompatibleOptions...)
+	cp.Parameters.Duration = cloneIntParamView(src.Parameters.Duration)
+	cp.Parameters.Threads = cloneIntParamView(src.Parameters.Threads)
+	cp.Parameters.Realtime = cloneBoolParamView(src.Parameters.Realtime)
+	cp.Parameters.DisableSubCvt = cloneBoolParamView(src.Parameters.DisableSubCvt)
+	cp.Parameters.DNSInject = cloneBoolParamView(src.Parameters.DNSInject)
+	cp.Quota.NodeCount = cloneIntPtr(src.Quota.NodeCount)
+	cp.Quota.NodeUnits = cloneIntPtr(src.Quota.NodeUnits)
+	cp.Quota.WorkUnits = cloneInt64Ptr(src.Quota.WorkUnits)
+	cp.Quota.Conditions = append([]string{}, src.Quota.Conditions...)
+	cp.Capabilities.ParseReasons = append([]string{}, src.Capabilities.ParseReasons...)
+	cp.Capabilities.PreviewReasons = append([]string{}, src.Capabilities.PreviewReasons...)
+	cp.Capabilities.ExecuteReasons = append([]string{}, src.Capabilities.ExecuteReasons...)
+	cp.Capabilities.RenderReasons = append([]string{}, src.Capabilities.RenderReasons...)
+	cp.Diagnostics = append([]Diagnostic{}, src.Diagnostics...)
+	if src.TextReply != nil {
+		tr := *src.TextReply
 		cp.TextReply = &tr
 	}
 	if cp.MissingItems == nil {
@@ -368,6 +389,19 @@ func (p *ResolvedPlan) Preview() PlanPreview {
 		cp.Diagnostics = []Diagnostic{}
 	}
 	return cp
+}
+
+// Preview returns a deep-copied, strictly sanitized public summary safe for JSON serialization and display.
+func (p *ResolvedPlan) Preview() PlanPreview {
+	if p == nil {
+		return PlanPreview{
+			SchemaVersion: PreviewSchemaVersion,
+			Status:        StatusBlocked,
+			MissingItems:  []string{},
+			Diagnostics:   []Diagnostic{},
+		}
+	}
+	return clonePlanPreview(p.preview)
 }
 
 func clonePreviewBackends(in []PreviewBackend) []PreviewBackend {
@@ -455,5 +489,5 @@ func (p *ResolvedPlan) ClearSensitive() {
 	if p == nil {
 		return
 	}
-	p.private = resolvedPrivateData{}
+	p.private = resolvedPrivateData{cleared: true}
 }

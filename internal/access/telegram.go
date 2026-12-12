@@ -105,17 +105,20 @@ func FormatTelegramID(id int64) string {
 // TelegramPolicy defines the explicit admin-configured execution bounds and full-IP policy for
 // Telegram subjects. Unconfigured backends, modes, quotas, and exemptions default to DENY (never widened).
 type TelegramPolicy struct {
-	AllowedBackends       []string
-	AllowedModes          []string // "ping" and/or "speed"; empty denies task execution
-	MaxConcurrency        int
-	MaxQueueDepth         int
-	MaxNodesPerTask       int
-	DailyNodeUnitLimit    int
-	DailyWorkLimit        int
-	MaxDownloadDurationS  int64
-	MaxDownloadThreads    uint
-	AdminFullIPExempt     bool     // default false; must be explicitly opted in
-	AllowedFullIPCommands []string // explicit allowlist of raw commands (e.g. "topo", "analyze")
+	AllowedBackends            []string
+	AllowedModes               []string // "ping" and/or "speed"; empty denies task execution
+	MaxConcurrency             int
+	MaxQueueDepth              int
+	MaxNodesPerTask            int
+	DailyNodeUnitLimit         int
+	DailyWorkLimit             int
+	MaxDownloadDurationS       int64
+	MaxDownloadThreads         uint
+	AdminFullIPExempt          bool     // default false; must be explicitly opted in
+	AllowedFullIPCommands      []string // explicit allowlist of raw commands (e.g. "topo", "analyze")
+	AllowSubscriptionImport    bool     // default false; explicit opt-in for controlled HTTPS subscription import (M10)
+	AllowedSubscriptionSources []string // optional principal-level HTTPS host/prefix allowlist (M10)
+	AllowedSubStoreResources   []string // explicit allowlist of admin-approved Sub-Store resource aliases (M10)
 }
 
 // ResolvedTelegramSubject is the live, non-cached resolution of a verified Telegram actor.
@@ -176,13 +179,15 @@ type FullIPDecision struct {
 // TelegramAuthorizer performs strictly live (uncached) Telegram identity resolution,
 // owner-isolated private rule access, and independent full-IP authorization decisions (M07).
 type TelegramAuthorizer struct {
-	store             *store.Store
-	keys              *store.CryptoKeyRing
-	allowedBackends   map[string]struct{}
-	allowedModes      map[string]struct{}
-	allowedFullIPCmds map[string]struct{}
-	policy            TelegramPolicy
-	execPolicyReady   bool
+	store              *store.Store
+	keys               *store.CryptoKeyRing
+	allowedBackends    map[string]struct{}
+	allowedModes       map[string]struct{}
+	allowedFullIPCmds  map[string]struct{}
+	allowedSubSources  []string
+	allowedSubStoreRes map[string]struct{}
+	policy             TelegramPolicy
+	execPolicyReady    bool
 }
 
 // NewTelegramAuthorizer constructs an in-process Telegram authorization engine bound to an
@@ -222,6 +227,20 @@ func NewTelegramAuthorizer(st *store.Store, keys *store.CryptoKeyRing, policy Te
 		}
 	}
 
+	subSources := make([]string, 0, len(policy.AllowedSubscriptionSources))
+	for _, s := range policy.AllowedSubscriptionSources {
+		if s = strings.TrimSpace(s); s != "" {
+			subSources = append(subSources, s)
+		}
+	}
+
+	subStoreRes := make(map[string]struct{}, len(policy.AllowedSubStoreResources))
+	for _, r := range policy.AllowedSubStoreResources {
+		if r = strings.TrimSpace(r); r != "" {
+			subStoreRes[r] = struct{}{}
+		}
+	}
+
 	// Explicit execution policy requires non-empty backends, non-empty modes, and bounded concurrency/queue/quota.
 	ready := len(backends) > 0 &&
 		len(modes) > 0 &&
@@ -236,13 +255,15 @@ func NewTelegramAuthorizer(st *store.Store, keys *store.CryptoKeyRing, policy Te
 	}
 
 	return &TelegramAuthorizer{
-		store:             st,
-		keys:              keys,
-		allowedBackends:   backends,
-		allowedModes:      modes,
-		allowedFullIPCmds: fullIPCmds,
-		policy:            policy,
-		execPolicyReady:   ready,
+		store:              st,
+		keys:               keys,
+		allowedBackends:    backends,
+		allowedModes:       modes,
+		allowedFullIPCmds:  fullIPCmds,
+		allowedSubSources:  subSources,
+		allowedSubStoreRes: subStoreRes,
+		policy:             policy,
+		execPolicyReady:    ready,
 	}, nil
 }
 
@@ -262,18 +283,21 @@ func (a *TelegramAuthorizer) buildPrincipal(st store.TelegramGrantState) *Princi
 		role = "admin"
 	}
 	return &Principal{
-		ID:                   st.OwnerNamespaceID,
-		Name:                 st.IdentityID, // opaque internal ID, never raw UID or username
-		Role:                 role,
-		AllowedBackends:      cloneStringSet(a.allowedBackends),
-		AllowedModes:         cloneStringSet(a.allowedModes),
-		MaxConcurrency:       a.policy.MaxConcurrency,
-		MaxQueueDepth:        a.policy.MaxQueueDepth,
-		MaxNodesPerTask:      a.policy.MaxNodesPerTask,
-		DailyNodeUnitLimit:   a.policy.DailyNodeUnitLimit,
-		DailyWorkLimit:       a.policy.DailyWorkLimit,
-		MaxDownloadDurationS: a.policy.MaxDownloadDurationS,
-		MaxDownloadThreads:   a.policy.MaxDownloadThreads,
+		ID:                         st.OwnerNamespaceID,
+		Name:                       st.IdentityID, // opaque internal ID, never raw UID or username
+		Role:                       role,
+		AllowedBackends:            cloneStringSet(a.allowedBackends),
+		AllowedModes:               cloneStringSet(a.allowedModes),
+		MaxConcurrency:             a.policy.MaxConcurrency,
+		MaxQueueDepth:              a.policy.MaxQueueDepth,
+		MaxNodesPerTask:            a.policy.MaxNodesPerTask,
+		DailyNodeUnitLimit:         a.policy.DailyNodeUnitLimit,
+		DailyWorkLimit:             a.policy.DailyWorkLimit,
+		MaxDownloadDurationS:       a.policy.MaxDownloadDurationS,
+		MaxDownloadThreads:         a.policy.MaxDownloadThreads,
+		AllowSubscriptionImport:    a.policy.AllowSubscriptionImport,
+		AllowedSubscriptionSources: append([]string(nil), a.allowedSubSources...),
+		AllowedSubStoreResources:   cloneStringSet(a.allowedSubStoreRes),
 	}
 }
 

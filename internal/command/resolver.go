@@ -157,6 +157,7 @@ func (r *Resolver) Resolve(ctx context.Context, in ResolveInput) *ResolvedPlan {
 			Diagnostics: []Diagnostic{},
 		},
 		private: resolvedPrivateData{
+			actor:   in.Actor,
 			rawText: in.RawText,
 		},
 	}
