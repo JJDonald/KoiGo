@@ -4,6 +4,18 @@
 
 v0.2 基线 `242b5bd` 已通过独立离线验收及限定范围双后端延迟联调。Sub-Store 经过筛选转接，未验生产直连；运行取消不代表远端确认。此前开发说明保留作历史参考。
 
+## v0.3.1 开发进度（M01–M05 已完成离线实现，待 Astra 独立验收）
+
+> 离线单元测试、竞态检查与合成示例验证已完成，详见 [v0.3.1 使用说明与问题码表](v0.3.1-usage.md)；仅使用合成输入且严格只读离线，**不代表真实验收或生产迁移批准**，未提前进入 v0.3.2。
+
+|任务|已交付模块|状态与判据|
+|---|---|---|
+|[M01 (#14)](https://github.com/JJDonald/KoiGo/issues/14)|`internal/migrate`（`diag.go`、`yamlutil.go`、`koipy.go`、`check.go`）、`cmd/koigo/migrate.go`|离线完成：独立于原生 `internal/config` 与 `serve` 初始化；覆盖 16 个 Koipy 顶层段（`license` 忽略不迁移）；保留 absent/null/0/false/空列表、`slaveid` 单值与有序数组、动态语言键与引号 `yes`/`no`、别名冲突检测；未知扩展告警、未知权限/安全策略阻断；坏 YAML/重复键安全退出 1 且零原文泄露；只读目录零副产物；兼容 v0.1/v0.2 CLI。|
+|[M02 (#15)](https://github.com/JJDonald/KoiGo/issues/15)|`internal/migrate/m02_users_rules.go`|离线完成：无损 `int64` 大 UID 与负群号建模、admin/user 跨角色去重保权、邀请群不授一般权限、空 admin 不自动认主；规则精确匹配（精确重复阻断、大小写冲突警告不合并、四类归属隔离、跨主体同 URL 不合并）；`bot.commands` 仅按 `rule` 显式绑定（普通指令不升级）、带 URL 规则未经许可阻断、同名邀请按钮覆盖、`topo/analyze` 关联。|
+|[M03 (#16)](https://github.com/JJDonald/KoiGo/issues/16)|`internal/migrate/m03_backends_runtime.go`|离线完成：后端 ID 精确核对与共存计数、仅正向 API v1/v2 支持（反向 `msr-v1`/历史 `fulltclash`/v0/v3/未知形态分类阻断）、缺 `path` 默认 `/`、缺 `invoker` 仅判可派生不输出身份、空 `token` 阻断且 `buildtoken` 不可替代、TLS/CA/mTLS/代理策略分开报告、规则缺后端（含 `local`）标 `needs_selection`、`sequential`/`pipeline`/无门控差异、上下限层级、DNS/STUN/RE2、固定下载 URL 优先与 `DYNAMIC:ALL` 约束、上传能力不等于启用上传。|
+|[M04 (#17)](https://github.com/JJDonald/KoiGo/issues/17)|`internal/migrate/m04_scripts_resources.go`|离线完成：`gofunc` 预留项与 `gojajs` 文件/内联静态登记（不执行 JS、不把缺失路径当源码）、按 `rank` 稳定混排且 GEO 分离；`--resources` 根内只读存在性校验（拒绝 `..` 与符号链接逃逸、容器绝对路径待映射不访问宿主）；主题尺寸/颜色/隐私/语言键差异与显式关闭可辨；外部转换器、Sub-Store、age、WebAPI 门户与 HTTP 回调依赖边界登记（不探测网络）。|
+|[M05 (#18)](https://github.com/JJDonald/KoiGo/issues/18)|`internal/migrate/m05_preview.go`、`examples/koipy-check-{ok,blocked}.synthetic.yaml`、`docs/v0.3.1-usage.md`|离线完成：按命令序号输出脱敏静态预览（归属/源/后端选择/匿名检测顺序/参数来源/下载类别/DNS 条数/未决项/计额条件，选择未定不编造参数、节点数、流量与费用）；交付正常（exit 0）与含阻断（exit 2）两类合成示例、用法与完整问题码表、text/json/stderr 零敏感标记回归。|
+
 ## v0.2 历史交接
 
 - [分阶段任务与验收标准](v0.2-spec.md)：T10 → T03/T09 → T01 → T02 → T04 → T05/T06 → T07 → T08。按 T 编号和依赖推进，非 GitHub issue 序号。

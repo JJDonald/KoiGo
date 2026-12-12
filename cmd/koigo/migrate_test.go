@@ -102,4 +102,69 @@ func TestCLIMigrateCheckModesExitCodesAndSanitization(t *testing.T) {
 			t.Fatalf("unknown flag leaked into output")
 		}
 	})
+
+	t.Run("synthetic ok and blocked examples exit 0 and 2 deterministically in text and json", func(t *testing.T) {
+		okPath := filepath.Join("..", "..", "examples", "koipy-check-ok.synthetic.yaml")
+		blockedPath := filepath.Join("..", "..", "examples", "koipy-check-blocked.synthetic.yaml")
+
+		for _, tc := range []struct {
+			name     string
+			path     string
+			wantCode int
+			wantStat migrate.ReportStatus
+		}{
+			{"ok", okPath, migrate.ExitOK, migrate.StatusOK},
+			{"blocked", blockedPath, migrate.ExitBlocked, migrate.StatusBlocked},
+		} {
+			for _, format := range []string{"text", "json"} {
+				var out1, err1, out2, err2 bytes.Buffer
+				c1 := runMain(context.Background(), []string{"migrate", "check", "--config", tc.path, "--format", format}, &out1, &err1)
+				c2 := runMain(context.Background(), []string{"migrate", "check", "--config", tc.path, "--format", format}, &out2, &err2)
+				if c1 != tc.wantCode || c2 != tc.wantCode {
+					t.Fatalf("%s/%s exit codes = (%d, %d), want %d\nstdout=%s", tc.name, format, c1, c2, tc.wantCode, out1.String())
+				}
+				if err1.Len() != 0 || err2.Len() != 0 {
+					t.Fatalf("%s/%s expected empty stderr, got %q", tc.name, format, err1.String())
+				}
+				if out1.String() != out2.String() {
+					t.Fatalf("%s/%s output not deterministic", tc.name, format)
+				}
+				if format == "json" {
+					var rep migrate.Report
+					if err := json.Unmarshal(out1.Bytes(), &rep); err != nil {
+						t.Fatalf("%s/json invalid JSON: %v", tc.name, err)
+					}
+					if rep.Status != tc.wantStat || rep.SchemaVersion != 1 {
+						t.Fatalf("%s/json unexpected report header: status=%s schema=%d", tc.name, rep.Status, rep.SchemaVersion)
+					}
+				}
+			}
+		}
+	})
+
+	t.Run("malformed and duplicate-key YAML with secret markers leak zero secrets in text and json and stderr", func(t *testing.T) {
+		badYAML := filepath.Join(dir, "bad-SECRET_ERR_FILE_1.yaml")
+		if err := os.WriteFile(badYAML, []byte("admin:\n  - [SECRET_BAD_LINE_TOKEN_2\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		dupYAML := filepath.Join(dir, "dup-SECRET_ERR_FILE_3.yaml")
+		if err := os.WriteFile(dupYAML, []byte("SECRET_DUP_KEY_4: a\nSECRET_DUP_KEY_4: b\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		secrets := []string{"SECRET_ERR_FILE_1", "SECRET_BAD_LINE_TOKEN_2", "SECRET_ERR_FILE_3", "SECRET_DUP_KEY_4"}
+		for _, p := range []string{badYAML, dupYAML} {
+			for _, format := range []string{"text", "json"} {
+				var stdout, stderr bytes.Buffer
+				code := runMain(context.Background(), []string{"migrate", "check", "--config", p, "--format", format}, &stdout, &stderr)
+				if code != migrate.ExitError {
+					t.Fatalf("expected exit 1 for %s (%s), got %d", p, format, code)
+				}
+				for _, s := range secrets {
+					if strings.Contains(stdout.String(), s) || strings.Contains(stderr.String(), s) {
+						t.Fatalf("leaked error secret %q in %s mode", s, format)
+					}
+				}
+			}
+		}
+	})
 }

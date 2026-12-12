@@ -1,0 +1,92 @@
+# Pure synthetic Koipy-compatible config example with blockers (-> exit code 2).
+# Demonstrates tokenless backend, reverse msr-v1, DYNAMIC:ALL on API v2, unowned/revoked URL rules,
+# unapproved command->URL binding, missing rule/backend references, unknown security policy,
+# cpython script, empty webapi password, and unsafe callback failOpen.
+
+log-level: info
+
+admin:
+  - 10001
+
+user:
+  - 20001
+
+bot:
+  inviteGroup:
+    - -1005555555555
+  commands:
+    - name: bad_share
+      rule: priv_url_rule
+      enable: true
+    - name: missing_rule_cmd
+      rule: nonexistent_rule
+      enable: true
+    - name: missing_backend_cmd
+      rule: local_tpl
+      enable: true
+
+rules:
+  - name: priv_url_rule
+    url: "https://sub.example.invalid/synthetic-private-a"
+    owner: 20001
+    slaveid: "east-v2"
+  - name: unowned_url_rule
+    url: "https://sub.example.invalid/synthetic-unowned"
+  - name: revoked_url_rule
+    url: "https://sub.example.invalid/synthetic-revoked"
+    owner: -1005555555555
+  - name: local_tpl
+    slaveid: "local"
+    runtime:
+      downloadURL: "DYNAMIC:ALL"
+
+runtime:
+  duration: 12
+  speedThreads: 3
+  userMaxDuration: 10
+  adminMaxDuration: 15
+  speedFiles:
+    - "https://dl.example.invalid/sample.bin"
+
+slaveConfig:
+  dispatchMode: sequential
+  slaves:
+    - id: "east-v2"
+      address: "wss://east.example.invalid:443"
+      apiVersion: 2
+      token: "synthetic-only-east-token"
+      option:
+        downloadURL: "DYNAMIC:ALL"
+    - id: "missing-token-slave"
+      address: "ws://west.example.invalid:8765"
+      apiVersion: 1
+      token: ""
+      buildtoken: "synthetic-only-buildtoken-cannot-substitute"
+    - id: "reverse-slave"
+      type: "msr-v1"
+      address: "wss://rev.example.invalid:443"
+      token: "synthetic-only-rev-token"
+
+scriptConfig:
+  scripts:
+    - name: "legacy_py"
+      type: cpython
+      path: "scripts/legacy.py"
+    - name: "escape_script"
+      type: gojajs
+      path: "../outside/escape.js"
+
+webapi:
+  enable: true
+  host: "0.0.0.0"
+  port: 8080
+  password: ""
+  allowOrigins:
+    - "*"
+
+callbacks:
+  enable: true
+  onMessage: "https://cb.example.invalid/hook"
+  failOpen: true
+
+unknown_auth_policy: "synthetic-uninterpretable-security-field"

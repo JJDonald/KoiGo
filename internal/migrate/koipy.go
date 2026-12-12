@@ -1597,47 +1597,49 @@ func parseImageSection(n *yaml.Node, col *Collector, unknowns *[]UnknownEntry) I
 	if r := LookupAliased(n, "image", "theme", "color", []string{"colors"}, false, col); r.Found {
 		cm := DerefAlias(r.ValNode)
 		if !IsNullNode(cm) && cm.Kind == yaml.MappingNode {
-			// Check nested end_color/end-color and start_color/start-color aliases inside image.color.
-			if er := LookupAliased(cm, "image.color", "theme", "end_color", []string{"end-color", "endColor"}, false, col); er.Found {
-				sf := ReadStringField(er.ValNode, "theme", "image.color.end_color", col)
-				cfg.ColorEntries = append(cfg.ColorEntries, ColorEntry{Path: "image.color.end_color", Value: sf})
-			}
-			if sr := LookupAliased(cm, "image.color", "theme", "start_color", []string{"start-color", "startColor"}, false, col); sr.Found {
-				sf := ReadStringField(sr.ValNode, "theme", "image.color.start_color", col)
-				cfg.ColorEntries = append(cfg.ColorEntries, ColorEntry{Path: "image.color.start_color", Value: sf})
-			}
-			for _, e := range MappingEntries(cm) {
-				if e.Key == nil {
-					continue
-				}
-				k := e.Key.Value
-				if k == "end_color" || k == "end-color" || k == "endColor" || k == "start_color" || k == "start-color" || k == "startColor" {
-					continue
-				}
-				v := DerefAlias(e.Val)
-				if v != nil && v.Kind == yaml.ScalarNode && !IsNullNode(v) {
-					sf := ReadStringField(v, "theme", fmt.Sprintf("image.color[%d]", e.Index), col)
-					cfg.ColorEntries = append(cfg.ColorEntries, ColorEntry{Path: fmt.Sprintf("image.color[%d]", e.Index), Value: sf})
-				}
-			}
+			parseImageColorMapping(cm, "image.color", 0, &cfg.ColorEntries, col)
 		}
 	}
 	if _, th, ok := FindMapValue(n, "theme"); ok {
 		th = DerefAlias(th)
 		if !IsNullNode(th) && th.Kind == yaml.MappingNode {
-			if er := LookupAliased(th, "image.theme", "theme", "end_color", []string{"end-color", "endColor"}, false, col); er.Found {
-				sf := ReadStringField(er.ValNode, "theme", "image.theme.end_color", col)
-				cfg.ColorEntries = append(cfg.ColorEntries, ColorEntry{Path: "image.theme.end_color", Value: sf})
-			}
-			if sr := LookupAliased(th, "image.theme", "theme", "start_color", []string{"start-color", "startColor"}, false, col); sr.Found {
-				sf := ReadStringField(sr.ValNode, "theme", "image.theme.start_color", col)
-				cfg.ColorEntries = append(cfg.ColorEntries, ColorEntry{Path: "image.theme.start_color", Value: sf})
-			}
+			parseImageColorMapping(th, "image.theme", 0, &cfg.ColorEntries, col)
 		}
 	}
 
 	*unknowns = append(*unknowns, CollectUnknownFields(n, "image", "theme", known, col)...)
 	return cfg
+}
+
+func parseImageColorMapping(m *yaml.Node, basePath string, depth int, out *[]ColorEntry, col *Collector) {
+	if m == nil || m.Kind != yaml.MappingNode || depth > 4 {
+		return
+	}
+	if er := LookupAliased(m, basePath, "theme", "end_color", []string{"end-color", "endColor"}, false, col); er.Found {
+		sf := ReadStringField(er.ValNode, "theme", basePath+".end_color", col)
+		*out = append(*out, ColorEntry{Path: basePath + ".end_color", Value: sf})
+	}
+	if sr := LookupAliased(m, basePath, "theme", "start_color", []string{"start-color", "startColor"}, false, col); sr.Found {
+		sf := ReadStringField(sr.ValNode, "theme", basePath+".start_color", col)
+		*out = append(*out, ColorEntry{Path: basePath + ".start_color", Value: sf})
+	}
+	for _, e := range MappingEntries(m) {
+		if e.Key == nil {
+			continue
+		}
+		k := e.Key.Value
+		if k == "end_color" || k == "end-color" || k == "endColor" || k == "start_color" || k == "start-color" || k == "startColor" {
+			continue
+		}
+		v := DerefAlias(e.Val)
+		entryPath := fmt.Sprintf("%s[%d]", basePath, e.Index)
+		if v != nil && v.Kind == yaml.MappingNode {
+			parseImageColorMapping(v, entryPath, depth+1, out, col)
+		} else if v != nil && v.Kind == yaml.ScalarNode && !IsNullNode(v) {
+			sf := ReadStringField(v, "theme", entryPath, col)
+			*out = append(*out, ColorEntry{Path: entryPath, Value: sf})
+		}
+	}
 }
 
 func parseTranslationSection(n *yaml.Node, col *Collector, unknowns *[]UnknownEntry) TranslationConfig {

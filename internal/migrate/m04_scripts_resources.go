@@ -179,23 +179,53 @@ func (rc *resourceChecker) checkPath(raw string) ResourceStatus {
 			return ResourceMissing
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
-			linkTarget, readErr := os.Readlink(next)
-			if readErr != nil {
+			// Follow symlink chain manually up to 16 hops so even chained dangling symlinks
+			// escaping realRoot are caught as symlink escapes rather than mere missing files.
+			targetPath := next
+			escaped := false
+			danglingMissing := false
+			for hop := 0; hop < 16; hop++ {
+				linkTarget, readErr := os.Readlink(targetPath)
+				if readErr != nil {
+					escaped = true
+					break
+				}
+				var hopResolved string
+				if isAnyAbsolutePath(linkTarget) {
+					hopResolved = filepath.Clean(linkTarget)
+				} else {
+					hopResolved = filepath.Clean(filepath.Join(filepath.Dir(targetPath), linkTarget))
+				}
+				if !isWithinRoot(rc.realRoot, hopResolved) {
+					escaped = true
+					break
+				}
+				stHop, lstatErr := os.Lstat(hopResolved)
+				if lstatErr != nil {
+					if os.IsNotExist(lstatErr) {
+						danglingMissing = true
+						break
+					}
+					escaped = true
+					break
+				}
+				if stHop.Mode()&os.ModeSymlink == 0 {
+					targetPath = hopResolved
+					break
+				}
+				targetPath = hopResolved
+				if hop == 15 {
+					escaped = true
+				}
+			}
+			if escaped {
 				return ResourceSymlinkEscape
 			}
-			// If symlink points to an absolute target outside realRoot, reject immediately even if dangling.
-			var lexicalResolved string
-			if isAnyAbsolutePath(linkTarget) {
-				lexicalResolved = filepath.Clean(linkTarget)
-			} else {
-				lexicalResolved = filepath.Clean(filepath.Join(curr, linkTarget))
+			if danglingMissing {
+				return ResourceMissing
 			}
-			if !isWithinRoot(rc.realRoot, lexicalResolved) {
-				return ResourceSymlinkEscape
-			}
-			resolved, evalErr := filepath.EvalSymlinks(next)
+			resolved, evalErr := filepath.EvalSymlinks(targetPath)
 			if evalErr != nil {
-				// Dangling symlink whose target was already checked above; still verify if missing vs escape.
 				if os.IsNotExist(evalErr) {
 					return ResourceMissing
 				}

@@ -88,8 +88,3 @@ func updateSectionDispositions(sections []SectionSummary, col *Collector) []Sect
 	}
 	return out
 }
-
-// Placeholder analysis hook populated in M05.
-func buildM05Previews(doc *KoipyDoc, m02 *m02Result, m03 *m03Result, m04 *m04Result, counts *Counts, col *Collector) []CommandPreview {
-	return []CommandPreview{}
-}

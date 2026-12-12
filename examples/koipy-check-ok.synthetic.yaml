@@ -1,0 +1,138 @@
+# Pure synthetic Koipy-compatible config example (OK baseline -> exit code 0).
+# Uses RFC 2606 `.example.invalid` domains, RFC 5737 TEST-NET IPs, and fictional IDs/tokens only.
+# Passing `koigo migrate check` with exit code 0 is NOT production migration approval.
+
+log-level: info
+
+admin:
+  - 9007199254740992
+  - "@synth_admin"
+
+user:
+  - 9007199254740993
+  - -1001234567890
+
+bot:
+  strictMode: true
+  inviteGroup:
+    - -1009876543210
+  commands:
+    - name: latency
+      title: "Latency Template"
+      rule: probe
+      enable: true
+      pin: true
+      attachToInvite: false
+    - name: speed_pair
+      title: "Dual Backend Template"
+      rule: dual_tpl
+      enable: true
+      attachToInvite: true
+    - name: help_note
+      title: "Help Notice"
+      text: "Synthetic static notice"
+      enable: true
+    - name: topo
+      enable: true
+    - name: analyze
+      enable: true
+
+rules:
+  - name: probe
+    slaveid: "east-v2"
+    script:
+      - rtt
+      - http
+      - nf_check
+  - name: Probe
+    url: "https://sub.example.invalid/synthetic-private-only"
+    owner: 9007199254740993
+    slaveid: "east-v2"
+  - name: dual_tpl
+    slaveid:
+      - "west-v1-fixed"
+      - "east-v2"
+    runtime:
+      duration: 8
+      speedThreads: 2
+
+runtime:
+  duration: 10
+  speedThreads: 1
+  userMaxDuration: 10
+  adminMaxDuration: 15
+  userMaxThreads: 2
+  adminMaxThreads: 4
+  pingURL: "https://ping.example.invalid/generate_204"
+  pingAverageOver: 3
+  taskRetry: 1
+  taskTimeout: 8000
+  dnsServers:
+    - "198.51.100.53"
+  speedFiles:
+    - "https://dl.example.invalid/10m.bin"
+
+slaveConfig:
+  dispatchMode: concurrent
+  health:
+    numSamples: 3
+    autoHideOnFailure: true
+    showID: false
+  slaves:
+    - id: "east-v2"
+      address: "wss://east.example.invalid:443"
+      path: "/ws"
+      apiVersion: 2
+      invoker: "synth-invoker-1"
+      token: "synthetic-only-east-token"
+    - id: "west-v1-fixed"
+      address: "wss://west.example.invalid:443"
+      apiVersion: 1
+      token: "synthetic-only-west-token"
+      option:
+        downloadURL: "https://fixed.example.invalid/100m.bin"
+
+scriptConfig:
+  scripts:
+    - name: "nf_check"
+      type: gojajs
+      content: "function handler() { return 'synthetic'; }"
+      rank: 10
+    - name: "builtin_probe"
+      type: gofunc
+      rank: 5
+    - name: "GEOIP_OUTBOUND"
+      type: gojajs
+      content: "function geo() { return 'synthetic-geo'; }"
+      rank: 1
+
+image:
+  width: 1280
+  height: 720
+  start_color: "#112233"
+  end_color: "#445566"
+  speedUnit: "byte"
+  unitBase: "1000"
+  realtime: false
+  video: false
+  hideIP: true
+
+translation:
+  lang: "zh-CN"
+
+subconverter:
+  enable: false
+
+subscription:
+  cacheTime: 60
+  age:
+    enable: false
+
+webapi:
+  enable: false
+
+callbacks:
+  enable: false
+
+license:
+  note: "synthetic-ignored-legacy-placeholder"
