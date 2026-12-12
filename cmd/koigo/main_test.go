@@ -1,15 +1,19 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -610,6 +614,142 @@ nodes:
 		}
 		if len(rep.ConfigAudit.Warnings) == 0 {
 			t.Fatal("expected ConfigAudit.Warnings to retain boundary warning in none mode")
+		}
+	})
+
+	t.Run("R2-#02 malformed schemeless address with query secret never leaks in validate or run", func(t *testing.T) {
+		cfgFile := filepath.Join(dir, "cfg-bad-escape.yaml")
+		if err := os.WriteFile(cfgFile, []byte(`
+backend:
+  id: bad-addr
+  address: 127.0.0.1:1/%zz?token=DEMO_QUERY
+  path: /miaospeed/ws
+  tls: true
+  api_version: 2
+  invoker: "10000"
+  token: example
+  build_token: one|two
+`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		for _, sub := range []string{"validate", "run"} {
+			var stdout, stderr bytes.Buffer
+			code := runMain(context.Background(), []string{sub, "--config", cfgFile, "--nodes", nodesFile}, &stdout, &stderr)
+			if code != exitFailed {
+				t.Fatalf("%s expected exitFailed (1), got %d", sub, code)
+			}
+			combined := stdout.String() + "\n" + stderr.String()
+			if !strings.Contains(combined, "backend.address") {
+				t.Fatalf("%s error should identify backend.address:\nstdout=%s\nstderr=%s", sub, stdout.String(), stderr.String())
+			}
+			if strings.Contains(combined, "DEMO_QUERY") {
+				t.Fatalf("%s leaked DEMO_QUERY:\nstdout=%s\nstderr=%s", sub, stdout.String(), stderr.String())
+			}
+		}
+	})
+
+	t.Run("R2-#05 CLI cancel while waiting for HTTP 101 exits 130 under 1s with zero task frames and no retry", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		defer ln.Close()
+
+		upgradeReceived := make(chan struct{})
+		extraBytes := make(chan int, 1)
+		var acceptCount int
+		var mu sync.Mutex
+
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				mu.Lock()
+				acceptCount++
+				mu.Unlock()
+				go func(conn net.Conn) {
+					defer conn.Close()
+					br := bufio.NewReader(conn)
+					for {
+						line, err := br.ReadString('\n')
+						if err != nil {
+							return
+						}
+						if line == "\r\n" || line == "\n" {
+							break
+						}
+					}
+					close(upgradeReceived)
+					n, _ := io.Copy(io.Discard, br)
+					extraBytes <- int(n)
+				}(c)
+			}
+		}()
+
+		cfgFile := filepath.Join(dir, "cfg-hung-101.yaml")
+		if err := os.WriteFile(cfgFile, []byte(fmt.Sprintf(`
+backend:
+  id: hung-101
+  address: ws://%s
+  path: /ws
+  tls: false
+  api_version: 2
+  invoker: "10000"
+  token: example
+  build_token: one|two
+`, ln.Addr().String())), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		cancelAtCh := make(chan time.Time, 1)
+		go func() {
+			<-upgradeReceived
+			cancelAtCh <- time.Now()
+			cancel()
+		}()
+
+		var stdout, stderr bytes.Buffer
+		code := runMain(ctx, []string{
+			"run", "--config", cfgFile, "--nodes", nodesFile, "--dial-timeout", "5s", "--timeout", "10s",
+		}, &stdout, &stderr)
+		cancelAt := <-cancelAtCh
+		elapsed := time.Since(cancelAt)
+
+		if code != exitCancelled {
+			t.Fatalf("expected exitCancelled (130), got %d\nstdout=%s\nstderr=%s", code, stdout.String(), stderr.String())
+		}
+		if elapsed >= 1*time.Second {
+			t.Fatalf("CLI cancel while awaiting 101 took %v, want < 1s (dial-timeout=5s)", elapsed)
+		}
+
+		var rep task.Report
+		if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil {
+			t.Fatalf("stdout JSON invalid: %v\n%s", err, stdout.String())
+		}
+		if rep.Status != task.StatusCancelled || rep.RemoteCancelConfirmed {
+			t.Fatalf("unexpected report: status=%s remote_cancel_confirmed=%v", rep.Status, rep.RemoteCancelConfirmed)
+		}
+
+		select {
+		case extra := <-extraBytes:
+			if extra != 0 {
+				t.Fatalf("server received %d extra bytes after Upgrade, want 0", extra)
+			}
+		case <-time.After(1 * time.Second):
+			t.Fatal("server did not see connection close after CLI cancel")
+		}
+
+		mu.Lock()
+		gotAccepts := acceptCount
+		mu.Unlock()
+		if gotAccepts != 1 {
+			t.Fatalf("accepted %d connections (unexpected retry), want 1", gotAccepts)
 		}
 	})
 }

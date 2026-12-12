@@ -98,25 +98,35 @@ type EndpointConfig struct {
 	NetDialContext func(ctx context.Context, network, addr string) (net.Conn, error)
 }
 
+// safeURLErrorReason extracts the underlying parse failure cause from *url.Error without echoing the raw URL.
+func safeURLErrorReason(err error) string {
+	var ue *url.Error
+	if errors.As(err, &ue) && ue.Err != nil {
+		return ue.Err.Error()
+	}
+	return "malformed URL syntax"
+}
+
 // BuildWSURL constructs the forward WebSocket URL without losing path or reverse proxy prefixes.
+// Parse errors intentionally omit the raw address to prevent leaking embedded credentials or query tokens.
 func BuildWSURL(cfg EndpointConfig) (*url.URL, error) {
 	addr := strings.TrimSpace(cfg.Address)
 	if addr == "" {
-		return nil, errors.New("endpoint address is required")
+		return nil, errors.New("backend.address is required")
 	}
 
 	var u *url.URL
 	if strings.Contains(addr, "://") {
 		parsed, err := url.Parse(addr)
 		if err != nil {
-			return nil, fmt.Errorf("invalid endpoint address URL: %w", err)
+			return nil, fmt.Errorf("invalid backend.address URL: %s", safeURLErrorReason(err))
 		}
 		scheme := strings.ToLower(parsed.Scheme)
 		if scheme != "ws" && scheme != "wss" {
-			return nil, fmt.Errorf("unsupported WebSocket scheme %q (expected ws or wss)", parsed.Scheme)
+			return nil, fmt.Errorf("invalid backend.address: unsupported WebSocket scheme %q (expected ws or wss)", parsed.Scheme)
 		}
 		if parsed.Host == "" {
-			return nil, errors.New("endpoint URL must include host")
+			return nil, errors.New("invalid backend.address: URL must include host")
 		}
 		parsed.Scheme = scheme
 		u = parsed
@@ -127,10 +137,10 @@ func BuildWSURL(cfg EndpointConfig) (*url.URL, error) {
 		}
 		parsed, err := url.Parse(scheme + "://" + addr)
 		if err != nil {
-			return nil, fmt.Errorf("invalid endpoint address %q: %w", addr, err)
+			return nil, fmt.Errorf("invalid backend.address: %s", safeURLErrorReason(err))
 		}
 		if parsed.Host == "" {
-			return nil, fmt.Errorf("endpoint address %q missing host", addr)
+			return nil, errors.New("invalid backend.address: missing host")
 		}
 		u = parsed
 	}
@@ -269,11 +279,12 @@ func NewClient(cfg EndpointConfig) (*Client, error) {
 	if proxyStr := strings.TrimSpace(cfg.HTTPProxy); proxyStr != "" {
 		proxyURL, err := url.Parse(proxyStr)
 		if err != nil {
+			reason := safeURLErrorReason(err)
 			return nil, &TransportError{
 				Stage:    StagePreflight,
 				Endpoint: RedactURL(wsURL.String()),
-				Message:  "invalid HTTP proxy URL: " + redactor.RedactString(err.Error()),
-				Err:      redactor.RedactError(err),
+				Message:  "invalid backend.http_proxy URL: " + reason,
+				Err:      errors.New(reason),
 			}
 		}
 		if proxyURL.Host == "" {
@@ -404,9 +415,62 @@ func (c *Client) DialAndSubmit(ctx context.Context, req Request) (*Session, erro
 		defer cancelDial()
 	}
 
+	// Track connections established during DialContext so cancellation or TotalTimeout
+	// immediately aborts a blocked HTTP 101 Upgrade read (gorilla/websocket does not watch
+	// ctx.Done() after setting the initial conn deadline). Detach cleanly before handing off.
+	dialer := *c.dialer
+	baseNetDial := dialer.NetDialContext
+	var (
+		hsMu        sync.Mutex
+		hsConns     []net.Conn
+		hsCompleted bool
+	)
+	dialer.NetDialContext = func(dctx context.Context, network, addr string) (net.Conn, error) {
+		nc, err := baseNetDial(dctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		hsMu.Lock()
+		if hsCompleted || runCtx.Err() != nil {
+			hsMu.Unlock()
+			_ = nc.Close()
+			if runCtx.Err() != nil {
+				return nil, runCtx.Err()
+			}
+			return nil, context.Canceled
+		}
+		hsConns = append(hsConns, nc)
+		hsMu.Unlock()
+		return nc, nil
+	}
+
+	stopHSWatch := make(chan struct{})
+	hsWatchDone := make(chan struct{})
+	go func() {
+		defer close(hsWatchDone)
+		select {
+		case <-runCtx.Done():
+			hsMu.Lock()
+			if !hsCompleted {
+				for _, nc := range hsConns {
+					_ = nc.Close()
+				}
+			}
+			hsMu.Unlock()
+		case <-stopHSWatch:
+		}
+	}()
+
 	dialStart := time.Now()
-	conn, resp, err := c.dialer.DialContext(dialCtx, c.wsURL.String(), c.cfg.Headers)
+	conn, resp, err := dialer.DialContext(dialCtx, c.wsURL.String(), c.cfg.Headers)
 	dialDuration := time.Since(dialStart)
+
+	hsMu.Lock()
+	hsCompleted = true
+	hsMu.Unlock()
+	close(stopHSWatch)
+	<-hsWatchDone
+
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()

@@ -53,7 +53,38 @@ func NewRedactorForEndpoint(token, buildToken, proxyURL string, extraRawURLs ...
 		}
 	}
 	for _, rawU := range append([]string{proxyURL}, extraRawURLs...) {
-		u, err := url.Parse(strings.TrimSpace(rawU))
+		trimmed := strings.TrimSpace(rawU)
+		if trimmed == "" {
+			continue
+		}
+		// Extract query/fragment secrets even when rawU lacks a scheme or fails url.Parse (e.g. %zz).
+		if qIdx := strings.IndexByte(trimmed, '?'); qIdx >= 0 {
+			qPart := trimmed[qIdx+1:]
+			if fIdx := strings.IndexByte(qPart, '#'); fIdx >= 0 {
+				if frag := strings.TrimSpace(qPart[fIdx+1:]); len(frag) >= 3 {
+					secrets = append(secrets, frag)
+				}
+				qPart = qPart[:fIdx]
+			}
+			if len(qPart) >= 3 {
+				secrets = append(secrets, qPart)
+			}
+			for _, pair := range strings.Split(qPart, "&") {
+				if eq := strings.IndexByte(pair, '='); eq >= 0 {
+					if val := strings.TrimSpace(pair[eq+1:]); len(val) >= 3 {
+						secrets = append(secrets, val)
+					}
+				} else if len(pair) >= 3 {
+					secrets = append(secrets, pair)
+				}
+			}
+		} else if fIdx := strings.IndexByte(trimmed, '#'); fIdx >= 0 {
+			if frag := strings.TrimSpace(trimmed[fIdx+1:]); len(frag) >= 3 {
+				secrets = append(secrets, frag)
+			}
+		}
+
+		u, err := url.Parse(trimmed)
 		if err != nil || u.Scheme == "" {
 			continue
 		}

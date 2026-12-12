@@ -1,10 +1,12 @@
 package miaospeed
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -709,6 +711,155 @@ func TestDialAndSubmitEnforcesTotalTimeoutAndCancelDuringHandshakeAndWrite(t *te
 			t.Fatalf("server received %d task frames even though context was cancelled before write, want 0", gotFrames)
 		}
 	})
+
+	t.Run("cancel while waiting for HTTP 101 Upgrade unblocks immediately without waiting for DialTimeout", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		defer ln.Close()
+
+		upgradeReceived := make(chan struct{})
+		extraBytesAfterUpgrade := make(chan int, 1)
+		serverClosed := make(chan struct{})
+		var acceptCount int
+		var mu sync.Mutex
+
+		go func() {
+			for {
+				conn, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				mu.Lock()
+				acceptCount++
+				mu.Unlock()
+				go func(c net.Conn) {
+					defer func() {
+						_ = c.Close()
+						select {
+						case <-serverClosed:
+						default:
+							close(serverClosed)
+						}
+					}()
+					br := bufio.NewReader(c)
+					// Read full HTTP Upgrade request headers, then hold connection open without sending 101.
+					for {
+						line, err := br.ReadString('\n')
+						if err != nil {
+							return
+						}
+						if line == "\r\n" || line == "\n" {
+							break
+						}
+					}
+					close(upgradeReceived)
+					// Read until client closes; must observe 0 extra bytes (no WS task frame).
+					n, _ := io.Copy(io.Discard, br)
+					extraBytesAfterUpgrade <- int(n)
+				}(conn)
+			}
+		}()
+
+		client, err := NewClient(EndpointConfig{
+			Address:      "ws://" + ln.Addr().String() + "/ws",
+			Token:        "tok",
+			DialTimeout:  5 * time.Second,
+			TotalTimeout: 10 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		cancelAtCh := make(chan time.Time, 1)
+		go func() {
+			<-upgradeReceived
+			cancelAtCh <- time.Now()
+			cancel()
+		}()
+
+		_, err = client.DialAndSubmit(ctx, Request{
+			Basics:  RequestBasics{ID: "hung-101", Invoker: "1"},
+			Options: RequestOptions{Matrices: []MatrixEntry{{Type: MatrixRTTPing}}},
+			Configs: RequestConfigs{ApiVersion: APIV1},
+			Nodes:   []RequestNode{{Name: "n1", Payload: "name: n1\n"}},
+		})
+		cancelAt := <-cancelAtCh
+		elapsedAfterCancel := time.Since(cancelAt)
+
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		if elapsedAfterCancel >= 1*time.Second {
+			t.Fatalf("cancel while waiting for 101 took too long (%v), expected < 1s (DialTimeout=5s)", elapsedAfterCancel)
+		}
+
+		select {
+		case extra := <-extraBytesAfterUpgrade:
+			if extra != 0 {
+				t.Fatalf("server received %d extra bytes after Upgrade headers, want 0", extra)
+			}
+		case <-time.After(1 * time.Second):
+			t.Fatal("server did not observe connection close promptly after cancel")
+		}
+
+		mu.Lock()
+		gotAccepts := acceptCount
+		mu.Unlock()
+		if gotAccepts != 1 {
+			t.Fatalf("server accepted %d connections (unexpected retry), want 1", gotAccepts)
+		}
+	})
+}
+
+func TestMalformedAddressAndProxyParseErrorsDoNotEchoSecrets(t *testing.T) {
+	cases := []struct {
+		name   string
+		cfg    EndpointConfig
+		secret string
+		field  string
+	}{
+		{
+			name:   "schemeless address with invalid escape and query secret",
+			cfg:    EndpointConfig{Address: "127.0.0.1:1/%zz?token=DEMO_QUERY", Path: "/miaospeed/ws", TLS: true, Token: "example"},
+			secret: "DEMO_QUERY",
+			field:  "backend.address",
+		},
+		{
+			name:   "schemed address with invalid escape and query/fragment secret",
+			cfg:    EndpointConfig{Address: "wss://user:PASS_SECRET@127.0.0.1:1/%zz?token=DEMO_QUERY#FRAG_SECRET", Token: "example"},
+			secret: "DEMO_QUERY",
+			field:  "backend.address",
+		},
+		{
+			name:   "malformed proxy URL with query secret",
+			cfg:    EndpointConfig{Address: "ws://127.0.0.1:1/ws", HTTPProxy: "http://u:PROXY_PASS@127.0.0.1:1/%zz?k=PROXY_QUERY_SECRET", Token: "example"},
+			secret: "PROXY_QUERY_SECRET",
+			field:  "backend.http_proxy",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := NewClient(tc.cfg)
+			if err == nil {
+				t.Fatal("expected parse error, got nil")
+			}
+			msg := err.Error()
+			if !strings.Contains(msg, tc.field) {
+				t.Fatalf("error should identify field %q: %s", tc.field, msg)
+			}
+			for _, forbidden := range []string{tc.secret, "PASS_SECRET", "FRAG_SECRET", "PROXY_PASS"} {
+				if strings.Contains(msg, forbidden) {
+					t.Fatalf("parse error leaked secret %q: %s", forbidden, msg)
+				}
+			}
+		})
+	}
 }
 
 type delayedReadConn struct {
