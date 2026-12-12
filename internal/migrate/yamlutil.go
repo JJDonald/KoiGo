@@ -366,8 +366,11 @@ func isSafeFixedSubKey(key string) bool {
 		"translation", "webapi", "commands", "slaves", "scripts", "resources", "option", "options",
 		"health", "healthCheck", "speedScheduling", "tls", "age", "watermark", "theme", "color", "colors",
 		"delay", "speed", "yes", "no", "warn", "na", "fail", "wait", "outwall", "inbound", "outbound",
-		"iprisk", "background", "grid", "emoji", "logo", "title", "geo", "geoip", "default",
-		"defaults", "template", "limits", "adminLimits", "userLimits", "proxy", "httpProxy", "socks5Proxy",
+		"script", "scriptTitle", "speedTitle", "topoTitle",
+		"iprisk", "ipriskHigh", "ipriskLow", "ipriskMedium", "ipriskVeryHigh",
+		"outColor", "xline", "yline", "font", "background", "grid", "emoji", "logo", "title",
+		"geo", "geoip", "default", "defaults", "template", "limits", "adminLimits", "userLimits",
+		"proxy", "httpProxy", "socks5Proxy",
 		"onMessage", "onPreSend", "onResult", "inviteGroup", "invite_group", "guestMode", "bypass",
 		"bypassMode", "substore", "subStore", "portal", "cors":
 		return true

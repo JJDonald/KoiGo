@@ -76,34 +76,36 @@ type IdentityEntry struct {
 
 // BotConfig holds parsed `bot` settings and custom commands using Koipy native field names.
 type BotConfig struct {
-	Present              bool
-	Null                 bool
-	Pos                  Pos
-	TokenPresent         bool
-	TokenNonEmpty        bool
-	TokenPos             Pos
-	BotIdentityDerivable bool // true iff bot-token has structural `<positive_int64>:<secret>` form (never echoed)
-	APIIDPresent         bool
-	APIIDNonEmpty        bool
-	APIIDPos             Pos
-	APIHashPresent       bool
-	APIHashNonEmpty      bool
-	APIHashPos           Pos
-	Proxy                StringField
-	IPv6                 BoolField
-	StrictMode           BoolField
-	AntiGroup            BoolField
-	GuestMode            BoolField
-	BypassMode           BoolField
-	ParseMode            StringField
-	AutoResetCommands    BoolField
-	EchoLimit            Float64Field
-	CacheTime            Int64Field
-	DeprecatedTextFields []Pos
-	InviteGroups         []IdentityEntry
-	InvitePresent        bool
-	Commands             []CommandConfig
-	CommandsNode         *yaml.Node
+	Present               bool
+	Null                  bool
+	Pos                   Pos
+	TokenPresent          bool
+	TokenNonEmpty         bool
+	TokenPos              Pos
+	BotIdentityDerivable  bool // true iff bot-token has structural `<positive_int64>:<secret>` form (never echoed)
+	APIIDPresent          bool
+	APIIDNonEmpty         bool
+	APIIDPos              Pos
+	APIHashPresent        bool
+	APIHashNonEmpty       bool
+	APIHashPos            Pos
+	Proxy                 StringField
+	IPv6                  BoolField
+	StrictMode            BoolField
+	AntiGroup             BoolField
+	GuestMode             BoolField
+	BypassMode            BoolField
+	ParseMode             StringField
+	AutoResetCommands     BoolField
+	EchoLimit             Float64Field
+	CacheTime             Int64Field
+	DeprecatedTextFields  []Pos
+	InviteGroups          []IdentityEntry
+	InvitePresent         bool
+	InviteBlacklistURL    StringListField
+	InviteBlacklistDomain StringListField
+	Commands              []CommandConfig
+	CommandsNode          *yaml.Node
 }
 
 // CommandConfig holds one `bot.commands` entry.
@@ -160,7 +162,11 @@ type RuntimeConfig struct {
 	UserMaxThreads   Int64Field
 	AdminMaxThreads  Int64Field
 	Entrance         StringField
+	EntranceBool     BoolField
 	IPStack          StringField
+	IPStackBool      BoolField
+	LocalIP          BoolField
+	NoSpeed          BoolField
 	Sort             StringField
 	IncludeFilter    StringField
 	ExcludeFilter    StringField
@@ -322,7 +328,9 @@ type ImageConfig struct {
 	Background          StringField
 	SpeedFormat         StringField
 	UnitBase            StringField
+	EndColorsSwitch     BoolField
 	SpeedEndColorSwitch BoolField
+	ShowUnsafeTips      BoolField
 	Invert              BoolField
 	Quant               BoolField
 	CompressPresent     bool
@@ -374,20 +382,21 @@ type NetworkConfig struct {
 
 // SubconverterConfig holds `subconverter` settings using Koipy native fields.
 type SubconverterConfig struct {
-	Present         bool
-	Null            bool
-	Pos             Pos
-	Enable          BoolField
-	Disable         BoolField
-	Mode            StringField
-	Host            StringField
-	Port            Int64Field
-	Address         StringField
-	Template        StringField
-	TemplateBackend StringField
-	RemoteConfig    StringField
-	SubStore        StringField
-	DefaultsPresent bool
+	Present            bool
+	Null               bool
+	Pos                Pos
+	Enable             BoolField
+	Disable            BoolField
+	Mode               StringField
+	Host               StringField
+	Port               Int64Field
+	Address            StringField
+	Template           StringField
+	TemplateBackend    StringField
+	RemoteConfig       StringField
+	SubStore           StringField
+	DefaultsPresent    bool
+	CustomTemplateVars int
 }
 
 // SubscriptionConfig holds `subscription` settings including native age encryption & Sub-Store refs.
@@ -520,7 +529,7 @@ func ParseKoipyDoc(root *yaml.Node, col *Collector) *KoipyDoc {
 			if doc.LogLevel.Present && !doc.LogLevel.Null && doc.LogLevel.Valid {
 				lv := strings.ToLower(strings.TrimSpace(doc.LogLevel.Value))
 				switch lv {
-				case "debug", "info", "warn", "warning", "error", "fatal", "panic", "trace":
+				case "debug", "info", "warn", "warning", "error", "critical", "fatal", "panic", "trace", "disable":
 				case "":
 					col.AddAt("log_level_empty", SeverityWarning, "config", "log-level", doc.LogLevel.Pos.Line, doc.LogLevel.Pos.Column,
 						"log-level 为空字符串，将使用默认日志级别")
@@ -772,6 +781,8 @@ func parseBotSection(n *yaml.Node, col *Collector, unknowns *[]UnknownEntry) Bot
 		"echoLimit": true, "echo_limit": true,
 		"cacheTime": true, "cache_time": true,
 		"inviteGroup": true, "invite_group": true, "inviteGroups": true, "invite_groups": true,
+		"inviteBlacklistURL": true, "invite_blacklist_url": true,
+		"inviteBlacklistDomain": true, "invite_blacklist_domain": true,
 		"commands":  true,
 		"parseMode": true, "parse_mode": true,
 		"autoResetCommands": true, "resetCommands": true, "reset_commands": true, "auto_reset_commands": true,
@@ -898,6 +909,22 @@ func parseBotSection(n *yaml.Node, col *Collector, unknowns *[]UnknownEntry) Bot
 	if r := LookupAliased(n, "bot", "identity", "inviteGroup", []string{"invite_group", "inviteGroups", "invite_groups"}, true, col); r.Found {
 		cfg.InvitePresent = true
 		cfg.InviteGroups = parseIdentityList(r.ValNode, "bot.inviteGroup", "identity", col)
+	}
+	if r := LookupAliased(n, "bot", "external", "inviteBlacklistURL", []string{"invite_blacklist_url"}, true, col); r.Found {
+		cfg.InviteBlacklistURL = ReadStringOrListField(r.ValNode, "external", "bot.inviteBlacklistURL", col)
+		if countNonEmptyStrings(cfg.InviteBlacklistURL) > 0 {
+			col.AddAt("bot_invite_blacklist_configured", SeverityInfo, "external", "bot.inviteBlacklistURL",
+				cfg.InviteBlacklistURL.Pos.Line, cfg.InviteBlacklistURL.Pos.Column,
+				"检测到邀请 URL 黑名单配置（目标地址已脱敏）；离线预检不拉取远程黑名单")
+		}
+	}
+	if r := LookupAliased(n, "bot", "external", "inviteBlacklistDomain", []string{"invite_blacklist_domain"}, true, col); r.Found {
+		cfg.InviteBlacklistDomain = ReadStringOrListField(r.ValNode, "external", "bot.inviteBlacklistDomain", col)
+		if countNonEmptyStrings(cfg.InviteBlacklistDomain) > 0 {
+			col.AddAt("bot_invite_blacklist_configured", SeverityInfo, "external", "bot.inviteBlacklistDomain",
+				cfg.InviteBlacklistDomain.Pos.Line, cfg.InviteBlacklistDomain.Pos.Column,
+				"检测到邀请域名黑名单配置（目标地址已脱敏）；离线预检不拉取远程黑名单")
+		}
 	}
 	if _, cmdVal, ok := FindMapValue(n, "commands"); ok {
 		cfg.CommandsNode = cmdVal
@@ -1133,6 +1160,8 @@ func parseRuntimeSection(n *yaml.Node, path, scope string, isSlaveOption bool, c
 		"maxThreads": true, "userMaxThreads": true, "user_max_threads": true,
 		"adminMaxThreads": true, "admin_max_threads": true,
 		"entrance": true, "ipstack": true, "ipStack": true, "ip_stack": true,
+		"localip": true, "localIP": true, "local_ip": true,
+		"nospeed": true, "noSpeed": true, "no_speed": true,
 		"sort":          true,
 		"includeFilter": true, "include_filter": true,
 		"excludeFilter": true, "exclude_filter": true,
@@ -1207,10 +1236,26 @@ func parseRuntimeSection(n *yaml.Node, path, scope string, isSlaveOption bool, c
 		cfg.AdminMaxThreads = ReadInt64Field(r.ValNode, scope, path+".adminMaxThreads", col)
 	}
 	if _, v, ok := FindMapValue(n, "entrance"); ok {
-		cfg.Entrance = ReadStringField(v, scope, path+".entrance", col)
+		v = DerefAlias(v)
+		if v != nil && v.Kind == yaml.ScalarNode && !IsQuotedStyle(v.Style) && v.Tag == "!!bool" {
+			cfg.EntranceBool = ReadBoolField(v, scope, path+".entrance", false, col)
+		} else {
+			cfg.Entrance = ReadStringField(v, scope, path+".entrance", col)
+		}
 	}
 	if r := LookupAliased(n, path, scope, "ipstack", []string{"ipStack", "ip_stack"}, false, col); r.Found {
-		cfg.IPStack = ReadStringField(r.ValNode, scope, path+".ipstack", col)
+		v := DerefAlias(r.ValNode)
+		if v != nil && v.Kind == yaml.ScalarNode && !IsQuotedStyle(v.Style) && v.Tag == "!!bool" {
+			cfg.IPStackBool = ReadBoolField(v, scope, path+".ipstack", false, col)
+		} else {
+			cfg.IPStack = ReadStringField(v, scope, path+".ipstack", col)
+		}
+	}
+	if r := LookupAliased(n, path, scope, "localip", []string{"localIP", "local_ip"}, false, col); r.Found {
+		cfg.LocalIP = ReadBoolField(r.ValNode, scope, path+".localip", false, col)
+	}
+	if r := LookupAliased(n, path, scope, "nospeed", []string{"noSpeed", "no_speed"}, false, col); r.Found {
+		cfg.NoSpeed = ReadBoolField(r.ValNode, scope, path+".nospeed", false, col)
 	}
 	if _, v, ok := FindMapValue(n, "sort"); ok {
 		cfg.Sort = ReadStringField(v, scope, path+".sort", col)
@@ -1827,7 +1872,9 @@ func parseImageSection(n *yaml.Node, col *Collector, unknowns *[]UnknownEntry) I
 		"color": true, "colors": true, "theme": true, "watermark": true,
 		"speedFormat": true, "speed_format": true, "speedUnit": true, "speed_unit": true, "unit": true,
 		"unitBase": true, "unit_base": true,
+		"endColorsSwitch": true, "end_colors_switch": true,
 		"speedEndColorSwitch": true, "speed_end_color_switch": true,
+		"showUnsafeTips": true, "show_unsafe_tips": true,
 		"invert": true, "nightshift": true, "nightShift": true, "night_shift": true,
 		"quant": true, "quantize": true, "compress": true,
 		"nonCommercial": true, "non_commercial": true,
@@ -1909,8 +1956,19 @@ func parseImageSection(n *yaml.Node, col *Collector, unknowns *[]UnknownEntry) I
 	if r := LookupAliased(n, "image", "theme", "unitBase", []string{"unit_base"}, false, col); r.Found {
 		cfg.UnitBase = ReadStringField(r.ValNode, "theme", "image.unitBase", col)
 	}
+	if r := LookupAliased(n, "image", "theme", "endColorsSwitch", []string{"end_colors_switch"}, false, col); r.Found {
+		cfg.EndColorsSwitch = ReadBoolField(r.ValNode, "theme", "image.endColorsSwitch", false, col)
+	}
 	if r := LookupAliased(n, "image", "theme", "speedEndColorSwitch", []string{"speed_end_color_switch"}, false, col); r.Found {
 		cfg.SpeedEndColorSwitch = ReadBoolField(r.ValNode, "theme", "image.speedEndColorSwitch", false, col)
+	}
+	if r := LookupAliased(n, "image", "theme", "showUnsafeTips", []string{"show_unsafe_tips"}, false, col); r.Found {
+		cfg.ShowUnsafeTips = ReadBoolField(r.ValNode, "theme", "image.showUnsafeTips", false, col)
+		if cfg.ShowUnsafeTips.Present && !cfg.ShowUnsafeTips.Null && cfg.ShowUnsafeTips.Valid && !cfg.ShowUnsafeTips.Value {
+			col.AddAt("image_show_unsafe_tips_disabled", SeverityWarning, "theme", "image.showUnsafeTips",
+				cfg.ShowUnsafeTips.Pos.Line, cfg.ShowUnsafeTips.Pos.Column,
+				"image.showUnsafeTips 为 false，关闭了明文/跳过证书校验后端页脚风险提示")
+		}
 	}
 	if r := LookupAliased(n, "image", "theme", "invert", []string{"nightshift", "nightShift", "night_shift"}, false, col); r.Found {
 		cfg.Invert = ReadBoolField(r.ValNode, "theme", "image.invert", false, col)
@@ -1969,8 +2027,10 @@ func parseImageSection(n *yaml.Node, col *Collector, unknowns *[]UnknownEntry) I
 				"enable": true, "enabled": true,
 				"text": true, "color": true, "alpha": true, "angle": true,
 				"font": true, "fontPath": true, "font_path": true,
-				"size": true, "shadow": true, "row_spacing": true, "rowSpacing": true,
-				"start_y": true, "startY": true, "trace": true,
+				"size": true, "shadow": true,
+				"row-spacing": true, "row_spacing": true, "rowSpacing": true,
+				"start-y": true, "start_y": true, "startY": true,
+				"trace": true,
 			}
 			if r := LookupAliased(wm, "image.watermark", "theme", "enable", []string{"enabled"}, false, col); r.Found {
 				cfg.Watermark.Enable = ReadBoolField(r.ValNode, "theme", "image.watermark.enable", false, col)
@@ -1979,8 +2039,7 @@ func parseImageSection(n *yaml.Node, col *Collector, unknowns *[]UnknownEntry) I
 				cfg.Watermark.Text = ReadStringField(v, "theme", "image.watermark.text", col)
 			}
 			if _, v, ok := FindMapValue(wm, "color"); ok {
-				cfg.Watermark.Color = ReadStringField(v, "theme", "image.watermark.color", col)
-				cfg.ColorItems = append(cfg.ColorItems, StructuredColorItem{Path: "image.watermark.color", Pos: cfg.Watermark.Color.Pos, IsScalar: true, Value: cfg.Watermark.Color})
+				parseStructuredColorObject(v, "image.watermark.color", &cfg.ColorItems, col, unknowns)
 			}
 			if _, v, ok := FindMapValue(wm, "alpha"); ok {
 				cfg.Watermark.Alpha = ReadFloat64Field(v, "theme", "image.watermark.alpha", col)
@@ -1996,6 +2055,20 @@ func parseImageSection(n *yaml.Node, col *Collector, unknowns *[]UnknownEntry) I
 			}
 			if _, v, ok := FindMapValue(wm, "shadow"); ok {
 				cfg.Watermark.Shadow = ReadBoolField(v, "theme", "image.watermark.shadow", false, col)
+			}
+			if r := LookupAliased(wm, "image.watermark", "theme", "row-spacing", []string{"row_spacing", "rowSpacing"}, false, col); r.Found {
+				_ = ReadInt64Field(r.ValNode, "theme", "image.watermark.row-spacing", col)
+			}
+			if r := LookupAliased(wm, "image.watermark", "theme", "start-y", []string{"start_y", "startY"}, false, col); r.Found {
+				_ = ReadInt64Field(r.ValNode, "theme", "image.watermark.start-y", col)
+			}
+			if _, v, ok := FindMapValue(wm, "trace"); ok {
+				tr := ReadBoolField(v, "theme", "image.watermark.trace", false, col)
+				if tr.Present && !tr.Null && tr.Valid && tr.Value {
+					col.AddAt("image_watermark_trace_enabled", SeverityInfo, "theme", "image.watermark.trace",
+						tr.Pos.Line, tr.Pos.Column,
+						"image.watermark.trace 为 true（将在图片中记录发起人 UID 追踪标识），迁移时请核对隐私策略")
+				}
 			}
 			*unknowns = append(*unknowns, CollectUnknownFields(wm, "image.watermark", "theme", knownWM, col)...)
 		} else {
@@ -2051,7 +2124,10 @@ func parseImageSection(n *yaml.Node, col *Collector, unknowns *[]UnknownEntry) I
 func isKnownImageColorGroupKey(key string) bool {
 	switch key {
 	case "delay", "speed", "yes", "no", "warn", "na", "fail", "wait", "outwall",
-		"inbound", "outbound", "iprisk", "background", "grid", "text", "title", "border", "line", "script":
+		"inbound", "outbound", "script", "scriptTitle", "speedTitle", "topoTitle",
+		"iprisk", "ipriskHigh", "ipriskLow", "ipriskMedium", "ipriskVeryHigh",
+		"outColor", "xline", "yline", "font",
+		"background", "grid", "text", "title", "border", "line":
 		return true
 	}
 	return false
@@ -2342,14 +2418,41 @@ func parseSubconverterSection(n *yaml.Node, col *Collector, unknowns *[]UnknownE
 		if !IsNullNode(dv) {
 			cfg.DefaultsPresent = true
 			if dv.Kind == yaml.MappingNode {
+				// Koipy `subconverter.defaults` documents standard keys (`host`/`port`/`scheme`/`target` etc.)
+				// PLUS arbitrary user-defined `$Key` template variables (e.g. `ua`). Keep any security-like
+				// unknown key blocked; treat benign non-security template variables as documented placeholders.
 				knownDef := map[string]bool{
-					"host": true, "port": true, "target": true, "include": true, "exclude": true,
+					"host": true, "port": true, "scheme": true, "target": true, "ua": true,
+					"include": true, "exclude": true,
 					"udp": true, "tfo": true, "scv": true, "emoji": true, "tls13": true,
 					"append_type": true, "remoteConfig": true, "config": true, "new_name": true,
 					"list": true, "sort": true, "insert": true, "expand": true, "classic": true,
 					"filename": true, "interval": true, "strict": true, "fakeSub": true,
 				}
-				*unknowns = append(*unknowns, CollectUnknownFields(dv, "subconverter.defaults", "external", knownDef, col)...)
+				secIdx := 0
+				for _, e := range MappingEntries(dv) {
+					if e.Key == nil || knownDef[e.Key.Value] {
+						continue
+					}
+					if IsSecurityOrPermissionField("external", e.Key.Value) {
+						pos := NodePos(e.Key)
+						uPath := fmt.Sprintf("subconverter.defaults.__unknown[%d]", secIdx)
+						secIdx++
+						*unknowns = append(*unknowns, UnknownEntry{
+							Scope: "external", ParentPath: "subconverter.defaults", Index: secIdx - 1,
+							Pos: pos, Security: true, rawKey: e.Key.Value, rawNode: e.Val,
+						})
+						col.AddAt("unknown_security_or_permission_field", SeverityBlocker, "external", uPath, pos.Line, pos.Column,
+							"检测到无法解释的权限或安全策略未知字段，已保留在内存并阻断对应范围（原始键名与值已脱敏）")
+					} else {
+						cfg.CustomTemplateVars++
+					}
+				}
+				if cfg.CustomTemplateVars > 0 {
+					col.AddAt("subconverter_custom_template_vars", SeverityInfo, "external", "subconverter.defaults",
+						dv.Line, dv.Column,
+						fmt.Sprintf("subconverter.defaults 包含 %d 个自定义模板占位变量（键与值已脱敏）", cfg.CustomTemplateVars))
+				}
 			}
 		}
 	}

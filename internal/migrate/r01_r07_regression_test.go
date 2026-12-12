@@ -705,3 +705,218 @@ slaveConfig:
 		t.Fatalf("preview must state subject_to_target_service_limits: %v", p.QuotaConditions)
 	}
 }
+
+func TestOfficialKoipy211NativeTemplateSchemaZeroFalseUnknowns(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "koipy-211-native.yaml")
+	// Synthetic config modeled strictly on Koipy 2.1.1 official config.example.yaml fields and types.
+	content := `
+license: "SYNTHETIC_IGNORED"
+log-level: CRITICAL
+admin:
+  - 10001
+user: []
+network:
+  httpProxy: ""
+  socks5Proxy: ""
+  userAgent: "ClashMetaForAndroid/2.8.9"
+subscription:
+  age:
+    enable: false
+    secretKey: ""
+    publicKey: ""
+    publicKeyHeader: X-Age-Public-Key
+webapi:
+  enable: false
+  address: 127.0.0.1:8899
+  password: ""
+  tls: false
+  tlsCertFile: ""
+  tlsKeyFile: ""
+  allowOrigins:
+    - http://127.0.0.1:8899
+bot:
+  bot-token: "11223344:SYNTHETIC_BOT_TOKEN"
+  api-id: 12345
+  api-hash: "SYNTHETIC_API_HASH"
+  ipv6: false
+  antiGroup: false
+  strictMode: true
+  bypassMode: false
+  parseMode: MARKDOWN
+  inviteGroup: []
+  cacheTime: 60
+  echoLimit: 0.8
+  inviteBlacklistURL: []
+  inviteBlacklistDomain: []
+  autoResetCommands: false
+  commands:
+    - name: check_all
+      title: "Synthetic Check"
+      enable: true
+      rule: tpl_all
+      pin: true
+      text: ""
+      attachToInvite: true
+image:
+  speedFormat: "byte/decimal"
+  compress: false
+  endColorsSwitch: false
+  speedEndColorSwitch: false
+  invert: false
+  save: true
+  pixelThreshold: 2500x3500
+  title: "Synthetic"
+  logo: true
+  showUnsafeTips: true
+  emoji:
+    enable: true
+    source: TwemojiLocalSource
+  watermark:
+    alpha: 32
+    angle: -16.0
+    color:
+      alpha: 16
+      end-color: '#ffffff'
+      label: 0
+      name: ''
+      value: '#000000'
+    enable: true
+    row-spacing: 0
+    shadow: false
+    size: 64
+    start-y: 0
+    text: synthetic
+    trace: false
+  color:
+    background:
+      inbound: {alpha: 255, end-color: '#ffffff', label: 0, name: '', value: '#ffffff'}
+      outbound: {alpha: 255, end-color: '#ffffff', label: 0, name: '', value: '#ffffff'}
+      script: {alpha: 255, end-color: '#ffffff', label: 0, name: '', value: '#ffffff'}
+      scriptTitle: {alpha: 255, end-color: '#ffffff', label: 0, name: '', value: '#EAEAEA'}
+      speed: {alpha: 255, end-color: '#ffffff', label: 0, name: '', value: '#ffffff'}
+      speedTitle: {alpha: 255, end-color: '#ffffff', label: 0, name: '', value: '#EAEAEA'}
+      topoTitle: {alpha: 255, end-color: '#ffffff', label: 0, name: '', value: '#EAEAEA'}
+    delay:
+      - {label: 50, name: '1', value: '#e4f8f9', alpha: 255, end_color: ''}
+    speed:
+      - {label: 0.0, name: '1', value: '#fae0e4', alpha: 255, end_color: '#ffffff'}
+    ipriskHigh: {alpha: 255, end-color: '#ffffff', label: 0, name: '', value: '#ffffff'}
+    ipriskLow: {alpha: 255, end-color: '#ffffff', label: 0, name: '', value: '#ffffff'}
+    ipriskMedium: {alpha: 255, end-color: '#ffffff', label: 0, name: '', value: '#ffffff'}
+    ipriskVeryHigh: {alpha: 255, end-color: '#ffffff', label: 0, name: '', value: '#ffffff'}
+    na: {alpha: 255, end-color: '#8d8b8e', label: 0, name: '', value: '#8d8b8e'}
+    'no': {alpha: 255, end-color: '#ee6b73', label: 0, name: '', value: '#ee6b73'}
+    'yes': {alpha: 255, end-color: '#bee47e', label: 0, name: '', value: '#bee47e'}
+    wait: {alpha: 255, end-color: '#dcc7e1', label: 0, name: '', value: '#dcc7e1'}
+    warn: {alpha: 255, end-color: '#fcc43c', label: 0, name: '', value: '#fcc43c'}
+    outColor: []
+    'xline': {value: '#E1E1E1'}
+    'yline': {value: '#EAEAEA'}
+    'font': {value: '#000000'}
+runtime:
+  entrance: true
+  duration: 10
+  ipstack: true
+  localip: false
+  nospeed: false
+  pingURL: "https://ping.example.invalid/generate_204"
+  speedFiles:
+    - "https://dl.example.invalid/file.bin"
+  speedNodes: 300
+  speedThreads: 4
+  output: image
+  realtime: false
+  disableSubCvt: false
+  protectContent: false
+  enableDNSInject: false
+scriptConfig:
+  scripts:
+    - type: gofunc
+      name: TEST_PING_RTT
+      rank: -100
+    - type: gojajs
+      name: custom_inline
+      rank: 0
+      content: |
+        function handler() {
+          return { text: 'ok', background: '186,230,126' };
+        }
+slaveConfig:
+  healthCheck:
+    numSamples: 10
+    showStatusStyle: default
+    autoHideOnFailure: false
+  showID: true
+  speedScheduling: concurrent
+  geoClustering: true
+  slaves:
+    - type: miaospeed
+      id: s1
+      token: synth-tok
+      address: s1.example.invalid:443
+      path: /ws
+      skipCertVerify: false
+      tls: true
+      mtls: false
+      clientCertFile: ""
+      clientKeyFile: ""
+      caCertFile: ""
+      buildtoken: "SYNTH_BUILD"
+      comment: "synthetic"
+      hidden: false
+      reverse: false
+      reverseListen: ""
+      reverseTLS: false
+      reverseCertFile: ""
+      reverseKeyFile: ""
+      option:
+        downloadDuration: 8
+        downloadThreading: 4
+        downloadURL: "https://fixed.example.invalid/f.bin"
+        pingAddress: "https://ping.example.invalid/204"
+        pingAverageOver: 3
+        stunURL: "udp://stun.example.invalid:3478"
+        taskRetry: 3
+        taskTimeout: 2500
+        dnsServer: []
+        apiVersion: 2
+        uploadURL: ""
+        uploadDuration: 8
+        uploadThreading: 4
+rules:
+  - name: tpl_all
+    slaveid: [s1]
+    runtime: null
+    script: [TEST_PING_RTT, TEST_PING_CONN, custom_inline]
+subconverter:
+  enable: false
+  mode: builtin
+  template:
+    backend: "http://$Host:$Port/sub?target=$Target&url=$EncodedURL"
+  defaults:
+    scheme: http
+    host: 127.0.0.1
+    port: 25500
+    target: ClashMeta
+    customVar: "synthetic-placeholder"
+translation:
+  lang: zh-CN
+  resources:
+    zh-CN: resources/localization/zh-CN.yml
+`
+	if err := os.WriteFile(cfgPath, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rep, code := Check(Options{ConfigPath: cfgPath})
+	if code != ExitOK || rep.Status != StatusOK {
+		t.Fatalf("expected ExitOK for clean Koipy 2.1.1 native schema, got code=%d findings=%+v", code, rep.Findings)
+	}
+	if rep.Counts.UnknownFields != 0 || rep.Counts.UnknownSecurityFields != 0 {
+		t.Fatalf("expected 0 unknown fields on Koipy 2.1.1 native schema, got %+v findings=%+v", rep.Counts, rep.Findings)
+	}
+	for _, f := range rep.Findings {
+		if f.Code == "field_type_invalid" || f.Code == "yaml_scalar_bool_where_string_expected" || f.Code == "theme_color_invalid" || f.Code == "log_level_unknown" {
+			t.Fatalf("unexpected false diagnostic on Koipy 2.1.1 native schema: %+v", f)
+		}
+	}
+}

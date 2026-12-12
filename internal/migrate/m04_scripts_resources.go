@@ -885,11 +885,13 @@ func analyzeImageTheme(img ImageConfig, rc *resourceChecker, col *Collector) {
 			col.AddAt("theme_color_invalid", SeverityWarning, "theme", item.Path+".value", item.Value.Pos.Line, item.Value.Pos.Column,
 				"主题颜色项 value 不是合法色值（原值已脱敏）")
 		}
-		if item.StartColor.Present && !item.StartColor.Null && item.StartColor.Valid && !isValidColorSpec(item.StartColor.Value) {
+		if item.StartColor.Present && !item.StartColor.Null && item.StartColor.Valid &&
+			strings.TrimSpace(item.StartColor.Value) != "" && !isValidColorSpec(item.StartColor.Value) {
 			col.AddAt("theme_color_invalid", SeverityWarning, "theme", item.Path+".start_color", item.StartColor.Pos.Line, item.StartColor.Pos.Column,
 				"主题颜色项 start_color 不是合法色值（原值已脱敏）")
 		}
-		if item.EndColor.Present && !item.EndColor.Null && item.EndColor.Valid && !isValidColorSpec(item.EndColor.Value) {
+		if item.EndColor.Present && !item.EndColor.Null && item.EndColor.Valid &&
+			strings.TrimSpace(item.EndColor.Value) != "" && !isValidColorSpec(item.EndColor.Value) {
 			col.AddAt("theme_color_invalid", SeverityWarning, "theme", item.Path+".end_color", item.EndColor.Pos.Line, item.EndColor.Pos.Column,
 				"主题颜色项 end_color 不是合法色值（原值已脱敏）")
 		}

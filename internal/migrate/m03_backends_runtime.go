@@ -950,10 +950,18 @@ func checkRuntimeScope(rt RuntimeConfig, scopePath, ref string, col *Collector) 
 			"检测到 useClashPing=true，迁移时需确认目标后端延迟探测算法差异")
 	}
 	if (rt.Entrance.Present && !rt.Entrance.Null && strings.TrimSpace(rt.Entrance.Value) != "") ||
-		(rt.IPStack.Present && !rt.IPStack.Null && strings.TrimSpace(rt.IPStack.Value) != "") {
+		(rt.EntranceBool.Present && !rt.EntranceBool.Null && rt.EntranceBool.Valid && rt.EntranceBool.Value) ||
+		(rt.IPStack.Present && !rt.IPStack.Null && strings.TrimSpace(rt.IPStack.Value) != "") ||
+		(rt.IPStackBool.Present && !rt.IPStackBool.Null && rt.IPStackBool.Valid && rt.IPStackBool.Value) {
 		col.AddRef("runtime_option_v03_feature", SeverityInfo, "runtime", scopePath, ref,
 			rt.Pos.Line, rt.Pos.Column,
-			"检测到 entrance/ipstack 拓扑入口或协议栈参数，属后续拓扑与参数继承阶段能力")
+			"检测到 entrance/ipstack 拓扑入口或双栈检测参数，属后续拓扑与参数继承阶段能力")
+	}
+	if (rt.LocalIP.Present && !rt.LocalIP.Null && rt.LocalIP.Valid && rt.LocalIP.Value) ||
+		(rt.NoSpeed.Present && !rt.NoSpeed.Null && rt.NoSpeed.Valid && rt.NoSpeed.Value) {
+		col.AddRef("runtime_deprecated_noop_option", SeverityInfo, "runtime", scopePath, ref,
+			rt.Pos.Line, rt.Pos.Column,
+			"检测到原版标注暂无效力的 runtime 占位字段（localip/nospeed）")
 	}
 	if rt.Sort.Present && !rt.Sort.Null && rt.Sort.Valid && strings.TrimSpace(rt.Sort.Value) != "" && scopePath == "runtime" {
 		col.AddRef("runtime_sort_inheritance_note", SeverityInfo, "runtime", scopePath+".sort", ref,
