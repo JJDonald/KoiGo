@@ -1,9 +1,14 @@
 # 开发交接：v0.3.3 · 指令、订阅与多后端任务构建
 
-**Neon 当前只做 M09。** 先读 [v0.3.3 开发与验收规范](v0.3.3-spec.md) 第 1–3、6 节，结合 [Koipy 指令与规则](koipy-inventory.md)、[预检说明](v0.3.1-usage.md) 和 [M07 权限接口](v0.3.2-management-api.md) 开发。已验收代码基线为 `dcfa15a`，开发从包含本规范的最新 main 开始。
+**M09（Issue #22）已完成本地与 Linux 双 umask 回归，现停止开发，等待 Astra 中期独立验收（未提前进入 M10、M11）。**
 
-1. **M09**：交付可离线运行的命令解析、模板与本人订阅组合、参数来源和脱敏选择预览。用合成数据提交 A07–A08 的可复现证据和提交号，**停止，等待 Astra 中期独立验收**。不拉取订阅，不改调度器。
-2. **M10 → M11**：中期验收通过后，依次交付受控输入与过滤（A09–A10）、逐后端任务计划和三种调度模式（A11–A14）。分别提交，完成后等待综合验收，不提前进入 v0.3.4。
+先读 [v0.3.3 开发与验收规范](v0.3.3-spec.md)、[M09 指令解析与预览使用说明](v0.3.3-m09-usage.md)，结合 [Koipy 指令与规则](koipy-inventory.md)、[预检说明](v0.3.1-usage.md) 和 [M07 权限接口](v0.3.2-management-api.md) 核对。已验收代码基线为 `dcfa15a`（规范提交 `8fd7c9f`）。
+
+1. **M09（Issue #22，已完成，等待 Astra 中期独立验收）**：
+   - `internal/migrate/static_catalog.go`：从 M01–M04 抽取只读静态目录 `LoadStaticCatalog` / `LoadStaticCatalogBytes` 与共享 `ResolveChecks`（排除 `admin`/`user`/`inviteGroup` 与全部私人 URL，保留 20 项官方预留检测项与 M04 统一 `rank` 稳定混排、`topo`/`analyze` 同族状态及保守 `pipeline` 调度解析）。
+   - `internal/command`（`types.go`、`sort.go`、`parser.go`、`resolver.go`、`m09_a07_a08_test.go`）：交付完全配置驱动的 `bot.commands[]` 注册（零硬编码）、静态模板与本人加密私人规则双路径精确区分大小写隔离、M07 零时间透传实时鉴权（含受控锁等待跨到期回归与 `DecideFullIP` 独立裁决）、Koipy 原生查询/位置参数单次解码与别名保序去重、`d=61` 越界忽略告警 / `d=45` 及线程超限阻断（绝不静默截断）、9 种排序别名/中文名及纯结果视图稳定排序、`CapabilitySummary` 四维能力区分、`PlanPreview` 严格脱敏与深拷贝隔离（禁止对 `ResolvedPlan` 直接 JSON 序列化）。
+   - 离线合成交付：[examples/koipy-m09-resolve.synthetic.yaml](../examples/koipy-m09-resolve.synthetic.yaml)、[examples/m09-resolve-demo/main.go](../examples/m09-resolve-demo/main.go) 与 [docs/v0.3.3-m09-usage.md](v0.3.3-m09-usage.md)。未拉取订阅、未修改调度器、未启动 Telegram 机器人、未触碰生产环境。
+2. **M10 → M11（暂未开始，等待 M09 中期验收通过后推进）**：中期验收通过后，依次交付受控输入与过滤（A09–A10）、逐后端任务计划和三种调度模式（A11–A14）。分别提交，完成后等待综合验收，不提前进入 v0.3.4。
 3. 仅使用合成配置、临时隔离库与本机回环，不启用真实 Bot，不接入生产或真实订阅。交付边界是任务构建与执行，不是机器人交互或绘图。
 
 ## v0.3.2 历史交接（M06–M08 已通过综合独立验收）

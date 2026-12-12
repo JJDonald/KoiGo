@@ -1,0 +1,215 @@
+# Pure synthetic Koipy 2.x config for v0.3.3 M09 offline command resolution & preview demo.
+# - Uses strictly lossless 64-bit numeric admin/user UIDs, RFC 2606 `.example.invalid` domains,
+#   and fictional placeholder tokens only.
+# - Passes BOTH `migrate check` (0 blockers, 0 unknown fields) AND M06 isolated trial migration
+#   (`migrate plan` / `migrate apply`) cleanly.
+# - Demonstrates:
+#   * Custom command `scan` bound to static template `Probe` (command name != template name)
+#   * Personal private rule `probe` differing only in letter case from template `Probe`
+#   * Cross-owner same-URL isolation (`probe` for User A vs `probe_b` for User B)
+#   * Live revocation isolation (`revoked_sub` owned by User C after revoking User C's use grant)
+#   * Disabled command (`disabled_scan`), plain text-only command (`notice`), `pin: true`, `attachToInvite: false`
+#   * Mismatched-backend template (`MismatchTpl` referencing disabled backend `maint`) -> `needs_backend`
+#   * Same-family `topo` / `analyze` entries & unified `rank`-ordered checks (gofunc + gojajs)
+
+log-level: info
+
+admin:
+  - 9007199254741001
+
+user:
+  - 9007199254741001
+  - 9007199254741002
+  - 9007199254741003
+  - 9007199254741004
+
+bot:
+  bot-token: "9988776600:SYNTHETIC_ONLY_M09_DEMO_TOKEN"
+  api-id: null
+  api-hash: ""
+  autoResetCommands: false
+  strictMode: true
+  antiGroup: true
+  parseMode: DEFAULT
+  echoLimit: 0.8
+  cacheTime: 60
+  inviteGroup:
+    - -1009876543299
+  commands:
+    - name: scan
+      title: "Synthetic Probe Scan"
+      rule: Probe
+      enable: true
+      pin: true
+      attachToInvite: false
+    - name: mismatch
+      title: "Mismatched Backend Template"
+      rule: MismatchTpl
+      enable: true
+    - name: disabled_scan
+      title: "Disabled Custom Command"
+      rule: Probe
+      enable: false
+    - name: notice
+      title: "Static Text Notice"
+      text: "Synthetic notice response only (not a test command)."
+      enable: true
+    - name: topo
+      enable: true
+    - name: analyze
+      enable: true
+
+rules:
+  - name: Probe
+    slaveid:
+      - east
+      - west
+    script:
+      - SPEED_MAX
+      - TEST_PING_CONN
+      - TEST_PING_RTT
+      - SPEED_AVERAGE
+    runtime:
+      duration: 12
+      speedThreads: 2
+      sort: "HTTP升序"
+      includeFilter: "HK"
+      excludeFilter: "Trial"
+
+  - name: MismatchTpl
+    slaveid:
+      - east
+      - maint
+    script:
+      - TEST_PING_RTT
+      - TEST_PING_CONN
+    runtime:
+      sort: "o"
+
+  - name: probe
+    url: "https://sub.example.invalid/shared-synthetic-sub?token=SYNTHETIC_SECRET_ALPHA&mode=clash"
+    owner: 9007199254741002
+    slaveid: west
+    script:
+      - TEST_PING_RTT
+      - TEST_PING_CONN
+    runtime:
+      duration: 6
+      speedThreads: 1
+      sort: "o"
+      includeFilter: "JP"
+      excludeFilter: "Expired"
+
+  - name: probe_b
+    url: "https://sub.example.invalid/shared-synthetic-sub?token=SYNTHETIC_SECRET_ALPHA&mode=clash"
+    owner: 9007199254741003
+    slaveid: east
+
+  - name: revoked_sub
+    url: "https://sub.example.invalid/revoked-synthetic-sub?secret=SYNTHETIC_REVOKED_XYZ"
+    owner: 9007199254741004
+    slaveid: east
+
+scriptConfig:
+  scripts:
+    - name: TEST_PING_RTT
+      type: gofunc
+      enable: true
+      rank: 10
+    - name: TEST_PING_CONN
+      type: gofunc
+      enable: true
+      rank: 20
+    - name: SPEED_AVERAGE
+      type: gofunc
+      enable: true
+      rank: 40
+    - name: SPEED_MAX
+      type: gofunc
+      enable: true
+      rank: 50
+    - name: GEOIP_INBOUND
+      type: gofunc
+      enable: true
+      rank: 60
+    - name: GEOIP_OUTBOUND
+      type: gofunc
+      enable: true
+      rank: 70
+    - name: demo_unlock
+      type: gojajs
+      enable: true
+      rank: 30
+      content: "function handler() { return 'SYNTHETIC_JS_SOURCE_DO_NOT_LEAK'; }"
+
+runtime:
+  duration: 10
+  speedThreads: 1
+  sort: "rtt"
+  pingURL: "https://ping.example.invalid/generate_204"
+  pingAverageOver: 3
+  taskRetry: 1
+  taskTimeout: 8000
+  userMaxThreads: 4
+  adminMaxThreads: 8
+
+slaveConfig:
+  speedScheduling: pipeline
+  slaves:
+    - id: east
+      type: miaospeed
+      address: "east.example.invalid:443"
+      path: "/ws"
+      tls: true
+      skipCertVerify: false
+      mtls: false
+      reverse: false
+      invoker: "100001"
+      token: "synthetic-only-east-token"
+      option:
+        apiVersion: 1
+        downloadDuration: 8
+        downloadThreading: 1
+    - id: west
+      type: miaospeed
+      address: "west.example.invalid:443"
+      path: "/ws"
+      tls: true
+      skipCertVerify: false
+      mtls: false
+      reverse: false
+      invoker: "100001"
+      token: "synthetic-only-west-token"
+      option:
+        apiVersion: 2
+        downloadDuration: 5
+        downloadThreading: 2
+    - id: north
+      type: miaospeed
+      address: "north.example.invalid:443"
+      path: "/ws"
+      tls: true
+      skipCertVerify: false
+      mtls: false
+      reverse: false
+      invoker: "100001"
+      token: "synthetic-only-north-token"
+      option:
+        apiVersion: 1
+        downloadDuration: 15
+        downloadThreading: 2
+    - id: maint
+      type: miaospeed
+      address: "maint.example.invalid:443"
+      path: "/ws"
+      tls: true
+      skipCertVerify: false
+      mtls: false
+      reverse: false
+      invoker: "100001"
+      token: "synthetic-only-maint-token"
+      enable: false
+      option:
+        apiVersion: 1
+        downloadDuration: 10
+        downloadThreading: 1
