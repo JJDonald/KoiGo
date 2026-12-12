@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -68,15 +69,46 @@ func (s *Server) handleTaskEvents(w http.ResponseWriter, r *http.Request) {
 	sub, unsub := s.broker.Subscribe(taskID)
 	defer unsub()
 
+	rc := http.NewResponseController(w)
+	writeChunk := func(chunk string) bool {
+		// R11: Bound every individual SSE write + flush so a frozen/slow reader cannot block the
+		// handler goroutine indefinitely, then clear the deadline immediately so healthy long-lived
+		// SSE connections have no fixed total lifetime.
+		if s.sseWriteTimeout > 0 {
+			_ = rc.SetWriteDeadline(time.Now().Add(s.sseWriteTimeout))
+		}
+		if _, err := io.WriteString(w, chunk); err != nil {
+			return false
+		}
+		flusher.Flush()
+		if s.sseWriteTimeout > 0 {
+			_ = rc.SetWriteDeadline(time.Time{})
+		}
+		return true
+	}
+
 	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
+	if s.sseWriteTimeout > 0 {
+		_ = rc.SetWriteDeadline(time.Now().Add(s.sseWriteTimeout))
+	}
 	flusher.Flush()
+	if s.sseWriteTimeout > 0 {
+		_ = rc.SetWriteDeadline(time.Time{})
+	}
 
 	drain := func() (done bool, ok bool) {
 		for {
+			select {
+			case <-s.shutdownCh:
+				return true, true
+			case <-r.Context().Done():
+				return true, true
+			default:
+			}
 			evs, earliestSeq, curSt, latestSeq, err := s.store.ListEventsAfter(r.Context(), p.ID, taskID, cursor, 200)
 			if err != nil {
 				return true, false
@@ -93,10 +125,9 @@ func (s *Server) handleTaskEvents(w http.ResponseWriter, r *http.Request) {
 				if err != nil {
 					return true, false
 				}
-				if _, err := fmt.Fprintf(w, "id: %d\nevent: reset\ndata: %s\n\n", snap.Seq, string(payload)); err != nil {
+				if !writeChunk(fmt.Sprintf("id: %d\nevent: reset\ndata: %s\n\n", snap.Seq, string(payload))) {
 					return true, false
 				}
-				flusher.Flush()
 				cursor = snap.Seq
 				if snap.Status.IsTerminal() {
 					return true, true
@@ -111,10 +142,9 @@ func (s *Server) handleTaskEvents(w http.ResponseWriter, r *http.Request) {
 				// Ensure single-line JSON data payload per SSE spec.
 				dataLine := strings.ReplaceAll(ev.PublicDeltaJSON, "\n", " ")
 				dataLine = strings.ReplaceAll(dataLine, "\r", " ")
-				if _, err := fmt.Fprintf(w, "id: %d\nevent: %s\ndata: %s\n\n", ev.Seq, ev.Kind, dataLine); err != nil {
+				if !writeChunk(fmt.Sprintf("id: %d\nevent: %s\ndata: %s\n\n", ev.Seq, ev.Kind, dataLine)) {
 					return true, false
 				}
-				flusher.Flush()
 				cursor = ev.Seq
 				if ev.Kind == "task.finished" {
 					return true, true
@@ -153,10 +183,9 @@ func (s *Server) handleTaskEvents(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		case <-heartbeat.C:
-			if _, err := fmt.Fprint(w, ": keepalive\n\n"); err != nil {
+			if !writeChunk(": keepalive\n\n") {
 				return
 			}
-			flusher.Flush()
 		}
 	}
 }

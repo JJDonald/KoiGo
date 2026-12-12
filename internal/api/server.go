@@ -46,27 +46,29 @@ type SourceImporter interface {
 
 // Options configures the HTTP v1 and SSE Server.
 type Options struct {
-	Store        *store.Store
-	Authorizer   *access.Authorizer
-	Scheduler    *scheduler.Scheduler
-	Broker       *events.Broker
-	HMACSecret   []byte
-	MaxBodyBytes int64
-	SSEHeartbeat time.Duration
-	Importer     SourceImporter
+	Store           *store.Store
+	Authorizer      *access.Authorizer
+	Scheduler       *scheduler.Scheduler
+	Broker          *events.Broker
+	HMACSecret      []byte
+	MaxBodyBytes    int64
+	SSEHeartbeat    time.Duration
+	SSEWriteTimeout time.Duration
+	Importer        SourceImporter
 }
 
 // Server serves the KoiGo v0.2 HTTP v1 and SSE API (docs/v0.2-api.md).
 type Server struct {
-	store        *store.Store
-	auth         *access.Authorizer
-	scheduler    *scheduler.Scheduler
-	broker       *events.Broker
-	hmacSecret   []byte
-	maxBodyBytes int64
-	sseHeartbeat time.Duration
-	importer     SourceImporter
-	mux          *http.ServeMux
+	store           *store.Store
+	auth            *access.Authorizer
+	scheduler       *scheduler.Scheduler
+	broker          *events.Broker
+	hmacSecret      []byte
+	maxBodyBytes    int64
+	sseHeartbeat    time.Duration
+	sseWriteTimeout time.Duration
+	importer        SourceImporter
+	mux             *http.ServeMux
 
 	shuttingDown atomic.Bool
 	shutdownOnce sync.Once
@@ -83,17 +85,22 @@ func NewServer(opts Options) *Server {
 	if hb <= 0 {
 		hb = 15 * time.Second
 	}
+	wt := opts.SSEWriteTimeout
+	if wt <= 0 {
+		wt = 10 * time.Second
+	}
 	s := &Server{
-		store:        opts.Store,
-		auth:         opts.Authorizer,
-		scheduler:    opts.Scheduler,
-		broker:       opts.Broker,
-		hmacSecret:   append([]byte(nil), opts.HMACSecret...),
-		maxBodyBytes: maxBody,
-		sseHeartbeat: hb,
-		importer:     opts.Importer,
-		mux:          http.NewServeMux(),
-		shutdownCh:   make(chan struct{}),
+		store:           opts.Store,
+		auth:            opts.Authorizer,
+		scheduler:       opts.Scheduler,
+		broker:          opts.Broker,
+		hmacSecret:      append([]byte(nil), opts.HMACSecret...),
+		maxBodyBytes:    maxBody,
+		sseHeartbeat:    hb,
+		sseWriteTimeout: wt,
+		importer:        opts.Importer,
+		mux:             http.NewServeMux(),
+		shutdownCh:      make(chan struct{}),
 	}
 	s.registerRoutes()
 	return s
@@ -656,16 +663,27 @@ func validIdempotencyKey(k string) bool {
 }
 
 func computeCanonicalRequestHash(secret []byte, ownerID, mode string, backendIDs []string, dlDur int64, dlThreads uint, src *taskSource) string {
-	parts := []string{
-		"req",
+	// R10: Encode every field (including each backend ID and node name/payload) as a distinct
+	// length-prefixed element in store.HMACHash so embedded commas, NULs, or split boundaries
+	// can never collide across semantically distinct requests, while strictly preserving input order.
+	kind := strings.ToLower(strings.TrimSpace(src.Kind))
+	parts := make([]string, 0, 10+len(backendIDs)+len(src.Nodes)*2)
+	parts = append(parts,
+		"req-v2",
 		ownerID,
 		mode,
-		strings.Join(backendIDs, ","),
+		"backends",
+		strconv.Itoa(len(backendIDs)),
+	)
+	parts = append(parts, backendIDs...)
+	parts = append(parts,
+		"download",
 		strconv.FormatInt(dlDur, 10),
 		strconv.FormatUint(uint64(dlThreads), 10),
-		strings.ToLower(strings.TrimSpace(src.Kind)),
-	}
-	switch strings.ToLower(strings.TrimSpace(src.Kind)) {
+		"source",
+		kind,
+	)
+	switch kind {
 	case "inline":
 		parts = append(parts, strconv.Itoa(len(src.Nodes)))
 		for _, n := range src.Nodes {

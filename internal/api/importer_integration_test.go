@@ -190,6 +190,12 @@ func TestHTTPSubStoreImportEndToEndIdempotencyNoSideEffectsAndZeroLeak(t *testin
 		t.Fatalf("disabled subscription expected 403, got %d body=%s", resp.StatusCode, string(b))
 	}
 
+	// 1b. R05: Unknown proxy type ("unsupported-test-only") rejected with 422 before admission -> zero task, zero quota!
+	resp, b = postTask("r05-unknown-proto", `{"backend_ids":["east"],"mode":"ping","source":{"kind":"inline","nodes":[{"name":"demo-node","payload":"name: demo-node\ntype: unsupported-test-only\nserver: ss1.example.invalid\nport: 443\n"}]}}`)
+	if resp.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("unknown protocol expected 422, got %d body=%s", resp.StatusCode, string(b))
+	}
+
 	// 2. Failed Sub-Store import (malformed payload) -> 422, zero secret leakage, zero DB tasks, zero quota consumed!
 	resp, b = postTask("ss-bad-1", `{"backend_ids":["east"],"mode":"ping","source":{"kind":"substore","resource_id":"bad"}}`)
 	if resp.StatusCode != http.StatusUnprocessableEntity {

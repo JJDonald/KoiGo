@@ -21,6 +21,7 @@ const (
 	DefaultServeListen        = "127.0.0.1:8787"
 	DefaultMaxRequestBodySize = 1 << 20 // 1 MiB
 	DefaultSSEHeartbeat       = 15 * time.Second
+	DefaultSSEWriteTimeout    = 10 * time.Second
 	DefaultSSEBufferSize      = 32
 )
 
@@ -32,6 +33,7 @@ type ServeFileConfig struct {
 	GlobalConcurrency   int                      `yaml:"global_concurrency" json:"global_concurrency"`
 	MaxRequestBodyBytes int64                    `yaml:"max_request_body_bytes" json:"max_request_body_bytes"`
 	SSEHeartbeat        string                   `yaml:"sse_heartbeat_interval" json:"sse_heartbeat_interval"`
+	SSEWriteTimeout     string                   `yaml:"sse_write_timeout" json:"sse_write_timeout"`
 	SSEBufferSize       int                      `yaml:"sse_buffer_size" json:"sse_buffer_size"`
 	HealthCheck         HealthCheckConfig        `yaml:"health_check" json:"health_check"`
 	Principals          []access.PrincipalConfig `yaml:"principals" json:"principals"`
@@ -129,6 +131,7 @@ type ResolvedServeConfig struct {
 	GlobalConcurrency   int
 	MaxRequestBodyBytes int64
 	SSEHeartbeat        time.Duration
+	SSEWriteTimeout     time.Duration
 	SSEBufferSize       int
 	HealthEnabled       bool
 	HealthInterval      time.Duration
@@ -190,6 +193,10 @@ func ParseServeConfig(data []byte, baseDir string) (*ResolvedServeConfig, error)
 	sseHeartbeat, err := parseOptionalDuration(fc.SSEHeartbeat, DefaultSSEHeartbeat)
 	if err != nil {
 		return nil, fmt.Errorf("serve config sse_heartbeat_interval: %w", err)
+	}
+	sseWriteTimeout, err := parseOptionalDuration(fc.SSEWriteTimeout, DefaultSSEWriteTimeout)
+	if err != nil {
+		return nil, fmt.Errorf("serve config sse_write_timeout: %w", err)
 	}
 	sseBuf := fc.SSEBufferSize
 	if sseBuf <= 0 {
@@ -327,6 +334,7 @@ func ParseServeConfig(data []byte, baseDir string) (*ResolvedServeConfig, error)
 		GlobalConcurrency:   globalConc,
 		MaxRequestBodyBytes: maxBody,
 		SSEHeartbeat:        sseHeartbeat,
+		SSEWriteTimeout:     sseWriteTimeout,
 		SSEBufferSize:       sseBuf,
 		HealthEnabled:       fc.HealthCheck.Enabled,
 		HealthInterval:      healthInterval,

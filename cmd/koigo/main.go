@@ -20,7 +20,7 @@ import (
 )
 
 const (
-	appVersion = "0.1.0-dev"
+	appVersion = "0.2.0-dev"
 
 	exitOK        = 0
 	exitFailed    = 1
@@ -77,11 +77,12 @@ func versionCommand(stdout io.Writer) int {
 	info := map[string]any{
 		"name":                 "koigo",
 		"version":              appVersion,
+		"wire_client_version":  appVersion,
 		"go_version":           runtime.Version(),
 		"supported_api":        []int{1, 2},
 		"legacy_opt_in_api":    []int{0},
 		"forward_ws_only":      true,
-		"upload_api_v3_status": "gated_off_in_v0.1",
+		"upload_api_v3_status": "gated_off",
 	}
 	b, _ := json.MarshalIndent(info, "", "  ")
 	fmt.Fprintln(stdout, string(b))

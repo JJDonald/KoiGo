@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -138,13 +139,19 @@ func NewRandomID(prefix string) (string, error) {
 	return prefix + "_" + hex.EncodeToString(b[:]), nil
 }
 
-// HMACHash computes a keyed HMAC-SHA256 hex digest over parts separated by NUL bytes.
+// HMACHash computes an unambiguous keyed HMAC-SHA256 hex digest over parts using versioned
+// length-prefixed binary framing so arbitrary embedded delimiters (NUL, commas, newlines)
+// can never alias distinct field boundaries (R10).
 func HMACHash(secret []byte, parts ...string) string {
 	mac := hmac.New(sha256.New, secret)
-	for i, p := range parts {
-		if i > 0 {
-			_, _ = mac.Write([]byte{0})
-		}
+	_, _ = mac.Write([]byte("koigo-hmac-v2\x00"))
+	var countBuf [4]byte
+	binary.BigEndian.PutUint32(countBuf[:], uint32(len(parts)))
+	_, _ = mac.Write(countBuf[:])
+	var lenBuf [8]byte
+	for _, p := range parts {
+		binary.BigEndian.PutUint64(lenBuf[:], uint64(len(p)))
+		_, _ = mac.Write(lenBuf[:])
 		_, _ = mac.Write([]byte(p))
 	}
 	return hex.EncodeToString(mac.Sum(nil))

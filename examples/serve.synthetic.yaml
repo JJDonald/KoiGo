@@ -9,6 +9,7 @@ hmac_secret_env: "KOIGO_HMAC_SECRET"
 global_concurrency: 2
 max_request_body_bytes: 1048576
 sse_heartbeat_interval: "15s"
+sse_write_timeout: "10s"
 sse_buffer_size: 32
 
 # T06：后端受限握手健康探测默认关闭；显式启用时仅执行 WebSocket 握手，不发送测速任务。
@@ -69,7 +70,8 @@ backends:
     max_download_duration_s: 15
     max_download_threads: 4
     task_retry: 0
-    task_timeout_ms: 15000
+    # 注意：Miaospeed 协议上限为 10000 ms（超出将被后端回落到默认值或触发预检告警）
+    task_timeout_ms: 8000
     dial_timeout: "10s"
     write_timeout: "10s"
     idle_timeout: "30s"
@@ -89,7 +91,8 @@ backends:
     ping_address: "https://cp.cloudflare.com/generate_204"
     ping_average_over: 3
     task_retry: 0
-    task_timeout_ms: 15000
+    # 注意：Miaospeed 协议上限为 10000 ms（超出将被后端回落到默认值或触发预检告警）
+    task_timeout_ms: 8000
 
 # T07：受限 HTTPS 订阅导入（默认关闭）
 # 注意：节点 server 域名由远端 Miaospeed 后端解析（见 docs/v0.2-usage.md 信任边界说明）；

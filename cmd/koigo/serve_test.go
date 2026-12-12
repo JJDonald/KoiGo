@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -504,5 +505,236 @@ backends:
 	}
 	if q.NodesUsed != 1 || q.NodesReserved != 0 {
 		t.Fatalf("quota mismatch after shutdown (A used=1, B released reserved=0): got %+v", q)
+	}
+}
+
+// TestServeSubprocessHelper acts as the real OS subprocess entry point when invoked with
+// KOIGO_TEST_SUBPROCESS_CONFIG set, allowing TestServeRealSubprocessKillAndCrashRecovery to
+// exercise genuine OS process termination (Process.Kill) and SQLite WAL recovery across processes.
+func TestServeSubprocessHelper(t *testing.T) {
+	cfgPath := os.Getenv("KOIGO_TEST_SUBPROCESS_CONFIG")
+	if cfgPath == "" {
+		return
+	}
+	code := runMain(context.Background(), []string{"serve", "--config", cfgPath}, os.Stdout, os.Stderr)
+	os.Exit(code)
+}
+
+// TestServeRealSubprocessKillAndCrashRecovery starts a genuine child process running `koigo serve`,
+// leaves Task A running (held mid-upgrade) and Task B queued, brutally kills the process via
+// Process.Kill() (no graceful shutdown), then starts a second child process on the SAME SQLite DB
+// and verifies: zero backend resubmits, consistent unit/task/slot stats, SSE replay, and exact quota.
+func TestServeRealSubprocessKillAndCrashRecovery(t *testing.T) {
+	rawLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rawLn.Close()
+
+	var tcpAccepts atomic.Int32
+	firstAccepted := make(chan struct{})
+	var firstOnce sync.Once
+	go func() {
+		for {
+			conn, err := rawLn.Accept()
+			if err != nil {
+				return
+			}
+			tcpAccepts.Add(1)
+			go func(c net.Conn) {
+				defer c.Close()
+				buf := make([]byte, 512)
+				_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+				_, _ = c.Read(buf)
+				firstOnce.Do(func() { close(firstAccepted) })
+				// Keep socket open until peer dies.
+				_, _ = io.Copy(io.Discard, c)
+			}(conn)
+		}
+	}()
+
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "crash.db")
+	listen1 := reserveFreeLoopbackAddr(t)
+	cfg1 := filepath.Join(dir, "serve1.yaml")
+	writeCfg := func(path, listen string) {
+		yml := fmt.Sprintf(`
+listen: %s
+db_path: %s
+hmac_secret_env: SUBPROC_HMAC
+global_concurrency: 2
+subscription_import:
+  enabled: false
+  allowed_node_domain_suffixes: ["example.invalid"]
+principals:
+  - id: alice
+    role: user
+    token_env: SUBPROC_ALICE
+    allowed_backends: ["east"]
+    allowed_modes: ["ping"]
+    max_concurrency: 2
+    max_queue_depth: 5
+    max_nodes_per_task: 10
+    daily_node_unit_limit: 50
+backends:
+  - id: east
+    name: East
+    address: ws://%s/ws
+    token_env: SUBPROC_BE_TOK
+    invoker: "1"
+    allowed_modes: ["ping"]
+    api_version: 1
+    max_concurrency: 1
+    dial_timeout: "20s"
+`, listen, filepath.ToSlash(dbPath), rawLn.Addr().String())
+		if err := os.WriteFile(path, []byte(yml), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeCfg(cfg1, listen1)
+
+	spawnSubproc := func(cfgPath string) (*exec.Cmd, *syncBuffer) {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestServeSubprocessHelper$")
+		cmd.Env = append(os.Environ(),
+			"KOIGO_TEST_SUBPROCESS_CONFIG="+cfgPath,
+			"SUBPROC_HMAC=subproc-hmac-secret-at-least-16-bytes",
+			"SUBPROC_ALICE=subproc-alice-bearer-token",
+			"SUBPROC_BE_TOK=subproc-backend-secret-token",
+		)
+		var out syncBuffer
+		cmd.Stdout = &out
+		cmd.Stderr = &out
+		if err := cmd.Start(); err != nil {
+			t.Fatalf("failed to start child serve process: %v", err)
+		}
+		return cmd, &out
+	}
+
+	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+	waitReady := func(base string, logs *syncBuffer) {
+		for i := 0; i < 120; i++ {
+			if resp, err := client.Get(base + "/healthz"); err == nil {
+				_, _ = io.Copy(io.Discard, resp.Body)
+				_ = resp.Body.Close()
+				if resp.StatusCode == 200 {
+					return
+				}
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		t.Fatalf("child serve at %s never became ready; logs:\n%s", base, logs.String())
+	}
+
+	// 1. Start first real child process, submit A (running) and B (queued), then brutally Kill()!
+	cmd1, logs1 := spawnSubproc(cfg1)
+	base1 := "http://" + listen1
+	waitReady(base1, logs1)
+
+	postTask := func(base, idem string) string {
+		body := `{"backend_ids":["east"],"mode":"ping","source":{"kind":"inline","nodes":[{"name":"demo-node","payload":"name: demo-node\ntype: trojan\nserver: node1.example.invalid\nport: 443\n"}]}}`
+		req, _ := http.NewRequest(http.MethodPost, base+"/v1/tasks", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer subproc-alice-bearer-token")
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Idempotency-Key", idem)
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusAccepted {
+			t.Fatalf("POST %s expected 202, got %d body=%s", idem, resp.StatusCode, string(b))
+		}
+		var br store.TaskBrief
+		_ = json.Unmarshal(b, &br)
+		return br.ID
+	}
+
+	taskA := postTask(base1, "crash-a")
+	select {
+	case <-firstAccepted:
+	case <-time.After(4 * time.Second):
+		_ = cmd1.Process.Kill()
+		t.Fatalf("backend never received Task A Upgrade; logs:\n%s", logs1.String())
+	}
+	taskB := postTask(base1, "crash-b")
+	time.Sleep(60 * time.Millisecond)
+
+	// Genuine ungraceful OS kill (no Shutdown hook runs!).
+	if err := cmd1.Process.Kill(); err != nil {
+		t.Fatalf("kill child 1: %v", err)
+	}
+	_ = cmd1.Wait()
+
+	dialsBeforeRestart := tcpAccepts.Load()
+	if dialsBeforeRestart != 1 {
+		t.Fatalf("expected 1 dial before crash, got %d", dialsBeforeRestart)
+	}
+
+	// 2. Start second real child process against the EXACT SAME SQLite database!
+	listen2 := reserveFreeLoopbackAddr(t)
+	cfg2 := filepath.Join(dir, "serve2.yaml")
+	writeCfg(cfg2, listen2)
+	cmd2, logs2 := spawnSubproc(cfg2)
+	defer func() {
+		_ = cmd2.Process.Kill()
+		_ = cmd2.Wait()
+	}()
+	base2 := "http://" + listen2
+	waitReady(base2, logs2)
+
+	// Allow scheduler loop time to tick; MUST produce ZERO new dials!
+	time.Sleep(150 * time.Millisecond)
+	if got := tcpAccepts.Load(); got != dialsBeforeRestart {
+		t.Fatalf("crash recovery re-dialed backend: before=%d after=%d", dialsBeforeRestart, got)
+	}
+
+	// Verify both A and B are interrupted with matching summary, unit stats, slot status, and SSE replay!
+	for _, id := range []string{taskA, taskB} {
+		req, _ := http.NewRequest(http.MethodGet, base2+"/v1/tasks/"+id, nil)
+		req.Header.Set("Authorization", "Bearer subproc-alice-bearer-token")
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		var snap store.TaskSnapshot
+		_ = json.Unmarshal(b, &snap)
+		if snap.Status != store.TaskInterrupted || snap.Summary.Missing != 1 ||
+			snap.Units[0].Stats.MissingSlots != 1 || snap.Units[0].Slots[0].Status != "missing" {
+			t.Fatalf("recovered task %s inconsistent: %s", id, string(b))
+		}
+
+		// Replay SSE from seq 0: must include slot.updated(missing) and task.finished!
+		evReq, _ := http.NewRequest(http.MethodGet, base2+"/v1/tasks/"+id+"/events", nil)
+		evReq.Header.Set("Authorization", "Bearer subproc-alice-bearer-token")
+		evResp, err := client.Do(evReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		evBytes, _ := io.ReadAll(evResp.Body)
+		_ = evResp.Body.Close()
+		if !strings.Contains(string(evBytes), "event: slot.updated") ||
+			!strings.Contains(string(evBytes), `"status":"missing"`) ||
+			!strings.Contains(string(evBytes), "event: task.finished") {
+			t.Fatalf("recovered SSE replay for %s incomplete:\n%s", id, string(evBytes))
+		}
+	}
+
+	// Terminate child 2 and inspect persisted quota directly in SQLite (A used=1, B released reserved=0).
+	_ = cmd2.Process.Kill()
+	_ = cmd2.Wait()
+	stVerify, err := store.Open(context.Background(), dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stVerify.Close()
+	q, err := stVerify.GetQuotaDaily(context.Background(), "alice", time.Now().UTC().Format("2006-01-02"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if q.NodesUsed != 1 || q.NodesReserved != 0 {
+		t.Fatalf("quota after real crash recovery mismatch (want used=1 reserved=0): got %+v", q)
 	}
 }

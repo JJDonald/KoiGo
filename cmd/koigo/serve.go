@@ -98,14 +98,15 @@ func serveCommand(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	}
 
 	apiSrv := api.NewServer(api.Options{
-		Store:        st,
-		Authorizer:   auth,
-		Scheduler:    sched,
-		Broker:       broker,
-		HMACSecret:   cfg.HMACSecret,
-		MaxBodyBytes: cfg.MaxRequestBodyBytes,
-		SSEHeartbeat: cfg.SSEHeartbeat,
-		Importer:     imp,
+		Store:           st,
+		Authorizer:      auth,
+		Scheduler:       sched,
+		Broker:          broker,
+		HMACSecret:      cfg.HMACSecret,
+		MaxBodyBytes:    cfg.MaxRequestBodyBytes,
+		SSEHeartbeat:    cfg.SSEHeartbeat,
+		SSEWriteTimeout: cfg.SSEWriteTimeout,
+		Importer:        imp,
 	})
 
 	ln, err := net.Listen("tcp", cfg.Listen)
