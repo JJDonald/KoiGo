@@ -67,17 +67,16 @@ type PublicBackendInfo struct {
 
 // SubmitRequest carries a validated, authenticated task submission for atomic admission and scheduling.
 type SubmitRequest struct {
-	Principal         *access.Principal
-	IdemHash          string
-	RequestHash       string
-	LegacyIdemHash    string
-	LegacyRequestHash string
-	Mode              string
-	BackendIDs        []string
-	Nodes             []miaospeed.RequestNode
-	SourceKind        string
-	DownloadDuration  int64
-	DownloadThreads   uint
+	Principal        *access.Principal
+	IdemHash         string
+	RequestHash      string
+	LegacyIdem       *store.LegacyIdemCheck
+	Mode             string
+	BackendIDs       []string
+	Nodes            []miaospeed.RequestNode
+	SourceKind       string
+	DownloadDuration int64
+	DownloadThreads  uint
 }
 
 type taskPayload struct {
@@ -388,19 +387,18 @@ func (s *Scheduler) SubmitTask(ctx context.Context, req SubmitRequest) (store.Ad
 	}
 
 	admitRes, err := s.store.AdmitTask(ctx, store.AdmitInput{
-		OwnerID:           req.Principal.ID,
-		IdemHash:          req.IdemHash,
-		RequestHash:       req.RequestHash,
-		LegacyIdemHash:    req.LegacyIdemHash,
-		LegacyRequestHash: req.LegacyRequestHash,
-		Mode:              req.Mode,
-		BackendIDs:        req.BackendIDs,
-		DisplayAliases:    aliases,
-		PublicOptions:     pubOpts,
-		DownloadDuration:  req.DownloadDuration,
-		DownloadThreads:   req.DownloadThreads,
-		Limits:            req.Principal.QuotaLimits(),
-		Now:               time.Now().UTC(),
+		OwnerID:          req.Principal.ID,
+		IdemHash:         req.IdemHash,
+		RequestHash:      req.RequestHash,
+		LegacyIdem:       req.LegacyIdem,
+		Mode:             req.Mode,
+		BackendIDs:       req.BackendIDs,
+		DisplayAliases:   aliases,
+		PublicOptions:    pubOpts,
+		DownloadDuration: req.DownloadDuration,
+		DownloadThreads:  req.DownloadThreads,
+		Limits:           req.Principal.QuotaLimits(),
+		Now:              time.Now().UTC(),
 	})
 	if err != nil {
 		// R06: Genuine SQLite write/commit faults halt dispatching; business errors (409/429) and

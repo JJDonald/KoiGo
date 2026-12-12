@@ -380,15 +380,23 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Compute keyed idempotency and normalized request digests (preserving input order!).
-	// Also compute pre-R10 (937d122) legacy v1 hashes strictly for read-only lookup on upgraded DBs (R10).
+	// Also construct a structurally verified legacy v1 lookup check for upgraded DBs (R10).
 	idemHash := store.HMACHash(s.hmacSecret, "idem", p.ID, idemKey)
 	requestHash := computeCanonicalRequestHash(s.hmacSecret, p.ID, mode, normBackends, dlDuration, dlThreads, req.Source)
-	legacyIdemHash := store.HMACHashLegacyV1(s.hmacSecret, "idem", p.ID, idemKey)
-	legacyRequestHash := computeLegacyV1RequestHashIfUnambiguous(s.hmacSecret, p.ID, mode, normBackends, dlDuration, dlThreads, req.Source)
+	legacyCheck := &store.LegacyIdemCheck{
+		IdemHash:         store.HMACHashLegacyV1(s.hmacSecret, "idem", p.ID, idemKey),
+		RequestHash:      computeLegacyV1RequestHashIfNoNUL(s.hmacSecret, p.ID, mode, normBackends, dlDuration, dlThreads, req.Source),
+		Mode:             mode,
+		BackendIDs:       normBackends,
+		SourceKind:       srcKind,
+		NodeCount:        len(req.Source.Nodes),
+		DownloadDuration: dlDuration,
+		DownloadThreads:  dlThreads,
+	}
 
 	// Pre-import & pre-health idempotency check (docs/v0.2-storage.md §1 & docs/v0.2-api.md):
 	// replay BEFORE any dynamic backend health rejection or network import!
-	if brief, found, err := s.store.LookupIdempotency(r.Context(), p.ID, idemHash, requestHash, legacyIdemHash, legacyRequestHash); err != nil {
+	if brief, found, err := s.store.LookupIdempotency(r.Context(), p.ID, idemHash, requestHash, legacyCheck); err != nil {
 		if errors.Is(err, store.ErrIdempotencyConflict) {
 			writeError(w, http.StatusConflict, "idempotency_conflict", "Idempotency-Key reused with different request parameters", reqID)
 			return
@@ -469,17 +477,16 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 	}
 
 	admitRes, err := s.scheduler.SubmitTask(r.Context(), scheduler.SubmitRequest{
-		Principal:         p,
-		IdemHash:          idemHash,
-		RequestHash:       requestHash,
-		LegacyIdemHash:    legacyIdemHash,
-		LegacyRequestHash: legacyRequestHash,
-		Mode:              mode,
-		BackendIDs:        normBackends,
-		Nodes:             nodes,
-		SourceKind:        srcKind,
-		DownloadDuration:  dlDuration,
-		DownloadThreads:   dlThreads,
+		Principal:        p,
+		IdemHash:         idemHash,
+		RequestHash:      requestHash,
+		LegacyIdem:       legacyCheck,
+		Mode:             mode,
+		BackendIDs:       normBackends,
+		Nodes:            nodes,
+		SourceKind:       srcKind,
+		DownloadDuration: dlDuration,
+		DownloadThreads:  dlThreads,
 	})
 	if err != nil {
 		switch {
@@ -702,15 +709,16 @@ func computeCanonicalRequestHash(secret []byte, ownerID, mode string, backendIDs
 	return store.HMACHash(secret, parts...)
 }
 
-// computeLegacyV1RequestHashIfUnambiguous reproduces the pre-R10 (commit 937d122) request_hash
-// ONLY when the request contains no legacy delimiter ambiguity (no commas in backend_ids and no
-// NUL bytes in any string field). Returns "" if ambiguous so upgraded DBs conservatively return 409 (R10).
-func computeLegacyV1RequestHashIfUnambiguous(secret []byte, ownerID, mode string, backendIDs []string, dlDur int64, dlThreads uint, src *taskSource) string {
+// computeLegacyV1RequestHashIfNoNUL reproduces the pre-R10 (commit 937d122) request_hash
+// when no field contains embedded NUL bytes. Comma ambiguity across backend_ids (such as legacy
+// single ["east,west"] vs new dual ["east","west"]) is eliminated in store.lookupIdempotencyRow
+// by structurally verifying stored public_options_json.backend_ids AND units ORDER BY ordinal (R10).
+func computeLegacyV1RequestHashIfNoNUL(secret []byte, ownerID, mode string, backendIDs []string, dlDur int64, dlThreads uint, src *taskSource) string {
 	if strings.ContainsRune(ownerID, 0) || strings.ContainsRune(mode, 0) {
 		return ""
 	}
 	for _, bid := range backendIDs {
-		if strings.ContainsAny(bid, ",\x00") {
+		if strings.ContainsRune(bid, 0) {
 			return ""
 		}
 	}

@@ -173,9 +173,22 @@ func HMACHashLegacyV1(secret []byte, parts ...string) string {
 
 type rowQuerier interface {
 	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
 }
 
-func lookupIdempotencyRow(ctx context.Context, q rowQuerier, ownerID, idemHash, requestHash, legacyIdemHash, legacyRequestHash string) (TaskBrief, bool, error) {
+func stringSlicesEqual(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func lookupIdempotencyRow(ctx context.Context, q rowQuerier, ownerID, idemHash, requestHash string, legacy *LegacyIdemCheck) (TaskBrief, bool, error) {
 	var id, reqHash, status string
 	var seq int64
 	err := q.QueryRowContext(ctx,
@@ -193,18 +206,56 @@ func lookupIdempotencyRow(ctx context.Context, q rowQuerier, ownerID, idemHash, 
 	}
 
 	// Backward-compatible lookup for rows written by pre-R10 versions (937d122) using legacy v1 idem_hash:
-	// - If legacyRequestHash is non-empty (no delimiter ambiguity) AND matches stored request_hash -> safe 200 replay.
-	// - Otherwise (different request body or ambiguous delimiter content) -> conservative 409 conflict.
-	if legacyIdemHash != "" && legacyIdemHash != idemHash {
+	// In addition to matching legacy request_hash, we MUST structurally verify stored mode,
+	// public_options_json (exact ordered backend_ids array, source_kind, download params, and inline
+	// node_count) AND units ordered by ordinal so a legacy single backend ["east,west"] can NEVER
+	// alias a new multi-backend ["east","west"] request (R10).
+	if legacy != nil && legacy.IdemHash != "" && legacy.IdemHash != idemHash {
+		var storedMode, storedOptsJSON string
 		err = q.QueryRowContext(ctx,
-			`SELECT id, request_hash, status, seq FROM tasks WHERE owner_id = ? AND idem_hash = ?`,
-			ownerID, legacyIdemHash,
-		).Scan(&id, &reqHash, &status, &seq)
+			`SELECT id, request_hash, status, seq, mode, public_options_json FROM tasks WHERE owner_id = ? AND idem_hash = ?`,
+			ownerID, legacy.IdemHash,
+		).Scan(&id, &reqHash, &status, &seq, &storedMode, &storedOptsJSON)
 		if err == nil {
-			if legacyRequestHash != "" && reqHash == legacyRequestHash {
-				return TaskBrief{ID: id, Status: TaskStatus(status), Seq: seq}, true, nil
+			if legacy.RequestHash == "" || reqHash != legacy.RequestHash {
+				return TaskBrief{}, false, ErrIdempotencyConflict
 			}
-			return TaskBrief{}, false, ErrIdempotencyConflict
+			var storedOpts PublicTaskOptions
+			if uErr := json.Unmarshal([]byte(storedOptsJSON), &storedOpts); uErr != nil {
+				return TaskBrief{}, false, ErrIdempotencyConflict
+			}
+			if storedMode != legacy.Mode ||
+				storedOpts.SourceKind != legacy.SourceKind ||
+				storedOpts.DownloadDuration != legacy.DownloadDuration ||
+				storedOpts.DownloadThreads != legacy.DownloadThreads ||
+				!stringSlicesEqual(storedOpts.BackendIDs, legacy.BackendIDs) {
+				return TaskBrief{}, false, ErrIdempotencyConflict
+			}
+			if legacy.SourceKind == "inline" && legacy.NodeCount > 0 && storedOpts.NodeCount != legacy.NodeCount {
+				return TaskBrief{}, false, ErrIdempotencyConflict
+			}
+			// Cross-check exact ordered backend_ids against persisted units rows as well.
+			uRows, qErr := q.QueryContext(ctx, `SELECT backend_id FROM units WHERE task_id = ? ORDER BY ordinal ASC`, id)
+			if qErr != nil {
+				return TaskBrief{}, false, qErr
+			}
+			var unitBackends []string
+			for uRows.Next() {
+				var bid string
+				if sErr := uRows.Scan(&bid); sErr != nil {
+					_ = uRows.Close()
+					return TaskBrief{}, false, sErr
+				}
+				unitBackends = append(unitBackends, bid)
+			}
+			_ = uRows.Close()
+			if rErr := uRows.Err(); rErr != nil {
+				return TaskBrief{}, false, rErr
+			}
+			if !stringSlicesEqual(unitBackends, legacy.BackendIDs) {
+				return TaskBrief{}, false, ErrIdempotencyConflict
+			}
+			return TaskBrief{ID: id, Status: TaskStatus(status), Seq: seq}, true, nil
 		}
 		if !errors.Is(err, sql.ErrNoRows) {
 			return TaskBrief{}, false, err
@@ -213,11 +264,11 @@ func lookupIdempotencyRow(ctx context.Context, q rowQuerier, ownerID, idemHash, 
 	return TaskBrief{}, false, nil
 }
 
-// LookupIdempotency checks (owner_id, idem_hash) — including backward-compatible legacy v1 hashes —
-// BEFORE network import. Returns (brief, true, nil) on exact match, ErrIdempotencyConflict on mismatch
-// or ambiguous legacy match, or (zero, false, nil) if not found (R10).
-func (s *Store) LookupIdempotency(ctx context.Context, ownerID, idemHash, requestHash, legacyIdemHash, legacyRequestHash string) (TaskBrief, bool, error) {
-	return lookupIdempotencyRow(ctx, s.db, ownerID, idemHash, requestHash, legacyIdemHash, legacyRequestHash)
+// LookupIdempotency checks (owner_id, idem_hash) — including structurally verified backward-compatible
+// legacy v1 hashes — BEFORE network import. Returns (brief, true, nil) on verified match,
+// ErrIdempotencyConflict on mismatch or unprovable legacy equivalence, or (zero, false, nil) if not found (R10).
+func (s *Store) LookupIdempotency(ctx context.Context, ownerID, idemHash, requestHash string, legacy *LegacyIdemCheck) (TaskBrief, bool, error) {
+	return lookupIdempotencyRow(ctx, s.db, ownerID, idemHash, requestHash, legacy)
 }
 
 // AdmitTask atomically checks idempotency, principal queue depth, and UTC daily quota,
@@ -279,8 +330,8 @@ func (s *Store) AdmitTask(ctx context.Context, in AdmitInput) (AdmitResult, erro
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	// 1. Re-check idempotency (both v2 and legacy v1 keys) atomically inside write transaction (R10).
-	if brief, found, err := lookupIdempotencyRow(ctx, tx, in.OwnerID, in.IdemHash, in.RequestHash, in.LegacyIdemHash, in.LegacyRequestHash); err != nil {
+	// 1. Re-check idempotency (both v2 and structurally verified legacy v1 keys) atomically inside write transaction (R10).
+	if brief, found, err := lookupIdempotencyRow(ctx, tx, in.OwnerID, in.IdemHash, in.RequestHash, in.LegacyIdem); err != nil {
 		if errors.Is(err, ErrIdempotencyConflict) {
 			return AdmitResult{}, ErrIdempotencyConflict
 		}

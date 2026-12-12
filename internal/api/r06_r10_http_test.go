@@ -148,6 +148,90 @@ func TestR10CrossVersionLegacyIdempotencyUpgradeCompatibility(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+
+	// R10 round-3 edge cases:
+	// (A) Legacy single comma-containing backend ["east,west"] (inline + substore)
+	// (B) Legacy real dual backends ["east", "west"]
+	// Notice both compute the EXACT SAME legacy v1 strings.Join(backendIDs, ",") == "east,west"!
+	legacyCommaIdem := store.HMACHashLegacyV1(hmacSecret, "idem", "alice", "legacy-comma-single")
+	legacyCommaReq := store.HMACHashLegacyV1(hmacSecret, "req", "alice", "ping", "east,west", "0", "0", "inline", "1", "demo-node", nodePayload)
+	admLegacyComma, err := st.AdmitTask(context.Background(), store.AdmitInput{
+		OwnerID:        "alice",
+		IdemHash:       legacyCommaIdem,
+		RequestHash:    legacyCommaReq,
+		Mode:           "ping",
+		BackendIDs:     []string{"east,west"},
+		DisplayAliases: []string{"demo-node"},
+		PublicOptions:  store.PublicTaskOptions{BackendIDs: []string{"east,west"}, NodeCount: 1, SourceKind: "inline"},
+		Limits:         store.QuotaLimits{MaxQueueDepth: 10, DailyNodeUnitLimit: 100},
+		Now:            now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ClaimUnit(context.Background(), admLegacyComma.UnitIDs[0], now); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.FinishUnit(context.Background(), store.FinishUnitInput{
+		TaskID: admLegacyComma.Task.ID, UnitID: admLegacyComma.UnitIDs[0],
+		Status: store.TaskFailed, ReasonCode: "no_usable_results", Now: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	legacyDualIdem := store.HMACHashLegacyV1(hmacSecret, "idem", "alice", "legacy-dual-ew")
+	legacyDualReq := store.HMACHashLegacyV1(hmacSecret, "req", "alice", "ping", "east,west", "0", "0", "inline", "1", "demo-node", nodePayload)
+	admLegacyDual, err := st.AdmitTask(context.Background(), store.AdmitInput{
+		OwnerID:        "alice",
+		IdemHash:       legacyDualIdem,
+		RequestHash:    legacyDualReq,
+		Mode:           "ping",
+		BackendIDs:     []string{"east", "west"},
+		DisplayAliases: []string{"demo-node"},
+		PublicOptions:  store.PublicTaskOptions{BackendIDs: []string{"east", "west"}, NodeCount: 1, SourceKind: "inline"},
+		Limits:         store.QuotaLimits{MaxQueueDepth: 10, DailyNodeUnitLimit: 100},
+		Now:            now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, uid := range admLegacyDual.UnitIDs {
+		if _, err := st.ClaimUnit(context.Background(), uid, now); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := st.FinishUnit(context.Background(), store.FinishUnitInput{
+			TaskID: admLegacyDual.Task.ID, UnitID: uid,
+			Status: store.TaskSucceeded, FinalFrameReceived: true, Now: now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	legacySubStoreCommaIdem := store.HMACHashLegacyV1(hmacSecret, "idem", "alice", "legacy-substore-comma")
+	legacySubStoreCommaReq := store.HMACHashLegacyV1(hmacSecret, "req", "alice", "ping", "east,west", "0", "0", "substore", "demo")
+	admLegacySSComma, err := st.AdmitTask(context.Background(), store.AdmitInput{
+		OwnerID:        "alice",
+		IdemHash:       legacySubStoreCommaIdem,
+		RequestHash:    legacySubStoreCommaReq,
+		Mode:           "ping",
+		BackendIDs:     []string{"east,west"},
+		DisplayAliases: []string{"demo-node"},
+		PublicOptions:  store.PublicTaskOptions{BackendIDs: []string{"east,west"}, NodeCount: 1, SourceKind: "substore"},
+		Limits:         store.QuotaLimits{MaxQueueDepth: 10, DailyNodeUnitLimit: 100},
+		Now:            now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ClaimUnit(context.Background(), admLegacySSComma.UnitIDs[0], now); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.FinishUnit(context.Background(), store.FinishUnitInput{
+		TaskID: admLegacySSComma.Task.ID, UnitID: admLegacySSComma.UnitIDs[0],
+		Status: store.TaskSucceeded, FinalFrameReceived: true, Now: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
 	if err := st.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -162,7 +246,7 @@ func TestR10CrossVersionLegacyIdempotencyUpgradeCompatibility(t *testing.T) {
 	t.Setenv("R10_UPG_ALICE", "r10-upg-alice-token")
 	auth, err := access.NewAuthorizer([]access.PrincipalConfig{{
 		ID: "alice", Role: "user", TokenEnv: "R10_UPG_ALICE",
-		AllowedBackends: []string{"east"}, AllowedModes: []string{"ping"},
+		AllowedBackends: []string{"east", "west", "east,west"}, AllowedModes: []string{"ping"},
 		MaxConcurrency: 2, MaxQueueDepth: 10, MaxNodesPerTask: 10, DailyNodeUnitLimit: 100,
 		AllowedSubStoreResources: []string{"demo", "other"},
 	}})
@@ -171,11 +255,23 @@ func TestR10CrossVersionLegacyIdempotencyUpgradeCompatibility(t *testing.T) {
 	}
 	broker := events.NewBroker(16)
 	tracker := health.NewTracker(3, 2)
-	sched, err := scheduler.New(st2, broker, tracker, 2, []scheduler.BackendSpec{{
-		ID: "east", Name: "East", AdminEnabled: true, AllowedModes: []string{"ping"},
-		APIVersion: miaospeed.APIV1, Invoker: "1", MaxConcurrency: 1,
-		Endpoint: miaospeed.EndpointConfig{Address: "ws" + strings.TrimPrefix(wsSrv.URL, "http"), Token: "tok"},
-	}})
+	sched, err := scheduler.New(st2, broker, tracker, 2, []scheduler.BackendSpec{
+		{
+			ID: "east", Name: "East", AdminEnabled: true, AllowedModes: []string{"ping"},
+			APIVersion: miaospeed.APIV1, Invoker: "1", MaxConcurrency: 1,
+			Endpoint: miaospeed.EndpointConfig{Address: "ws" + strings.TrimPrefix(wsSrv.URL, "http"), Token: "tok"},
+		},
+		{
+			ID: "west", Name: "West", AdminEnabled: true, AllowedModes: []string{"ping"},
+			APIVersion: miaospeed.APIV1, Invoker: "1", MaxConcurrency: 1,
+			Endpoint: miaospeed.EndpointConfig{Address: "ws" + strings.TrimPrefix(wsSrv.URL, "http"), Token: "tok"},
+		},
+		{
+			ID: "east,west", Name: "EastCommaWest", AdminEnabled: true, AllowedModes: []string{"ping"},
+			APIVersion: miaospeed.APIV1, Invoker: "1", MaxConcurrency: 1,
+			Endpoint: miaospeed.EndpointConfig{Address: "ws" + strings.TrimPrefix(wsSrv.URL, "http"), Token: "tok"},
+		},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -262,6 +358,50 @@ func TestR10CrossVersionLegacyIdempotencyUpgradeCompatibility(t *testing.T) {
 	if resp.StatusCode != http.StatusConflict {
 		t.Fatalf("legacy substore conflict expected 409, got %d", resp.StatusCode)
 	}
+	// 4b. R10 round-3 comma-backend & dual-backend ordering checks!
+	dualEWBody := `{"backend_ids":["east","west"],"mode":"ping","source":{"kind":"inline","nodes":[{"name":"demo-node","payload":` + string(inlinePayloadJSON) + `}]}}`
+	dualWEBody := `{"backend_ids":["west","east"],"mode":"ping","source":{"kind":"inline","nodes":[{"name":"demo-node","payload":` + string(inlinePayloadJSON) + `}]}}`
+	singleCommaBody := `{"backend_ids":["east,west"],"mode":"ping","source":{"kind":"inline","nodes":[{"name":"demo-node","payload":` + string(inlinePayloadJSON) + `}]}}`
+
+	// Old single ["east,west"] replayed as new dual ["east","west"] MUST return 409!
+	resp, b = post("legacy-comma-single", dualEWBody)
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("R10 regression: legacy single [east,west] replayed as dual [east, west] expected 409, got %d body=%s", resp.StatusCode, string(b))
+	}
+	// Old single ["east,west"] replayed as exact same single ["east,west"] returns 200 original ID!
+	resp, b = post("legacy-comma-single", singleCommaBody)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("legacy single [east,west] exact replay expected 200, got %d body=%s", resp.StatusCode, string(b))
+	}
+	_ = json.Unmarshal(b, &br)
+	if br.ID != admLegacyComma.Task.ID {
+		t.Fatalf("legacy single [east,west] replay returned wrong ID: got %s want %s", br.ID, admLegacyComma.Task.ID)
+	}
+	// Old dual ["east","west"] replayed in SAME order ["east","west"] returns 200 original ID!
+	resp, b = post("legacy-dual-ew", dualEWBody)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("legacy dual [east, west] same-order replay expected 200, got %d body=%s", resp.StatusCode, string(b))
+	}
+	_ = json.Unmarshal(b, &br)
+	if br.ID != admLegacyDual.Task.ID {
+		t.Fatalf("legacy dual [east, west] replay returned wrong ID: got %s want %s", br.ID, admLegacyDual.Task.ID)
+	}
+	// Old dual ["east","west"] replayed in REVERSED order ["west","east"] MUST return 409!
+	resp, _ = post("legacy-dual-ew", dualWEBody)
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("legacy dual [east, west] reversed order expected 409, got %d", resp.StatusCode)
+	}
+	// Old dual ["east","west"] replayed as single ["east,west"] MUST return 409!
+	resp, _ = post("legacy-dual-ew", singleCommaBody)
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("legacy dual [east, west] replayed as single [east,west] expected 409, got %d", resp.StatusCode)
+	}
+	// Old substore single ["east,west"] replayed as dual ["east","west"] MUST return 409 BEFORE any Sub-Store fetch!
+	resp, _ = post("legacy-substore-comma", `{"backend_ids":["east","west"],"mode":"ping","source":{"kind":"substore","resource_id":"demo"}}`)
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("legacy substore single [east,west] vs dual [east, west] expected 409, got %d", resp.StatusCode)
+	}
+
 	if ssFetches.Load() != 0 || wsDials.Load() != 0 {
 		t.Fatalf("legacy replay/conflict must cause ZERO substore fetches and ZERO dials: ss=%d ws=%d", ssFetches.Load(), wsDials.Load())
 	}
@@ -270,11 +410,14 @@ func TestR10CrossVersionLegacyIdempotencyUpgradeCompatibility(t *testing.T) {
 		t.Fatalf("legacy replay/conflict mutated quota: before=%+v after=%+v", qBefore, qAfterLegacy)
 	}
 
-	// 5. Direct AdmitTask (simulating concurrent race bypassing pre-import check) also recognizes legacy key!
+	// 5. Direct AdmitTask (simulating concurrent race bypassing pre-import check) also enforces structural legacy checks!
 	v2Idem := store.HMACHash(hmacSecret, "idem", "alice", "legacy-inline-key")
 	directReplay, err := st2.AdmitTask(context.Background(), store.AdmitInput{
 		OwnerID: "alice", IdemHash: v2Idem, RequestHash: "v2-req",
-		LegacyIdemHash: legacyInlineIdem, LegacyRequestHash: legacyInlineReq,
+		LegacyIdem: &store.LegacyIdemCheck{
+			IdemHash: legacyInlineIdem, RequestHash: legacyInlineReq,
+			Mode: "ping", BackendIDs: []string{"east"}, SourceKind: "inline", NodeCount: 1,
+		},
 		Mode: "ping", BackendIDs: []string{"east"}, DisplayAliases: []string{"demo-node"},
 		Limits: store.QuotaLimits{MaxQueueDepth: 10, DailyNodeUnitLimit: 100}, Now: now,
 	})
@@ -283,11 +426,27 @@ func TestR10CrossVersionLegacyIdempotencyUpgradeCompatibility(t *testing.T) {
 	}
 	if _, err := st2.AdmitTask(context.Background(), store.AdmitInput{
 		OwnerID: "alice", IdemHash: v2Idem, RequestHash: "v2-req",
-		LegacyIdemHash: legacyInlineIdem, LegacyRequestHash: "different-legacy-req",
+		LegacyIdem: &store.LegacyIdemCheck{
+			IdemHash: legacyInlineIdem, RequestHash: "different-legacy-req",
+			Mode: "ping", BackendIDs: []string{"east"}, SourceKind: "inline", NodeCount: 1,
+		},
 		Mode: "ping", BackendIDs: []string{"east"}, DisplayAliases: []string{"demo-node"},
 		Limits: store.QuotaLimits{MaxQueueDepth: 10, DailyNodeUnitLimit: 100}, Now: now,
 	}); !errors.Is(err, store.ErrIdempotencyConflict) {
 		t.Fatalf("AdmitTask write-tx legacy conflict expected ErrIdempotencyConflict, got %v", err)
+	}
+	// Direct AdmitTask write-tx MUST ALSO reject legacy single ["east,west"] vs incoming dual ["east","west"]!
+	v2CommaIdem := store.HMACHash(hmacSecret, "idem", "alice", "legacy-comma-single")
+	if _, err := st2.AdmitTask(context.Background(), store.AdmitInput{
+		OwnerID: "alice", IdemHash: v2CommaIdem, RequestHash: "v2-req-dual",
+		LegacyIdem: &store.LegacyIdemCheck{
+			IdemHash: legacyCommaIdem, RequestHash: legacyCommaReq,
+			Mode: "ping", BackendIDs: []string{"east", "west"}, SourceKind: "inline", NodeCount: 1,
+		},
+		Mode: "ping", BackendIDs: []string{"east", "west"}, DisplayAliases: []string{"demo-node"},
+		Limits: store.QuotaLimits{MaxQueueDepth: 10, DailyNodeUnitLimit: 100}, Now: now,
+	}); !errors.Is(err, store.ErrIdempotencyConflict) {
+		t.Fatalf("AdmitTask write-tx legacy single [east,west] vs dual [east, west] expected ErrIdempotencyConflict, got %v", err)
 	}
 
 	// 6. Brand new key on upgraded DB -> 202 (v2 hash), replay -> 200, diff -> 409!

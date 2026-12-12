@@ -230,21 +230,34 @@ type PublicTaskOptions struct {
 	DownloadThreads  uint     `json:"download_threads,omitempty"`
 }
 
+// LegacyIdemCheck holds pre-R10 (commit 937d122) legacy v1 idempotency lookup inputs alongside
+// structural request fields verified against persisted tasks/units rows so comma-containing
+// legacy backend IDs (e.g. ["east,west"] vs ["east","west"]) can never alias (R10).
+type LegacyIdemCheck struct {
+	IdemHash         string
+	RequestHash      string
+	Mode             string
+	BackendIDs       []string
+	SourceKind       string
+	NodeCount        int // > 0 for inline; 0 for subscription/substore pre-import checks
+	DownloadDuration int64
+	DownloadThreads  uint
+}
+
 // AdmitInput carries all validated parameters for atomic task admission.
 type AdmitInput struct {
-	OwnerID           string
-	IdemHash          string
-	RequestHash       string
-	LegacyIdemHash    string
-	LegacyRequestHash string
-	Mode              string
-	BackendIDs        []string
-	DisplayAliases    []string
-	PublicOptions     PublicTaskOptions
-	DownloadDuration  int64
-	DownloadThreads   uint
-	Limits            QuotaLimits
-	Now               time.Time
+	OwnerID          string
+	IdemHash         string
+	RequestHash      string
+	LegacyIdem       *LegacyIdemCheck
+	Mode             string
+	BackendIDs       []string
+	DisplayAliases   []string
+	PublicOptions    PublicTaskOptions
+	DownloadDuration int64
+	DownloadThreads  uint
+	Limits           QuotaLimits
+	Now              time.Time
 }
 
 // AdmitResult is returned after AdmitTask commits (either new creation or idempotent replay).
