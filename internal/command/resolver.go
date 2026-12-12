@@ -515,10 +515,21 @@ func (r *Resolver) Resolve(ctx context.Context, in ResolveInput) *ResolvedPlan {
 		hasPosExclude = true
 	}
 
+	safePreviewSourceCategory := func(cat string) string {
+		switch cat {
+		case "none", "reply_candidate", "https_url", "private_rule", "substore_alias",
+			"ambiguous", "reply_document", "reply_https_url", "plaintext_http_url",
+			"direct_proxy_uri", "age_encrypted":
+			return cat
+		default:
+			return "none"
+		}
+	}
+
 	rejectSourceSelection := func(category, code, msg string) {
 		blocked = true
 		plan.preview.Source = PreviewSource{
-			Category: category,
+			Category: safePreviewSourceCategory(category),
 			Resolved: false,
 			Status:   "blocked",
 		}
@@ -547,28 +558,37 @@ func (r *Resolver) Resolve(ctx context.Context, in ResolveInput) *ResolvedPlan {
 		return found
 	}
 
-	// Reject malformed explicit source selection immediately (kind without ref or ref without kind, or unknown kind).
+	// Reject malformed explicit source selection immediately: ALWAYS validate the SourceKind allowlist
+	// BEFORE checking SourceRef emptiness so raw unvalidated SourceKind strings can NEVER enter PlanPreview.
 	if hasSourceSelection {
 		switch {
 		case selKind == "":
 			rejectSourceSelection("none", "selection_source_kind_missing", "显式来源选择缺少来源种类（source_kind），拒绝猜测")
-		case selRef == "":
-			rejectSourceSelection(selKind, "selection_source_ref_missing", "显式来源选择缺少来源引用（source_ref），拒绝猜测")
 		case selKind != "reply_candidate" && selKind != "https_url" && selKind != "private_rule" && selKind != "substore_alias":
 			rejectSourceSelection("none", "selection_source_kind_invalid", "显式来源选择包含未识别的来源种类，拒绝静默回退")
+		case selRef == "":
+			rejectSourceSelection(selKind, "selection_source_ref_missing", "显式来源选择缺少来源引用（source_ref），拒绝猜测")
 		}
 	}
 
 	if !blocked {
 		switch {
-		case hasReplyCandidates && in.Reply.UseAsSource:
-			// Spec §3.2: adapter explicitly selected reply as source -> pos[0] is any non-empty placeholder, pos[1..2] are filters.
+		case in.Reply.UseAsSource:
+			// Spec §3.2: adapter explicitly selected reply as source -> pos[0] is STRICTLY a placeholder
+			// (pos[1..2] are include/exclude filters). Even when reply candidates are empty, NEVER fall back
+			// to interpreting pos[0] as a personal private rule or URL!
 			if len(posArgs) >= 1 {
 				plan.preview.Source.PlaceholderUsed = true
 			}
 			plan.preview.Source.CandidateCount = len(in.Reply.Candidates)
 			if hasSourceSelection {
 				chosenReply = validateReplySelection()
+			} else if !in.Reply.Present || len(in.Reply.Candidates) == 0 {
+				plan.preview.Source.Category = "none"
+				plan.preview.Source.Resolved = false
+				plan.preview.Source.Status = "needs_source"
+				markMissing(MissingSource)
+				addDiag("reply_source_no_candidates", "warning", "source", "已指定回复消息作为来源，但当前回复不含可用候选内容（占位符不会回退为私人规则或 URL）")
 			} else if len(in.Reply.Candidates) == 1 {
 				c := in.Reply.Candidates[0]
 				chosenReply = &c

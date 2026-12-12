@@ -1776,3 +1776,167 @@ func TestM09_R03_SpeedCheckPrecedenceAndTopoPreservation(t *testing.T) {
 		}
 	}
 }
+
+func TestM09_Round2_EmptyUseAsSourceReplyAndInvalidSourceKindSanitization(t *testing.T) {
+	ctx := context.Background()
+	env := newM09Env(t, "")
+	actor := dmActor(m09UserAUID)
+
+	emptyUseReply := ReplyContext{Present: true, UseAsSource: true, Candidates: nil}
+	oneDocUseReply := ReplyContext{
+		Present:     true,
+		UseAsSource: true,
+		Candidates: []ReplyAttachment{
+			{ID: "att#1", Kind: "document", Filename: "doc1.yaml", SizeBytes: 256, HasContent: true},
+		},
+	}
+
+	// --- R01 Round-2 Residual: UseAsSource=true with 0 candidates MUST NEVER fall back to pos[0] ---
+	for _, cmd := range []string{
+		"/scan probe HK Trial",
+		"/scan https://example.invalid/sub HK Trial",
+		"/scan x HK Trial",
+	} {
+		// With 0 candidates: MUST return needs_source (never private_rule / https_url / source_private_rule_not_found),
+		// executable=false, PlaceholderUsed=true, AND preserve pos[1..2] filters (HK / Trial)!
+		pZero := env.res.Resolve(ctx, ResolveInput{
+			Actor:   actor,
+			RawText: cmd,
+			Reply:   emptyUseReply,
+			Now:     env.now,
+		})
+		pvZero := pZero.Preview()
+		if pvZero.Status != StatusNeedsSelection || !reflect.DeepEqual(pvZero.MissingItems, []string{MissingSource}) ||
+			pvZero.Capabilities.Executable || pvZero.Source.Category != "none" || !pvZero.Source.PlaceholderUsed ||
+			!hasDiagCode(pvZero.Diagnostics, "reply_source_no_candidates") ||
+			hasDiagCode(pvZero.Diagnostics, "source_private_rule_not_found") {
+			t.Fatalf("UseAsSource=true with 0 candidates for %q MUST require source without fallback or rule lookup: %+v", cmd, pvZero)
+		}
+		if !pvZero.Filters.IncludeConfigured || pvZero.Filters.IncludeSource != "positional" ||
+			!pvZero.Filters.ExcludeConfigured || pvZero.Filters.ExcludeSource != "positional" ||
+			pZero.private.includePattern != "HK" || pZero.private.excludePattern != "Trial" {
+			t.Fatalf("UseAsSource=true with 0 candidates for %q MUST preserve positional include/exclude filters: prev=%+v inc=%q exc=%q",
+				cmd, pvZero.Filters, pZero.private.includePattern, pZero.private.excludePattern)
+		}
+
+		// Control: same command with 1 valid reply doc still selects reply_document with filters intact!
+		pOne := env.res.Resolve(ctx, ResolveInput{
+			Actor:   actor,
+			RawText: cmd,
+			Reply:   oneDocUseReply,
+			Now:     env.now,
+		})
+		if pOne.Status() != StatusCandidateReady || pOne.Preview().Source.Category != "reply_document" ||
+			pOne.Preview().Source.ReplyRef != "att#1" || !pOne.Preview().Source.PlaceholderUsed ||
+			pOne.private.includePattern != "HK" || pOne.private.excludePattern != "Trial" {
+			t.Fatalf("UseAsSource=true with 1 doc for %q must select att#1 with filters: %+v", cmd, pOne.Preview())
+		}
+	}
+
+	// Explicit stale reply attachment ID with UseAsSource=true & 0 candidates MUST still block!
+	pStaleID := env.res.Resolve(ctx, ResolveInput{
+		Actor:     actor,
+		RawText:   "/scan probe HK Trial",
+		Reply:     emptyUseReply,
+		Selection: SelectionOverrides{SourceKind: "reply_candidate", SourceRef: "att#old"},
+		Now:       env.now,
+	})
+	if pStaleID.Status() != StatusBlocked || pStaleID.Preview().Capabilities.Executable ||
+		!hasDiagCode(pStaleID.Preview().Diagnostics, "reply_candidate_not_found") {
+		t.Fatalf("UseAsSource=true + 0 candidates + stale reply_candidate ID MUST block: %+v", pStaleID.Preview())
+	}
+
+	// Explicit non-reply selection with UseAsSource=true & 0 candidates MUST still block (never switch to private_rule)!
+	pWrongKindEmpty := env.res.Resolve(ctx, ResolveInput{
+		Actor:     actor,
+		RawText:   "/scan probe HK Trial",
+		Reply:     emptyUseReply,
+		Selection: SelectionOverrides{SourceKind: "private_rule", SourceRef: "probe"},
+		Now:       env.now,
+	})
+	if pWrongKindEmpty.Status() != StatusBlocked || pWrongKindEmpty.Preview().Capabilities.Executable ||
+		!hasDiagCode(pWrongKindEmpty.Preview().Diagnostics, "selection_source_not_in_candidates") {
+		t.Fatalf("UseAsSource=true + 0 candidates + private_rule selection MUST block: %+v", pWrongKindEmpty.Preview())
+	}
+
+	// Control: normal no-reply positional input still works cleanly.
+	pNormRule := env.res.Resolve(ctx, ResolveInput{Actor: actor, RawText: "/scan probe HK Trial", Now: env.now})
+	if pNormRule.Status() != StatusCandidateReady || pNormRule.Preview().Source.Category != "private_rule" {
+		t.Fatalf("normal no-reply /scan probe HK Trial must succeed: %+v", pNormRule.Preview())
+	}
+	pNormURL := env.res.Resolve(ctx, ResolveInput{Actor: actor, RawText: "/scan https://example.invalid/sub HK Trial", Now: env.now})
+	if pNormURL.Status() != StatusCandidateReady || pNormURL.Preview().Source.Category != "https_url" {
+		t.Fatalf("normal no-reply /scan https://example.invalid/sub HK Trial must succeed: %+v", pNormURL.Preview())
+	}
+
+	// --- R02 Round-2 Residual: Invalid Selection.SourceKind (with empty OR non-empty SourceRef) MUST NOT leak ---
+	const badKindMarker = "DEMO_MARKER_R02_R2_991"
+	badKindURL := "https://example.invalid/" + badKindMarker
+
+	for _, tc := range []struct {
+		name      string
+		sel       SelectionOverrides
+		wantCat   string
+		wantCode  string
+		forbidStr []string
+	}{
+		{
+			name:      "invalid_kind_empty_ref",
+			sel:       SelectionOverrides{SourceKind: badKindURL, SourceRef: ""},
+			wantCat:   "none",
+			wantCode:  "selection_source_kind_invalid",
+			forbidStr: []string{badKindMarker, "example.invalid"},
+		},
+		{
+			name:      "invalid_kind_non_empty_ref",
+			sel:       SelectionOverrides{SourceKind: badKindURL, SourceRef: "https://example.invalid/REF_SECRET_992"},
+			wantCat:   "none",
+			wantCode:  "selection_source_kind_invalid",
+			forbidStr: []string{badKindMarker, "REF_SECRET_992", "example.invalid"},
+		},
+		{
+			name:      "valid_kind_reply_candidate_empty_ref",
+			sel:       SelectionOverrides{SourceKind: "reply_candidate", SourceRef: ""},
+			wantCat:   "reply_candidate",
+			wantCode:  "selection_source_ref_missing",
+			forbidStr: []string{badKindMarker, "example.invalid"},
+		},
+		{
+			name:      "valid_kind_private_rule_empty_ref",
+			sel:       SelectionOverrides{SourceKind: "private_rule", SourceRef: ""},
+			wantCat:   "private_rule",
+			wantCode:  "selection_source_ref_missing",
+			forbidStr: []string{badKindMarker, "example.invalid"},
+		},
+		{
+			name:      "empty_kind_non_empty_ref",
+			sel:       SelectionOverrides{SourceKind: "", SourceRef: "https://example.invalid/" + badKindMarker},
+			wantCat:   "none",
+			wantCode:  "selection_source_kind_missing",
+			forbidStr: []string{badKindMarker, "example.invalid"},
+		},
+	} {
+		p := env.res.Resolve(ctx, ResolveInput{
+			Actor:     actor,
+			RawText:   "/scan",
+			Selection: tc.sel,
+			Now:       env.now,
+		})
+		pv := p.Preview()
+		if pv.Status != StatusBlocked || pv.Capabilities.Executable || pv.Source.Category != tc.wantCat ||
+			!hasDiagCode(pv.Diagnostics, tc.wantCode) {
+			t.Fatalf("%s: expected blocked cat=%q code=%q, got %+v", tc.name, tc.wantCat, tc.wantCode, pv)
+		}
+		rawJSON, err := json.Marshal(pv)
+		if err != nil {
+			t.Fatalf("%s: json.Marshal(Preview): %v", tc.name, err)
+		}
+		s := string(rawJSON)
+		sLower := strings.ToLower(s)
+		for _, m := range tc.forbidStr {
+			if strings.Contains(s, m) || strings.Contains(sLower, strings.ToLower(m)) {
+				t.Fatalf("%s: PlanPreview JSON leaked marker %q:\n%s", tc.name, m, s)
+			}
+		}
+	}
+}
