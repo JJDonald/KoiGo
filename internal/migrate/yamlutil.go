@@ -126,11 +126,9 @@ type UnknownEntry struct {
 	rawNode    *yaml.Node
 }
 
-// LoadYAMLRoot reads a YAML file strictly read-only, rejects malformed YAML, alias bombs,
-// empty/non-mapping roots, and duplicate mapping keys anywhere in the document.
-// Underlying YAML parser text is NEVER leaked into diagnostics so sensitive values on bad lines
-// cannot escape into stdout/stderr.
-func LoadYAMLRoot(path string, col *Collector) (*yaml.Node, bool) {
+// ReadConfigSnapshot reads a YAML file strictly read-only into an immutable byte slice,
+// enforcing regular-file and MaxConfigFileBytes checks without leaking file contents or paths.
+func ReadConfigSnapshot(path string, col *Collector) ([]byte, bool) {
 	f, err := os.Open(path)
 	if err != nil {
 		col.Add("config_unreadable", SeverityError, "config", "--config",
@@ -168,6 +166,13 @@ func LoadYAMLRoot(path string, col *Collector) (*yaml.Node, bool) {
 			"配置文件体积超过离线预检上限（16 MiB）")
 		return nil, false
 	}
+	return data, true
+}
+
+// ParseYAMLRootBytes parses an already-read YAML snapshot, rejecting malformed YAML, alias bombs,
+// empty/non-mapping roots, multi-document streams, and duplicate mapping keys anywhere in the document.
+// Underlying YAML parser text is NEVER leaked into diagnostics.
+func ParseYAMLRootBytes(data []byte, col *Collector) (*yaml.Node, bool) {
 	if len(bytes.TrimSpace(data)) == 0 {
 		col.Add("yaml_empty_document", SeverityError, "yaml", "$",
 			"配置文件为空，缺少顶层映射")
@@ -229,6 +234,18 @@ func LoadYAMLRoot(path string, col *Collector) (*yaml.Node, bool) {
 	}
 
 	return root, true
+}
+
+// LoadYAMLRoot reads a YAML file strictly read-only, rejects malformed YAML, alias bombs,
+// empty/non-mapping roots, and duplicate mapping keys anywhere in the document.
+// Underlying YAML parser text is NEVER leaked into diagnostics so sensitive values on bad lines
+// cannot escape into stdout/stderr.
+func LoadYAMLRoot(path string, col *Collector) (*yaml.Node, bool) {
+	data, ok := ReadConfigSnapshot(path, col)
+	if !ok {
+		return nil, false
+	}
+	return ParseYAMLRootBytes(data, col)
 }
 
 func extractYAMLErrorLine(err error) int {

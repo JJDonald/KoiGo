@@ -8,7 +8,7 @@ import (
 )
 
 // CurrentSchemaVersion is the latest SQLite schema version supported by this binary.
-const CurrentSchemaVersion = 2
+const CurrentSchemaVersion = 3
 
 type migration struct {
 	version int
@@ -102,6 +102,101 @@ var schemaMigrations = []migration{
 			`CREATE INDEX IF NOT EXISTS idx_tasks_owner_created ON tasks(owner_id, created_at DESC, id DESC);`,
 			`CREATE INDEX IF NOT EXISTS idx_tasks_status_created ON tasks(status, created_at);`,
 			`CREATE INDEX IF NOT EXISTS idx_units_backend_status_task ON units(backend_id, status, task_id);`,
+		},
+	},
+	{
+		version: 3,
+		stmts: []string{
+			`CREATE TABLE db_metadata (
+				key TEXT PRIMARY KEY,
+				value TEXT NOT NULL,
+				updated_at INTEGER NOT NULL
+			);`,
+			`CREATE TABLE migration_runs (
+				id TEXT PRIMARY KEY,
+				plan_id TEXT NOT NULL UNIQUE,
+				policy_version TEXT NOT NULL,
+				schema_version INTEGER NOT NULL CHECK(schema_version >= 3),
+				format_version INTEGER NOT NULL CHECK(format_version >= 1),
+				data_key_id TEXT NOT NULL,
+				index_key_id TEXT NOT NULL,
+				key_check_digest TEXT NOT NULL,
+				source_sha256 TEXT NOT NULL,
+				counts_json TEXT NOT NULL,
+				receipt_json TEXT NOT NULL,
+				created_at INTEGER NOT NULL
+			);`,
+			`CREATE TABLE identities (
+				id TEXT PRIMARY KEY,
+				kind TEXT NOT NULL CHECK(kind IN ('tg_uid','tg_group','tg_username_pending')),
+				lookup_hmac TEXT NOT NULL,
+				owner_namespace_id TEXT NOT NULL UNIQUE,
+				revision INTEGER NOT NULL DEFAULT 1 CHECK(revision >= 0),
+				profile_enc TEXT NOT NULL,
+				source TEXT NOT NULL,
+				migration_run_id TEXT REFERENCES migration_runs(id) ON DELETE RESTRICT,
+				created_at INTEGER NOT NULL,
+				updated_at INTEGER NOT NULL,
+				UNIQUE(kind, lookup_hmac)
+			);`,
+			`CREATE TABLE grants (
+				identity_id TEXT NOT NULL REFERENCES identities(id) ON DELETE RESTRICT,
+				permission TEXT NOT NULL CHECK(permission IN ('admin','use','full_ip','invite_group')),
+				enabled INTEGER NOT NULL CHECK(enabled IN (0,1)),
+				source TEXT NOT NULL,
+				expires_at INTEGER,
+				revision INTEGER NOT NULL CHECK(revision >= 1),
+				migration_run_id TEXT REFERENCES migration_runs(id) ON DELETE RESTRICT,
+				created_at INTEGER NOT NULL,
+				updated_at INTEGER NOT NULL,
+				PRIMARY KEY(identity_id, permission)
+			);`,
+			`CREATE INDEX IF NOT EXISTS idx_grants_permission_enabled ON grants(permission, enabled);`,
+			`CREATE TABLE private_rules (
+				id TEXT PRIMARY KEY,
+				owner_identity_id TEXT NOT NULL REFERENCES identities(id) ON DELETE RESTRICT,
+				name_hmac TEXT NOT NULL,
+				name_fold_hmac TEXT NOT NULL,
+				status TEXT NOT NULL CHECK(status IN ('active','quarantined','disabled')),
+				quarantine_reason TEXT NOT NULL DEFAULT '',
+				payload_enc TEXT NOT NULL,
+				migration_run_id TEXT NOT NULL REFERENCES migration_runs(id) ON DELETE RESTRICT,
+				created_at INTEGER NOT NULL,
+				updated_at INTEGER NOT NULL,
+				UNIQUE(owner_identity_id, name_hmac)
+			);`,
+			`CREATE INDEX IF NOT EXISTS idx_private_rules_name_hmac ON private_rules(name_hmac);`,
+			`CREATE INDEX IF NOT EXISTS idx_private_rules_name_fold_hmac ON private_rules(name_fold_hmac);`,
+			`CREATE INDEX IF NOT EXISTS idx_private_rules_owner_status ON private_rules(owner_identity_id, status);`,
+			`CREATE TABLE static_name_reservations (
+				id TEXT PRIMARY KEY,
+				kind TEXT NOT NULL CHECK(kind IN ('rule_template')),
+				name_hmac TEXT NOT NULL,
+				name_fold_hmac TEXT NOT NULL,
+				source_ref TEXT NOT NULL,
+				migration_run_id TEXT NOT NULL REFERENCES migration_runs(id) ON DELETE RESTRICT,
+				created_at INTEGER NOT NULL,
+				UNIQUE(kind, name_hmac)
+			);`,
+			`CREATE INDEX IF NOT EXISTS idx_static_name_reservations_fold ON static_name_reservations(kind, name_fold_hmac);`,
+			`CREATE TABLE grant_operations (
+				id TEXT PRIMARY KEY,
+				caller_id TEXT NOT NULL,
+				idem_hash TEXT NOT NULL,
+				request_hash TEXT NOT NULL,
+				operation_type TEXT NOT NULL,
+				identity_id TEXT REFERENCES identities(id) ON DELETE RESTRICT,
+				permission TEXT NOT NULL DEFAULT '',
+				enabled INTEGER CHECK(enabled IS NULL OR enabled IN (0,1)),
+				expires_at INTEGER,
+				changed INTEGER NOT NULL CHECK(changed IN (0,1)),
+				result_revision INTEGER NOT NULL CHECK(result_revision >= 0),
+				reason_code TEXT NOT NULL DEFAULT '',
+				receipt_json TEXT NOT NULL,
+				created_at INTEGER NOT NULL,
+				UNIQUE(caller_id, idem_hash)
+			);`,
+			`CREATE INDEX IF NOT EXISTS idx_grant_operations_identity_created ON grant_operations(identity_id, created_at DESC);`,
 		},
 	},
 }

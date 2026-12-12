@@ -108,20 +108,21 @@ func TestStoreOpenLockMigrationsAndRollback(t *testing.T) {
 		defer rawDB.Close()
 
 		badList := append([]migration{}, schemaMigrations...)
+		nextVer := CurrentSchemaVersion + 1
 		badList = append(badList, migration{
-			version: 3,
+			version: nextVer,
 			stmts: []string{
 				`CREATE TABLE temp_should_rollback(id INTEGER PRIMARY KEY);`,
 				`THIS IS INVALID SQL SYNTAX;`,
 			},
 		})
 		if err := runMigrationSet(ctx, rawDB, badList); err == nil {
-			t.Fatal("expected migration v3 to fail")
+			t.Fatalf("expected migration v%d to fail", nextVer)
 		}
 		var maxVer int
 		_ = rawDB.QueryRowContext(ctx, `SELECT COALESCE(MAX(version), 0) FROM schema_migrations`).Scan(&maxVer)
 		if maxVer != CurrentSchemaVersion {
-			t.Fatalf("schema version after failed v3 = %d, want %d", maxVer, CurrentSchemaVersion)
+			t.Fatalf("schema version after failed v%d = %d, want %d", nextVer, maxVer, CurrentSchemaVersion)
 		}
 		var tblCount int
 		_ = rawDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='temp_should_rollback'`).Scan(&tblCount)

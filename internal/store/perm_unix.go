@@ -118,3 +118,66 @@ func enforcePrivateAuxFiles(absPath string) error {
 	}
 	return nil
 }
+
+// checkExistingTargetPermissions validates an already-existing target file and its parent directory
+// strictly read-only without mutating permissions or creating any files.
+func checkExistingTargetPermissions(absPath string) error {
+	info, err := os.Lstat(absPath)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return ErrTargetNotRegularFile
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		return fmt.Errorf("%w: existing target file requires mode 0600", ErrTargetPermissionsInvalid)
+	}
+	dirInfo, err := os.Lstat(filepath.Dir(absPath))
+	if err != nil {
+		return fmt.Errorf("stat target parent directory: %w", err)
+	}
+	if !dirInfo.IsDir() {
+		return ErrTargetNotRegularFile
+	}
+	if dirInfo.Mode().Perm()&0o077 != 0 {
+		return fmt.Errorf("%w: existing target directory requires mode 0700", ErrTargetPermissionsInvalid)
+	}
+	return nil
+}
+
+// checkNewTargetParentPermissions validates that if the target's parent directory (or any existing
+// ancestor leaf where target directly sits) already exists, it has private 0700 mode without mutating it.
+func checkNewTargetParentPermissions(dir string) error {
+	info, err := os.Lstat(dir)
+	if os.IsNotExist(err) {
+		// Parent does not exist yet; ensure first existing ancestor is a directory (not a file/symlink).
+		cur := filepath.Dir(dir)
+		for {
+			st, stErr := os.Lstat(cur)
+			if stErr == nil {
+				if !st.IsDir() {
+					return ErrTargetNotRegularFile
+				}
+				return nil
+			}
+			if !os.IsNotExist(stErr) {
+				return fmt.Errorf("stat target ancestor: %w", stErr)
+			}
+			parent := filepath.Dir(cur)
+			if parent == cur {
+				return nil
+			}
+			cur = parent
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("stat target parent directory: %w", err)
+	}
+	if !info.IsDir() {
+		return ErrTargetNotRegularFile
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		return fmt.Errorf("%w: existing target directory requires mode 0700", ErrTargetPermissionsInvalid)
+	}
+	return nil
+}

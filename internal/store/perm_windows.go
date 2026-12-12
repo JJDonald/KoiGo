@@ -45,3 +45,30 @@ func preparePrivateDBFile(absPath string) error {
 func enforcePrivateAuxFiles(_ string) error {
 	return nil
 }
+
+// checkExistingTargetPermissions validates that an existing target is a regular file (not dir/symlink).
+func checkExistingTargetPermissions(absPath string) error {
+	info, err := os.Lstat(absPath)
+	if err != nil {
+		return err
+	}
+	if info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return ErrTargetNotRegularFile
+	}
+	return nil
+}
+
+// checkNewTargetParentPermissions validates that if the parent directory exists, it is a directory.
+func checkNewTargetParentPermissions(dir string) error {
+	info, err := os.Lstat(dir)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("stat target parent directory: %w", err)
+	}
+	if !info.IsDir() {
+		return ErrTargetNotRegularFile
+	}
+	return nil
+}

@@ -50,7 +50,7 @@ func runMain(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	case "serve":
 		return serveCommand(ctx, args[1:], stdout, stderr)
 	case "migrate":
-		return migrateCommand(args[1:], stdout, stderr)
+		return migrateCommand(ctx, args[1:], stdout, stderr)
 	case "version", "-v", "--version":
 		return versionCommand(stdout)
 	case "help", "-h", "--help":
@@ -72,6 +72,10 @@ Usage:
   koigo serve         --config <file>                            Start single-instance HTTP/SSE multi-backend task service
   koigo migrate check --config <koipy.yaml> [--resources <root>] [--format text|json]
                                                                  Read-only offline compatibility check for Koipy config
+  koigo migrate plan  --config <koipy.yaml> --target <trial.db> --key-env <ENV> --index-key-env <ENV> [--format text|json]
+                                                                 Read-only dynamic migration plan (writes zero files)
+  koigo migrate apply --config <koipy.yaml> --target <trial.db> --key-env <ENV> --index-key-env <ENV> --expect-plan <id> [--format text|json]
+                                                                 Isolated single-transaction trial import into SQLite
   koigo version                                                  Print build and supported protocol version info
 
 Run 'koigo <command> --help' for command-specific flags.`)
