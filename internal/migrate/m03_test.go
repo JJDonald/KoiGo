@@ -80,19 +80,19 @@ slaveConfig:
 		sev  Severity
 		path string
 	}{
-		{"dispatch_mode_pipeline_v02_gap", SeverityWarning, "slaveConfig.dispatchMode"},
+		{"dispatch_mode_pipeline_v02_gap", SeverityWarning, "slaveConfig.speedScheduling"},
 		{"backend_path_defaulted", SeverityInfo, "slaveConfig.slaves[0].path"},
-		{"backend_tls_ca_configured", SeverityInfo, "slaveConfig.slaves[0].ca"},
-		{"backend_tls_mtls_configured", SeverityInfo, "slaveConfig.slaves[0].clientCert"},
+		{"backend_tls_ca_configured", SeverityInfo, "slaveConfig.slaves[0].caCertFile"},
+		{"backend_tls_mtls_configured", SeverityInfo, "slaveConfig.slaves[0].clientCertFile"},
 		{"backend_http_proxy_configured", SeverityInfo, "slaveConfig.slaves[0].httpProxy"},
 		{"backend_upload_capability_not_enabled", SeverityWarning, "slaveConfig.slaves[0].upload"},
 		{"backend_token_empty", SeverityBlocker, "slaveConfig.slaves[1].token"},
 		{"backend_buildtoken_cannot_replace_token", SeverityWarning, "slaveConfig.slaves[1].buildtoken"},
 		{"backend_transport_plaintext", SeverityWarning, "slaveConfig.slaves[1].tls"},
 		{"backend_tls_skip_verify", SeverityWarning, "slaveConfig.slaves[1].skipCertVerify"},
-		{"backend_invoker_derived_from_admin", SeverityInfo, "slaveConfig.slaves[1].invoker"},
+		{"backend_invoker_undetermined", SeverityWarning, "slaveConfig.slaves[1].invoker"},
 		{"backend_reverse_unsupported", SeverityBlocker, "slaveConfig.slaves[2].type"},
-		{"backend_mtls_incomplete", SeverityBlocker, "slaveConfig.slaves[3].clientCert"},
+		{"backend_mtls_incomplete", SeverityBlocker, "slaveConfig.slaves[3].clientCertFile"},
 		{"backend_socks5_proxy_unsupported", SeverityBlocker, "slaveConfig.slaves[4].socks5Proxy"},
 		{"backend_api_v3_unsupported", SeverityBlocker, "slaveConfig.slaves[5].apiVersion"},
 	}
@@ -205,11 +205,11 @@ slaveConfig:
 		sev  Severity
 		path string
 	}{
-		{"dispatch_mode_sequential_v02_gap", SeverityWarning, "slaveConfig.dispatchMode"},
+		{"dispatch_mode_sequential_v02_gap", SeverityWarning, "slaveConfig.speedScheduling"},
 		{"runtime_duration_exceeds_user_limit", SeverityWarning, "runtime.duration"},
 		{"runtime_threads_exceeds_user_limit", SeverityWarning, "runtime.speedThreads"},
 		{"runtime_task_timeout_exceeds_protocol_cap", SeverityWarning, "runtime.taskTimeout"},
-		{"runtime_dns_configured", SeverityInfo, "runtime.dnsServers"},
+		{"runtime_dns_configured", SeverityInfo, "runtime.dnsServer"},
 		{"runtime_dns_inject_unsupported_in_v02", SeverityWarning, "runtime.enableDNSInject"},
 		{"runtime_stun_configured", SeverityInfo, "runtime.stunURL"},
 		{"runtime_regex_re2_incompatible", SeverityWarning, "runtime.includeFilter"},

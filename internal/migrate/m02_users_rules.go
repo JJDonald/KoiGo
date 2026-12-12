@@ -64,16 +64,15 @@ type AnalyzedCommand struct {
 }
 
 type m02Result struct {
-	HasAdmins        bool
-	CanDeriveInvoker bool
-	Identities       map[string]*AnalyzedIdentity
-	AdminKeys        map[string]bool
-	UserKeys         map[string]bool
-	InviteGroupKeys  map[string]bool
-	Rules            []AnalyzedRule
-	ExactRuleIndex   map[string][]int // exact raw rule name -> indices
-	LowerRuleIndex   map[string][]int // lowercased rule name -> indices
-	Commands         []AnalyzedCommand
+	HasAdmins       bool
+	Identities      map[string]*AnalyzedIdentity
+	AdminKeys       map[string]bool
+	UserKeys        map[string]bool
+	InviteGroupKeys map[string]bool
+	Rules           []AnalyzedRule
+	ExactRuleIndex  map[string][]int // exact raw rule name -> indices
+	LowerRuleIndex  map[string][]int // lowercased rule name -> indices
+	Commands        []AnalyzedCommand
 }
 
 func identityKey(e IdentityEntry) (string, bool) {
@@ -127,9 +126,6 @@ func analyzeM02(doc *KoipyDoc, counts *Counts, col *Collector) *m02Result {
 			IsAdmin:  true,
 			IntVal:   e.IntVal,
 			NormUser: e.NormUser,
-		}
-		if e.Kind == IdentityInt64UID || e.Kind == IdentityUsername {
-			res.CanDeriveInvoker = true
 		}
 	}
 
@@ -303,6 +299,11 @@ func analyzeM02(doc *KoipyDoc, counts *Counts, col *Collector) *m02Result {
 			// Authorized private URL rule.
 			ar.Ownership = OwnershipPrivateURL
 			counts.RulesPrivateURL++
+		}
+
+		// Propagate any M01 parsing/unknown-security blocker nested under this rule path.
+		if col.HasBlockerForPrefix(r.Path) {
+			ar.Blocked = true
 		}
 
 		res.Rules[i] = ar
@@ -556,6 +557,11 @@ func analyzeM02(doc *KoipyDoc, counts *Counts, col *Collector) *m02Result {
 						"已禁用指令引用的规则存在精确重名冲突")
 				}
 			}
+		}
+
+		// Propagate any M01 parsing/unknown-security blocker nested under this command path.
+		if col.HasBlockerForPrefix(c.Path) {
+			ac.Blocked = true
 		}
 
 		res.Commands[i] = ac

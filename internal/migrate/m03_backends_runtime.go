@@ -27,7 +27,7 @@ type AnalyzedBackend struct {
 	TransportKind       BackendTransportKind
 	APIVersion          int // 1 or 2 when supported; -1 when invalid/unknown
 	PathDefaulted       bool
-	InvokerStatus       string // explicit | derived_default | derived_admin | undetermined
+	InvokerStatus       string // explicit | derived_default | derived_bot | undetermined
 	Hidden              bool
 	Disabled            bool
 	Blocked             bool
@@ -38,6 +38,9 @@ type AnalyzedBackend struct {
 	CACert              StringField
 	ClientCert          StringField
 	ClientKey           StringField
+	ReverseTLS          bool
+	ReverseCertFile     StringField
+	ReverseKeyFile      StringField
 	Option              RuntimeConfig
 }
 
@@ -51,13 +54,14 @@ type RuleBackendMapping struct {
 }
 
 type m03Result struct {
-	Backends           []AnalyzedBackend
-	ExactBackendIndex  map[string][]int
-	DispatchCategory   string // sequential | pipeline | ungated
-	RuleMappings       []RuleBackendMapping
-	GlobalSpeedFileCnt int
-	GlobalUsesDynAll   bool
-	GlobalDNSCount     int
+	Backends             []AnalyzedBackend
+	ExactBackendIndex    map[string][]int
+	DispatchCategory     string // sequential | pipeline | ungated
+	RuleMappings         []RuleBackendMapping
+	GlobalSpeedFileCnt   int
+	GlobalUsesDynAll     bool
+	GlobalDNSCount       int
+	SourceLimitsExplicit bool
 }
 
 func isDynamicAll(s string) bool {
@@ -98,13 +102,21 @@ func countNonEmptyStrings(sl StringListField) int {
 	return n
 }
 
+func hasExplicitSourceLimits(rt RuntimeConfig) bool {
+	return (rt.UserMaxDuration.Present && !rt.UserMaxDuration.Null) ||
+		(rt.AdminMaxDuration.Present && !rt.AdminMaxDuration.Null) ||
+		(rt.UserMaxThreads.Present && !rt.UserMaxThreads.Null) ||
+		(rt.AdminMaxThreads.Present && !rt.AdminMaxThreads.Null)
+}
+
 func analyzeM03(doc *KoipyDoc, m02 *m02Result, counts *Counts, col *Collector) *m03Result {
 	res := &m03Result{
-		ExactBackendIndex: make(map[string][]int),
-		DispatchCategory:  "ungated",
+		ExactBackendIndex:    make(map[string][]int),
+		DispatchCategory:     "ungated",
+		SourceLimitsExplicit: hasExplicitSourceLimits(doc.Runtime),
 	}
 
-	// 1. Global runtime validation (defaults, limits, DNS, STUN, sampling, retry, timeout, filters, upload).
+	// 1. Global runtime validation (defaults, configured source limits vs target policy, DNS, STUN, sampling, retry, timeout, filters, upload).
 	globalCandidates, globalSFHasDyn := countNonDynamicSpeedFiles(doc.Runtime.SpeedFiles)
 	globalDynAll := globalSFHasDyn || (doc.Runtime.DownloadURL.Present && !doc.Runtime.DownloadURL.Null && isDynamicAll(doc.Runtime.DownloadURL.Value))
 	res.GlobalSpeedFileCnt = globalCandidates
@@ -125,48 +137,67 @@ func analyzeM03(doc *KoipyDoc, m02 *m02Result, counts *Counts, col *Collector) *
 		}
 	}
 
-	// Check network-level SOCKS5 proxy notice.
+	// Network-level SOCKS5 proxy notice (empty string is unconfigured, NOT a warning).
 	if doc.Network.SOCKS5Proxy.Present && !doc.Network.SOCKS5Proxy.Null && strings.TrimSpace(doc.Network.SOCKS5Proxy.Value) != "" {
 		col.AddAt("network_socks5_proxy_reserved", SeverityWarning, "config", "network.socks5Proxy",
 			doc.Network.SOCKS5Proxy.Pos.Line, doc.Network.SOCKS5Proxy.Pos.Column,
 			"network.socks5Proxy 在原文档中标为预留且 KoiGo 正向客户端暂不支持 SOCKS5 代理")
 	}
 
-	// 2. Dispatch mode & health policy under slaveConfig.
+	// 2. Dispatch scheduling (`slaveConfig.speedScheduling`), healthCheck, global buildtoken, geoClustering.
 	if doc.SlaveConfig.Present && !doc.SlaveConfig.Null {
-		if doc.SlaveConfig.DispatchMode.Present && !doc.SlaveConfig.DispatchMode.Null && doc.SlaveConfig.DispatchMode.Valid {
-			dm := strings.ToLower(strings.TrimSpace(doc.SlaveConfig.DispatchMode.Value))
+		if doc.SlaveConfig.BuildToken.Present && !doc.SlaveConfig.BuildToken.Null && doc.SlaveConfig.BuildToken.Valid &&
+			strings.TrimSpace(doc.SlaveConfig.BuildToken.Value) != "" {
+			col.AddAt("backend_global_buildtoken_present", SeverityInfo, "backend", "slaveConfig.buildtoken",
+				doc.SlaveConfig.BuildToken.Pos.Line, doc.SlaveConfig.BuildToken.Pos.Column,
+				"检测到全局 slaveConfig.buildtoken 引用；迁移时须改为私有环境变量注入（令牌值已脱敏）")
+		}
+		if doc.SlaveConfig.GeoClustering.Present && !doc.SlaveConfig.GeoClustering.Null && doc.SlaveConfig.GeoClustering.Valid && doc.SlaveConfig.GeoClustering.Value {
+			col.AddAt("backend_geo_clustering_deferred", SeverityInfo, "backend", "slaveConfig.geoClustering",
+				doc.SlaveConfig.GeoClustering.Pos.Line, doc.SlaveConfig.GeoClustering.Pos.Column,
+				"已开启拓扑 geoClustering 聚类排序；该绘图聚合能力属后续阶段")
+		}
+
+		if doc.SlaveConfig.SpeedScheduling.Present && !doc.SlaveConfig.SpeedScheduling.Null && doc.SlaveConfig.SpeedScheduling.Valid {
+			dm := strings.ToLower(strings.TrimSpace(doc.SlaveConfig.SpeedScheduling.Value))
 			switch dm {
-			case "sequential":
+			case "sequential", "serial":
 				res.DispatchCategory = "sequential"
-				col.AddAt("dispatch_mode_sequential_v02_gap", SeverityWarning, "backend", "slaveConfig.dispatchMode",
-					doc.SlaveConfig.DispatchMode.Pos.Line, doc.SlaveConfig.DispatchMode.Pos.Column,
+				col.AddAt("dispatch_mode_sequential_v02_gap", SeverityWarning, "backend", "slaveConfig.speedScheduling",
+					doc.SlaveConfig.SpeedScheduling.Pos.Line, doc.SlaveConfig.SpeedScheduling.Pos.Column,
 					"检测到 sequential 串行门控多后端调度；v0.2 仅提供并发队列限制，sequential 门控编排属后续版本能力")
 			case "pipeline":
 				res.DispatchCategory = "pipeline"
-				col.AddAt("dispatch_mode_pipeline_v02_gap", SeverityWarning, "backend", "slaveConfig.dispatchMode",
-					doc.SlaveConfig.DispatchMode.Pos.Line, doc.SlaveConfig.DispatchMode.Pos.Column,
+				col.AddAt("dispatch_mode_pipeline_v02_gap", SeverityWarning, "backend", "slaveConfig.speedScheduling",
+					doc.SlaveConfig.SpeedScheduling.Pos.Line, doc.SlaveConfig.SpeedScheduling.Pos.Column,
 					"检测到 pipeline 流水线门控多后端调度；v0.2 暂不支持等待前序首节点完成的门控机制")
 			case "", "concurrent", "parallel", "none", "ungated":
 				res.DispatchCategory = "ungated"
-				col.AddAt("dispatch_mode_ungated", SeverityInfo, "backend", "slaveConfig.dispatchMode",
-					doc.SlaveConfig.DispatchMode.Pos.Line, doc.SlaveConfig.DispatchMode.Pos.Column,
-					"检测到无门控多后端调度模式（各后端独立排队执行，不相互门控阻塞）")
+				col.AddAt("dispatch_mode_ungated", SeverityInfo, "backend", "slaveConfig.speedScheduling",
+					doc.SlaveConfig.SpeedScheduling.Pos.Line, doc.SlaveConfig.SpeedScheduling.Pos.Column,
+					"检测到无门控（concurrent）多后端调度模式（各后端独立排队执行，不相互门控阻塞）")
 			default:
 				res.DispatchCategory = "ungated"
-				col.AddAt("dispatch_mode_unrecognized_ungated", SeverityWarning, "backend", "slaveConfig.dispatchMode",
-					doc.SlaveConfig.DispatchMode.Pos.Line, doc.SlaveConfig.DispatchMode.Pos.Column,
-					"多后端调度模式非 sequential/pipeline，按无门控语义解释，迁移时请人工核对")
+				col.AddAt("dispatch_mode_unrecognized_ungated", SeverityWarning, "backend", "slaveConfig.speedScheduling",
+					doc.SlaveConfig.SpeedScheduling.Pos.Line, doc.SlaveConfig.SpeedScheduling.Pos.Column,
+					"多后端调度模式非 sequential/pipeline/concurrent，按无门控语义解释，迁移时请人工核对")
 			}
+		} else if len(doc.SlaveConfig.Slaves) > 1 {
+			// Koipy's native default for speedScheduling when omitted is `pipeline`.
+			res.DispatchCategory = "pipeline"
+			col.AddAt("dispatch_mode_default_pipeline_v02_gap", SeverityInfo, "backend", "slaveConfig.speedScheduling",
+				doc.SlaveConfig.Pos.Line, doc.SlaveConfig.Pos.Column,
+				"未显式配置 slaveConfig.speedScheduling；Koipy 原生默认为 pipeline，而 v0.2 仅提供并发队列调度")
 		}
+
 		if doc.SlaveConfig.HealthPresent {
 			if doc.SlaveConfig.NumSamples.Present && !doc.SlaveConfig.NumSamples.Null && doc.SlaveConfig.NumSamples.Valid && doc.SlaveConfig.NumSamples.Value <= 0 {
-				col.AddAt("backend_health_num_samples_invalid", SeverityWarning, "backend", "slaveConfig.health.numSamples",
+				col.AddAt("backend_health_num_samples_invalid", SeverityWarning, "backend", "slaveConfig.healthCheck.numSamples",
 					doc.SlaveConfig.NumSamples.Pos.Line, doc.SlaveConfig.NumSamples.Pos.Column,
 					"健康检查采样次数 numSamples 非正数，需核对健康策略")
 			}
-			col.AddAt("backend_health_policy_needs_transform", SeverityInfo, "backend", "slaveConfig.health",
-				doc.SlaveConfig.Pos.Line, doc.SlaveConfig.Pos.Column,
+			col.AddAt("backend_health_policy_needs_transform", SeverityInfo, "backend", "slaveConfig.healthCheck",
+				doc.SlaveConfig.HealthPos.Line, doc.SlaveConfig.HealthPos.Column,
 				"后端健康与展示策略（numSamples/showStatusStyle/autoHideOnFailure/showID）需映射到 KoiGo 健康检查策略（默认关闭、受限握手、不主动探测反向后端）")
 		}
 	}
@@ -174,21 +205,24 @@ func analyzeM03(doc *KoipyDoc, m02 *m02Result, counts *Counts, col *Collector) *
 	// 3. Analyze every backend independently (usable & blocked backends both counted and checked).
 	defaultInvokerAvail := doc.SlaveConfig.DefaultInvoker.Present && !doc.SlaveConfig.DefaultInvoker.Null &&
 		strings.TrimSpace(doc.SlaveConfig.DefaultInvoker.Value) != ""
-	canDeriveFromAdmin := m02 != nil && m02.CanDeriveInvoker
+	// R03: Koipy default invoker derives from the legacy Bot identity (NOT admin UID).
+	canDeriveFromBot := doc.Bot.BotIdentityDerivable
 
 	res.Backends = make([]AnalyzedBackend, len(doc.SlaveConfig.Slaves))
 	for i, s := range doc.SlaveConfig.Slaves {
 		ref := fmt.Sprintf("backend#%d", i)
 		ab := AnalyzedBackend{
-			Index:      i,
-			Ref:        ref,
-			Path:       s.Path,
-			Pos:        s.Pos,
-			APIVersion: 1,
-			CACert:     s.CACert,
-			ClientCert: s.ClientCert,
-			ClientKey:  s.ClientKey,
-			Option:     s.Option,
+			Index:           i,
+			Ref:             ref,
+			Path:            s.Path,
+			Pos:             s.Pos,
+			APIVersion:      1,
+			CACert:          s.CACert,
+			ClientCert:      s.ClientCert,
+			ClientKey:       s.ClientKey,
+			ReverseCertFile: s.ReverseCertFile,
+			ReverseKeyFile:  s.ReverseKeyFile,
+			Option:          s.Option,
 		}
 
 		// Exact ID check (preserving raw boundaries, no comma splitting).
@@ -223,20 +257,27 @@ func analyzeM03(doc *KoipyDoc, m02 *m02Result, counts *Counts, col *Collector) *
 				"后端已被显式禁用，迁移后不会参与默认调度")
 		}
 
-		// Transport / protocol shape classification.
+		// Transport / protocol shape classification (including Koipy native `reverse: true` boolean).
 		tRaw := ""
 		if s.Type.Present && !s.Type.Null && s.Type.Valid {
 			tRaw = strings.ToLower(strings.TrimSpace(s.Type.Value))
 		}
-		switch tRaw {
-		case "", "miaospeed", "forward", "ws", "wss":
+		reverseEnabled := s.Reverse.Present && !s.Reverse.Null && s.Reverse.Valid && s.Reverse.Value
+		switch {
+		case reverseEnabled:
+			ab.TransportKind = TransportReverseMSRV1
+			ab.Blocked = true
+			col.AddRef("backend_reverse_unsupported", SeverityBlocker, "backend", s.Path+".reverse", ref,
+				s.Reverse.Pos.Line, s.Reverse.Pos.Column,
+				"后端启用了反向连接（reverse: true / msr-v1）；v0.2 仅支持正向 Miaospeed API v1/v2，已保留分类并阻止错误启用")
+		case tRaw == "" || tRaw == "miaospeed" || tRaw == "forward" || tRaw == "ws" || tRaw == "wss":
 			ab.TransportKind = TransportForwardMiaospeed
-		case "reverse", "msr-v1", "msr", "reverse_ws", "reverse-ws":
+		case tRaw == "reverse" || tRaw == "msr-v1" || tRaw == "msr" || tRaw == "reverse_ws" || tRaw == "reverse-ws":
 			ab.TransportKind = TransportReverseMSRV1
 			ab.Blocked = true
 			col.AddRef("backend_reverse_unsupported", SeverityBlocker, "backend", s.Path+".type", ref, s.Type.Pos.Line, s.Type.Pos.Column,
 				"检测到反向协议后端（msr-v1/reverse）；v0.2 仅支持正向 Miaospeed API v1/v2，已保留分类并阻止错误启用")
-		case "fulltclash", "clash":
+		case tRaw == "fulltclash" || tRaw == "clash":
 			ab.TransportKind = TransportLegacyFullTClash
 			ab.Blocked = true
 			col.AddRef("backend_legacy_type_unsupported", SeverityBlocker, "backend", s.Path+".type", ref, s.Type.Pos.Line, s.Type.Pos.Column,
@@ -248,17 +289,53 @@ func analyzeM03(doc *KoipyDoc, m02 *m02Result, counts *Counts, col *Collector) *
 				"检测到未识别的后端形态，无法安全映射为正向 Miaospeed 后端")
 		}
 
-		// API version check (only forward API v1 / v2 supported).
+		// Check native reverse sub-fields (`reverseTLS`, `reverseListen`, `reverseCertFile`, `reverseKeyFile`).
+		revListenNonEmpty := s.ReverseListen.Present && !s.ReverseListen.Null && s.ReverseListen.Valid && strings.TrimSpace(s.ReverseListen.Value) != ""
+		revCertNonEmpty := s.ReverseCertFile.Present && !s.ReverseCertFile.Null && s.ReverseCertFile.Valid && strings.TrimSpace(s.ReverseCertFile.Value) != ""
+		revKeyNonEmpty := s.ReverseKeyFile.Present && !s.ReverseKeyFile.Null && s.ReverseKeyFile.Valid && strings.TrimSpace(s.ReverseKeyFile.Value) != ""
+		revTLSOn := s.ReverseTLS.Present && !s.ReverseTLS.Null && s.ReverseTLS.Valid && s.ReverseTLS.Value
+		ab.ReverseTLS = revTLSOn
+
+		if ab.TransportKind == TransportReverseMSRV1 {
+			if !revListenNonEmpty {
+				col.AddRef("backend_reverse_listen_empty", SeverityWarning, "backend", s.Path+".reverseListen", ref, s.Pos.Line, s.Pos.Column,
+					"反向后端未指定 reverseListen 监听地址")
+			} else if !revTLSOn && !isLoopbackHost(s.ReverseListen.Value) {
+				col.AddRef("backend_reverse_plaintext_risk", SeverityWarning, "backend", s.Path+".reverseTLS", ref, s.Pos.Line, s.Pos.Column,
+					"反向后端监听非回环地址但未开启 reverseTLS，存在明文传输风险（地址已脱敏）")
+			}
+			if revTLSOn {
+				if !revCertNonEmpty {
+					col.AddRef("backend_reverse_tls_cert_missing", SeverityBlocker, "backend", s.Path+".reverseCertFile", ref, s.Pos.Line, s.Pos.Column,
+						"反向后端启用了 reverseTLS，但缺少 reverseCertFile 证书文件路径")
+				} else if !revKeyNonEmpty {
+					col.AddRef("backend_reverse_tls_key_empty_verify_bundle", SeverityInfo, "backend", s.Path+".reverseKeyFile", ref, s.Pos.Line, s.Pos.Column,
+						"反向后端 reverseKeyFile 为空，迁移时请确认 reverseCertFile 是否已内嵌私钥")
+				}
+			} else if revKeyNonEmpty && !revCertNonEmpty {
+				col.AddRef("backend_reverse_tls_cert_missing", SeverityWarning, "backend", s.Path+".reverseCertFile", ref, s.Pos.Line, s.Pos.Column,
+					"配置了 reverseKeyFile 但缺少 reverseCertFile")
+			}
+		} else if revTLSOn || revListenNonEmpty || revCertNonEmpty || revKeyNonEmpty {
+			col.AddRef("backend_reverse_fields_while_forward", SeverityWarning, "backend", s.Path+".reverse", ref, s.Pos.Line, s.Pos.Column,
+				"正向后端未启用 reverse，但包含非空的反向监听/证书配置，迁移时请核对是否误配")
+		}
+
+		// API version check (prefers Koipy native `option.apiVersion`; only forward API v1 / v2 supported).
+		apiPath := s.APIVersionPath
+		if apiPath == "" {
+			apiPath = s.Path + ".option.apiVersion"
+		}
 		if s.APIVersionRaw.Present && !s.APIVersionRaw.Null {
 			ab.APIVersion = -1
 			ab.Blocked = true
-			col.AddRef("backend_api_version_unsupported", SeverityBlocker, "backend", s.Path+".apiVersion", ref,
+			col.AddRef("backend_api_version_unsupported", SeverityBlocker, "backend", apiPath, ref,
 				s.APIVersionRaw.Pos.Line, s.APIVersionRaw.Pos.Column,
 				"后端 apiVersion 非有效整数，仅支持正向 Miaospeed API v1/v2")
 		} else if !s.APIVersion.Present || s.APIVersion.Null {
 			ab.APIVersion = 1
-			col.AddRef("backend_api_version_defaulted", SeverityInfo, "backend", s.Path+".apiVersion", ref, s.Pos.Line, s.Pos.Column,
-				"后端未显式指定 apiVersion，预检暂按 API v1 评估，建议显式声明（1 或 2）")
+			col.AddRef("backend_api_version_defaulted", SeverityInfo, "backend", apiPath, ref, s.Pos.Line, s.Pos.Column,
+				"后端未显式指定 option.apiVersion，预检暂按 API v1 评估，建议显式声明（1 或 2）")
 		} else if !s.APIVersion.Valid {
 			ab.APIVersion = -1
 			ab.Blocked = true
@@ -269,19 +346,19 @@ func analyzeM03(doc *KoipyDoc, m02 *m02Result, counts *Counts, col *Collector) *
 			case 0:
 				ab.APIVersion = 0
 				ab.Blocked = true
-				col.AddRef("backend_api_v0_requires_opt_in", SeverityBlocker, "backend", s.Path+".apiVersion", ref,
+				col.AddRef("backend_api_v0_requires_opt_in", SeverityBlocker, "backend", apiPath, ref,
 					s.APIVersion.Pos.Line, s.APIVersion.Pos.Column,
 					"后端配置为旧版 API v0；服务模式仅支持正向 API v1/v2，阻止默认启用")
 			case 3:
 				ab.APIVersion = 3
 				ab.Blocked = true
-				col.AddRef("backend_api_v3_unsupported", SeverityBlocker, "backend", s.Path+".apiVersion", ref,
+				col.AddRef("backend_api_v3_unsupported", SeverityBlocker, "backend", apiPath, ref,
 					s.APIVersion.Pos.Line, s.APIVersion.Pos.Column,
 					"后端配置为 API v3（上行测速）；当前阶段未启用上行协议，阻止直接启用")
 			default:
 				ab.APIVersion = -1
 				ab.Blocked = true
-				col.AddRef("backend_api_version_unsupported", SeverityBlocker, "backend", s.Path+".apiVersion", ref,
+				col.AddRef("backend_api_version_unsupported", SeverityBlocker, "backend", apiPath, ref,
 					s.APIVersion.Pos.Line, s.APIVersion.Pos.Column,
 					"后端 apiVersion 超出已验证范围（仅支持正向 API v1/v2），阻止启用")
 			}
@@ -313,21 +390,22 @@ func analyzeM03(doc *KoipyDoc, m02 *m02Result, counts *Counts, col *Collector) *
 				"后端 path 未以 / 开头，迁移时需确认实际 WebSocket 路径")
 		}
 
-		// Invoker: preserve explicit invoker; if absent, only judge whether derivable (NEVER output identity).
+		// R03 Invoker: preserve explicit invoker; if absent, judge ONLY whether legacy Bot identity
+		// (or slaveConfig.defaultInvoker) is derivable — NEVER infer from admin UID and NEVER echo identity!
 		if s.Invoker.Present && !s.Invoker.Null && s.Invoker.Valid && strings.TrimSpace(s.Invoker.Value) != "" {
 			ab.InvokerStatus = "explicit"
 		} else if defaultInvokerAvail {
 			ab.InvokerStatus = "derived_default"
 			col.AddRef("backend_invoker_derived_from_default", SeverityInfo, "backend", s.Path+".invoker", ref, s.Pos.Line, s.Pos.Column,
 				"后端未显式填写 invoker，可从 slaveConfig 默认 invoker 继承（身份值已脱敏）")
-		} else if canDeriveFromAdmin {
-			ab.InvokerStatus = "derived_admin"
-			col.AddRef("backend_invoker_derived_from_admin", SeverityInfo, "backend", s.Path+".invoker", ref, s.Pos.Line, s.Pos.Column,
-				"后端未显式填写 invoker，可从旧配置管理员身份派生；迁移时建议显式指定（实际身份已脱敏）")
+		} else if canDeriveFromBot {
+			ab.InvokerStatus = "derived_bot"
+			col.AddRef("backend_invoker_derived_from_bot", SeverityInfo, "backend", s.Path+".invoker", ref, s.Pos.Line, s.Pos.Column,
+				"后端未显式填写 invoker；Koipy 缺省使用旧机器人自身身份（已检测到可派生的 bot-token 结构依据，未登录且不输出身份），迁移时建议显式指定")
 		} else {
 			ab.InvokerStatus = "undetermined"
 			col.AddRef("backend_invoker_undetermined", SeverityWarning, "backend", s.Path+".invoker", ref, s.Pos.Line, s.Pos.Column,
-				"后端未填写 invoker 且无可用默认 invoker 或管理员身份可派生，迁移前需显式配置")
+				"后端未填写 invoker 且无可用旧机器人身份派生依据（缺省 invoker 来自机器人自身而非管理员 UID），迁移前需显式确认")
 		}
 
 		// Token empty blocks this backend; buildtoken CANNOT substitute for token.
@@ -352,10 +430,11 @@ func analyzeM03(doc *KoipyDoc, m02 *m02Result, counts *Counts, col *Collector) *
 				"后端配置了 buildtoken 引用；迁移时须改为私有环境变量注入（令牌值已脱敏）")
 		}
 
-		// Separate transport security reports: plaintext, skip verify, CA, mTLS, proxy (never auto-relaxed).
+		// Separate transport security reports: plaintext, skip verify, CA, native `mtls`, client cert/key, proxy.
 		lowerAddr := strings.ToLower(addrVal)
 		isWSSScheme := strings.HasPrefix(lowerAddr, "wss://") || strings.HasPrefix(lowerAddr, "https://")
 		isWSScheme := strings.HasPrefix(lowerAddr, "ws://") || strings.HasPrefix(lowerAddr, "http://")
+		tlsOn := isWSSScheme || (s.TLS.Present && !s.TLS.Null && s.TLS.Valid && s.TLS.Value)
 		if ab.TransportKind == TransportForwardMiaospeed {
 			if isWSScheme && s.TLS.Present && !s.TLS.Null && s.TLS.Valid && s.TLS.Value {
 				col.AddRef("backend_tls_scheme_conflict", SeverityWarning, "backend", s.Path+".tls", ref,
@@ -374,21 +453,53 @@ func analyzeM03(doc *KoipyDoc, m02 *m02Result, counts *Counts, col *Collector) *
 		}
 		hasCA := s.CACert.Present && !s.CACert.Null && s.CACert.Valid && strings.TrimSpace(s.CACert.Value) != ""
 		if hasCA {
-			col.AddRef("backend_tls_ca_configured", SeverityInfo, "backend", s.Path+".ca", ref,
+			col.AddRef("backend_tls_ca_configured", SeverityInfo, "backend", s.Path+".caCertFile", ref,
 				s.CACert.Pos.Line, s.CACert.Pos.Column,
 				"后端配置了自定义额外 CA 证书路径，需随资源边界核验")
 		}
+
+		// Native `mtls` flag + `clientCertFile` / `clientKeyFile` semantics.
 		hasClientCert := s.ClientCert.Present && !s.ClientCert.Null && s.ClientCert.Valid && strings.TrimSpace(s.ClientCert.Value) != ""
 		hasClientKey := s.ClientKey.Present && !s.ClientKey.Null && s.ClientKey.Valid && strings.TrimSpace(s.ClientKey.Value) != ""
-		if hasClientCert != hasClientKey {
-			ab.Blocked = true
-			col.AddRef("backend_mtls_incomplete", SeverityBlocker, "backend", s.Path+".clientCert", ref,
-				s.Pos.Line, s.Pos.Column,
-				"后端 mTLS 客户端证书与私钥未成对配置，已阻断该后端")
-		} else if hasClientCert && hasClientKey {
-			col.AddRef("backend_tls_mtls_configured", SeverityInfo, "backend", s.Path+".clientCert", ref,
-				s.ClientCert.Pos.Line, s.ClientCert.Pos.Column,
-				"后端配置了 mTLS 客户端证书与私钥，需随资源边界核验")
+		mtlsExplicitTrue := s.MTLS.Present && !s.MTLS.Null && s.MTLS.Valid && s.MTLS.Value
+		mtlsExplicitFalse := s.MTLS.Present && !s.MTLS.Null && s.MTLS.Valid && !s.MTLS.Value
+
+		switch {
+		case mtlsExplicitTrue:
+			if ab.TransportKind == TransportForwardMiaospeed && !tlsOn {
+				ab.Blocked = true
+				col.AddRef("backend_mtls_requires_tls", SeverityBlocker, "backend", s.Path+".mtls", ref,
+					s.MTLS.Pos.Line, s.MTLS.Pos.Column,
+					"后端启用了 mTLS（mtls: true），但未启用 TLS，已阻断该后端")
+			}
+			if !hasClientCert || !hasClientKey {
+				ab.Blocked = true
+				col.AddRef("backend_mtls_incomplete", SeverityBlocker, "backend", s.Path+".clientCertFile", ref,
+					s.MTLS.Pos.Line, s.MTLS.Pos.Column,
+					"后端启用了 mTLS（mtls: true），但客户端证书（clientCertFile）与私钥（clientKeyFile）未成对配置，已阻断该后端")
+			} else {
+				col.AddRef("backend_tls_mtls_configured", SeverityInfo, "backend", s.Path+".clientCertFile", ref,
+					s.ClientCert.Pos.Line, s.ClientCert.Pos.Column,
+					"后端已启用 mTLS 且成对配置了客户端证书与私钥，需随资源边界核验")
+			}
+		case mtlsExplicitFalse:
+			if hasClientCert || hasClientKey {
+				col.AddRef("backend_mtls_disabled_with_certs", SeverityInfo, "backend", s.Path+".mtls", ref,
+					s.MTLS.Pos.Line, s.MTLS.Pos.Column,
+					"后端显式关闭了 mTLS（mtls: false），已配置的客户端证书/私钥路径不会生效")
+			}
+		default:
+			// `mtls` omitted: infer mTLS only if client cert/key provided.
+			if hasClientCert != hasClientKey {
+				ab.Blocked = true
+				col.AddRef("backend_mtls_incomplete", SeverityBlocker, "backend", s.Path+".clientCertFile", ref,
+					s.Pos.Line, s.Pos.Column,
+					"后端 mTLS 客户端证书与私钥未成对配置，已阻断该后端")
+			} else if hasClientCert && hasClientKey {
+				col.AddRef("backend_tls_mtls_configured", SeverityInfo, "backend", s.Path+".clientCertFile", ref,
+					s.ClientCert.Pos.Line, s.ClientCert.Pos.Column,
+					"后端配置了 mTLS 客户端证书与私钥，需随资源边界核验")
+			}
 		}
 
 		// Proxy policy (HTTP vs SOCKS5 reported separately, never leaking credentials/host).
@@ -429,9 +540,12 @@ func analyzeM03(doc *KoipyDoc, m02 *m02Result, counts *Counts, col *Collector) *
 				"检测到后端声明上传能力，但检测上传能力不等于启用上传；当前 API v3 处于关闭状态")
 		}
 
-		// Backend per-slave option runtime & download target checks.
+		// Backend per-slave option runtime & download/upload target checks.
 		if s.Option.Present && !s.Option.Null {
 			checkRuntimeScope(s.Option, s.Path+".option", ref, col)
+			if hasExplicitSourceLimits(s.Option) {
+				res.SourceLimitsExplicit = true
+			}
 		}
 		ab.DNSCount = countNonEmptyStrings(s.Option.DNSServers)
 
@@ -456,16 +570,20 @@ func analyzeM03(doc *KoipyDoc, m02 *m02Result, counts *Counts, col *Collector) *
 			if availCand == 0 {
 				availCand = globalCandidates
 			}
+			dlPos := s.Pos
+			if s.Option.DownloadURL.Present {
+				dlPos = s.Option.DownloadURL.Pos
+			}
 			if availCand == 0 {
 				ab.Blocked = true
 				col.AddRef("download_dynamic_all_no_candidates", SeverityBlocker, "runtime", s.Path+".option.downloadURL", ref,
-					s.Pos.Line, s.Pos.Column,
+					dlPos.Line, dlPos.Column,
 					"后端下载目标为 DYNAMIC:ALL，但缺少可用的候选下载源")
 			}
 			if ab.APIVersion == 2 {
 				ab.Blocked = true
 				col.AddRef("download_dynamic_all_disallowed_api_v2", SeverityBlocker, "runtime", s.Path+".option.downloadURL", ref,
-					s.Pos.Line, s.Pos.Column,
+					dlPos.Line, dlPos.Column,
 					"后端使用 API v2，协议不允许 DYNAMIC:ALL 下载目标，已阻断")
 			}
 		} else if globalDynAll && ab.APIVersion == 2 && !ab.HasFixedDownloadURL {
@@ -474,6 +592,12 @@ func analyzeM03(doc *KoipyDoc, m02 *m02Result, counts *Counts, col *Collector) *
 			col.AddRef("download_dynamic_all_disallowed_api_v2", SeverityBlocker, "runtime", s.Path+".option.downloadURL", ref,
 				s.Pos.Line, s.Pos.Column,
 				"全局下载目标为 DYNAMIC:ALL 且该 API v2 后端未配置固定下载 URL；API v2 不允许 DYNAMIC:ALL，已阻断")
+		}
+
+		// R02 consistency: any blocker parsed under this backend's subtree (e.g. unknown security policy,
+		// security alias conflict, invalid security bool) MUST mark the backend itself as blocked!
+		if col.HasBlockerForPrefix(s.Path) {
+			ab.Blocked = true
 		}
 
 		res.Backends[i] = ab
@@ -514,6 +638,9 @@ func analyzeM03(doc *KoipyDoc, m02 *m02Result, counts *Counts, col *Collector) *
 		ref := fmt.Sprintf("rule#%d", i)
 		if r.Runtime.Present && !r.Runtime.Null {
 			checkRuntimeScope(r.Runtime, r.Path+".runtime", ref, col)
+			if hasExplicitSourceLimits(r.Runtime) {
+				res.SourceLimitsExplicit = true
+			}
 		}
 
 		mapping := RuleBackendMapping{
@@ -625,43 +752,31 @@ func analyzeM03(doc *KoipyDoc, m02 *m02Result, counts *Counts, col *Collector) *
 }
 
 const (
-	defaultUserMaxDuration  int64 = 10
-	defaultAdminMaxDuration int64 = 15
-	protocolMaxDuration     int64 = 60
-	defaultUserMaxThreads   int64 = 2
-	defaultAdminMaxThreads  int64 = 4
-	protocolMaxTaskTimeout  int64 = 10000
+	// Target service advisory reference thresholds (NOT legacy source limits).
+	targetRefUserDuration  int64 = 10
+	targetRefUserThreads   int64 = 2
+	protocolMaxDuration    int64 = 60
+	protocolMaxTaskTimeout int64 = 10000
 )
 
 func checkRuntimeScope(rt RuntimeConfig, scopePath, ref string, col *Collector) {
-	// 1. Duration default vs user limit vs admin limit.
-	userMaxDur := defaultUserMaxDuration
-	adminMaxDur := defaultAdminMaxDuration
-	if rt.UserMaxDuration.Present && !rt.UserMaxDuration.Null && rt.UserMaxDuration.Valid {
-		if rt.UserMaxDuration.Value <= 0 {
-			col.AddRef("runtime_limit_non_positive", SeverityWarning, "runtime", scopePath+".userMaxDuration", ref,
-				rt.UserMaxDuration.Pos.Line, rt.UserMaxDuration.Pos.Column,
-				"普通用户时长上限非正数，需人工核对")
-		} else {
-			userMaxDur = rt.UserMaxDuration.Value
-		}
+	// 1. Duration default vs explicitly configured source limits vs target-service advisory policy (R07).
+	hasUserDur := rt.UserMaxDuration.Present && !rt.UserMaxDuration.Null && rt.UserMaxDuration.Valid
+	hasAdminDur := rt.AdminMaxDuration.Present && !rt.AdminMaxDuration.Null && rt.AdminMaxDuration.Valid
+	if hasUserDur && rt.UserMaxDuration.Value <= 0 {
+		col.AddRef("runtime_limit_non_positive", SeverityWarning, "runtime", scopePath+".userMaxDuration", ref,
+			rt.UserMaxDuration.Pos.Line, rt.UserMaxDuration.Pos.Column,
+			"原配置普通用户时长上限非正数，需人工核对")
 	}
-	if rt.AdminMaxDuration.Present && !rt.AdminMaxDuration.Null && rt.AdminMaxDuration.Valid {
-		if rt.AdminMaxDuration.Value <= 0 {
-			col.AddRef("runtime_limit_non_positive", SeverityWarning, "runtime", scopePath+".adminMaxDuration", ref,
-				rt.AdminMaxDuration.Pos.Line, rt.AdminMaxDuration.Pos.Column,
-				"管理员时长上限非正数，需人工核对")
-		} else {
-			adminMaxDur = rt.AdminMaxDuration.Value
-		}
+	if hasAdminDur && rt.AdminMaxDuration.Value <= 0 {
+		col.AddRef("runtime_limit_non_positive", SeverityWarning, "runtime", scopePath+".adminMaxDuration", ref,
+			rt.AdminMaxDuration.Pos.Line, rt.AdminMaxDuration.Pos.Column,
+			"原配置管理员时长上限非正数，需人工核对")
 	}
-	if rt.UserMaxDuration.Present && rt.AdminMaxDuration.Present &&
-		!rt.UserMaxDuration.Null && !rt.AdminMaxDuration.Null &&
-		rt.UserMaxDuration.Valid && rt.AdminMaxDuration.Valid &&
-		rt.AdminMaxDuration.Value < rt.UserMaxDuration.Value {
+	if hasUserDur && hasAdminDur && rt.AdminMaxDuration.Value < rt.UserMaxDuration.Value {
 		col.AddRef("runtime_limit_inverted", SeverityBlocker, "runtime", scopePath+".adminMaxDuration", ref,
 			rt.AdminMaxDuration.Pos.Line, rt.AdminMaxDuration.Pos.Column,
-			"管理员时长上限低于普通用户时长上限，上限层级倒挂")
+			"原配置管理员时长上限低于普通用户时长上限，上限层级倒挂")
 	}
 	if rt.Duration.Present && !rt.Duration.Null && rt.Duration.Valid {
 		d := rt.Duration.Value
@@ -675,46 +790,41 @@ func checkRuntimeScope(rt RuntimeConfig, scopePath, ref string, col *Collector) 
 					rt.Duration.Pos.Line, rt.Duration.Pos.Column,
 					"默认下载时长超过常见指令上限（60s），可能被后端拒绝或截断")
 			}
-			if d > adminMaxDur {
+			// Compare against source limits ONLY when explicitly configured in source config.
+			if hasAdminDur && rt.AdminMaxDuration.Value > 0 && d > rt.AdminMaxDuration.Value {
 				col.AddRef("runtime_duration_exceeds_admin_limit", SeverityWarning, "runtime", scopePath+".duration", ref,
 					rt.Duration.Pos.Line, rt.Duration.Pos.Column,
-					"任务默认下载时长超过管理员参考上限，需区分任务默认值与管理员上限")
-			} else if d > userMaxDur {
+					"任务默认下载时长超过原配置显式声明的管理员上限")
+			} else if hasUserDur && rt.UserMaxDuration.Value > 0 && d > rt.UserMaxDuration.Value {
 				col.AddRef("runtime_duration_exceeds_user_limit", SeverityWarning, "runtime", scopePath+".duration", ref,
 					rt.Duration.Pos.Line, rt.Duration.Pos.Column,
-					"任务默认下载时长超过普通用户参考上限（仍在管理员上限内），需在迁移时区分普通/管理员上限")
+					"任务默认下载时长超过原配置显式声明的普通用户上限，需区分普通/管理员上限")
+			} else if !hasUserDur && !hasAdminDur && d > targetRefUserDuration {
+				// Source config declares no limit policy; emit advisory info pointing to target-service policy.
+				col.AddRef("runtime_policy_limit_unconfigured", SeverityInfo, "runtime", scopePath+".duration", ref,
+					rt.Duration.Pos.Line, rt.Duration.Pos.Column,
+					"原配置未声明时长上限策略；该默认值高于 KoiGo 目标服务参考建议阈值，迁移后须受目标服务限额策略约束（不自动放宽）")
 			}
 		}
 	}
 
-	// 2. Threading default vs user limit vs admin limit.
-	userMaxThr := defaultUserMaxThreads
-	adminMaxThr := defaultAdminMaxThreads
-	if rt.UserMaxThreads.Present && !rt.UserMaxThreads.Null && rt.UserMaxThreads.Valid {
-		if rt.UserMaxThreads.Value <= 0 {
-			col.AddRef("runtime_limit_non_positive", SeverityWarning, "runtime", scopePath+".userMaxThreads", ref,
-				rt.UserMaxThreads.Pos.Line, rt.UserMaxThreads.Pos.Column,
-				"普通用户线程上限非正数，需人工核对")
-		} else {
-			userMaxThr = rt.UserMaxThreads.Value
-		}
+	// 2. Threading default vs explicitly configured source limits vs target-service advisory policy (R07).
+	hasUserThr := rt.UserMaxThreads.Present && !rt.UserMaxThreads.Null && rt.UserMaxThreads.Valid
+	hasAdminThr := rt.AdminMaxThreads.Present && !rt.AdminMaxThreads.Null && rt.AdminMaxThreads.Valid
+	if hasUserThr && rt.UserMaxThreads.Value <= 0 {
+		col.AddRef("runtime_limit_non_positive", SeverityWarning, "runtime", scopePath+".userMaxThreads", ref,
+			rt.UserMaxThreads.Pos.Line, rt.UserMaxThreads.Pos.Column,
+			"原配置普通用户线程上限非正数，需人工核对")
 	}
-	if rt.AdminMaxThreads.Present && !rt.AdminMaxThreads.Null && rt.AdminMaxThreads.Valid {
-		if rt.AdminMaxThreads.Value <= 0 {
-			col.AddRef("runtime_limit_non_positive", SeverityWarning, "runtime", scopePath+".adminMaxThreads", ref,
-				rt.AdminMaxThreads.Pos.Line, rt.AdminMaxThreads.Pos.Column,
-				"管理员线程上限非正数，需人工核对")
-		} else {
-			adminMaxThr = rt.AdminMaxThreads.Value
-		}
+	if hasAdminThr && rt.AdminMaxThreads.Value <= 0 {
+		col.AddRef("runtime_limit_non_positive", SeverityWarning, "runtime", scopePath+".adminMaxThreads", ref,
+			rt.AdminMaxThreads.Pos.Line, rt.AdminMaxThreads.Pos.Column,
+			"原配置管理员线程上限非正数，需人工核对")
 	}
-	if rt.UserMaxThreads.Present && rt.AdminMaxThreads.Present &&
-		!rt.UserMaxThreads.Null && !rt.AdminMaxThreads.Null &&
-		rt.UserMaxThreads.Valid && rt.AdminMaxThreads.Valid &&
-		rt.AdminMaxThreads.Value < rt.UserMaxThreads.Value {
+	if hasUserThr && hasAdminThr && rt.AdminMaxThreads.Value < rt.UserMaxThreads.Value {
 		col.AddRef("runtime_limit_inverted", SeverityBlocker, "runtime", scopePath+".adminMaxThreads", ref,
 			rt.AdminMaxThreads.Pos.Line, rt.AdminMaxThreads.Pos.Column,
-			"管理员线程上限低于普通用户线程上限，上限层级倒挂")
+			"原配置管理员线程上限低于普通用户线程上限，上限层级倒挂")
 	}
 	if rt.SpeedThreads.Present && !rt.SpeedThreads.Null && rt.SpeedThreads.Valid {
 		th := rt.SpeedThreads.Value
@@ -722,14 +832,19 @@ func checkRuntimeScope(rt RuntimeConfig, scopePath, ref string, col *Collector) 
 			col.AddRef("runtime_threads_non_positive", SeverityWarning, "runtime", scopePath+".speedThreads", ref,
 				rt.SpeedThreads.Pos.Line, rt.SpeedThreads.Pos.Column,
 				"默认下载线程数为 0 或负数，迁移时需确认回落值")
-		} else if th > adminMaxThr {
+		} else if hasAdminThr && rt.AdminMaxThreads.Value > 0 && th > rt.AdminMaxThreads.Value {
 			col.AddRef("runtime_threads_exceeds_admin_limit", SeverityWarning, "runtime", scopePath+".speedThreads", ref,
 				rt.SpeedThreads.Pos.Line, rt.SpeedThreads.Pos.Column,
-				"任务默认下载线程数超过管理员参考上限，需区分任务默认值与管理员上限")
-		} else if th > userMaxThr {
+				"任务默认下载线程数超过原配置显式声明的管理员上限")
+		} else if hasUserThr && rt.UserMaxThreads.Value > 0 && th > rt.UserMaxThreads.Value {
 			col.AddRef("runtime_threads_exceeds_user_limit", SeverityWarning, "runtime", scopePath+".speedThreads", ref,
 				rt.SpeedThreads.Pos.Line, rt.SpeedThreads.Pos.Column,
-				"任务默认下载线程数超过普通用户参考上限（仍在管理员上限内），需区分普通/管理员上限")
+				"任务默认下载线程数超过原配置显式声明的普通用户上限，需区分普通/管理员上限")
+		} else if !hasUserThr && !hasAdminThr && th > targetRefUserThreads {
+			// Never fabricate an admin limit from another product's defaults; mark as target policy to confirm.
+			col.AddRef("runtime_policy_limit_unconfigured", SeverityInfo, "runtime", scopePath+".speedThreads", ref,
+				rt.SpeedThreads.Pos.Line, rt.SpeedThreads.Pos.Column,
+				"原配置未声明线程上限策略；该默认值高于 KoiGo 目标服务参考建议阈值，迁移后须受目标服务限额策略约束（不自动放宽）")
 		}
 	}
 
@@ -766,7 +881,7 @@ func checkRuntimeScope(rt RuntimeConfig, scopePath, ref string, col *Collector) 
 	// 4. DNS & STUN (counts & categories only, NEVER echo addresses/IPs).
 	dnsCount := countNonEmptyStrings(rt.DNSServers)
 	if dnsCount > 0 {
-		col.AddRef("runtime_dns_configured", SeverityInfo, "runtime", scopePath+".dnsServers", ref,
+		col.AddRef("runtime_dns_configured", SeverityInfo, "runtime", scopePath+".dnsServer", ref,
 			rt.DNSServers.Pos.Line, rt.DNSServers.Pos.Column,
 			fmt.Sprintf("已配置 %d 条自定义 DNS 服务器（地址已脱敏）", dnsCount))
 	}
@@ -781,7 +896,24 @@ func checkRuntimeScope(rt RuntimeConfig, scopePath, ref string, col *Collector) 
 			"已配置自定义 STUN 地址（地址已脱敏）")
 	}
 
-	// 5. Upload enablement is strictly blocked while API v3 is gated off.
+	// 5. Upload parameters & enablement:
+	// Empty uploadURL with default template values is harmless; non-empty uploadURL is noted as gated off;
+	// explicit `enableUpload: true` is blocked while API v3 is gated off.
+	if rt.UploadURL.Present && !rt.UploadURL.Null && rt.UploadURL.Valid && strings.TrimSpace(rt.UploadURL.Value) != "" {
+		col.AddRef("runtime_upload_option_gated_off", SeverityWarning, "runtime", scopePath+".uploadURL", ref,
+			rt.UploadURL.Pos.Line, rt.UploadURL.Pos.Column,
+			"检测到非空上行测速目标 uploadURL（地址已脱敏）；API v3 上行测速当前处于关闭状态，配置参数不等于启用上传")
+	}
+	if rt.UploadDuration.Present && !rt.UploadDuration.Null && rt.UploadDuration.Valid && rt.UploadDuration.Value < 0 {
+		col.AddRef("runtime_upload_option_invalid", SeverityWarning, "runtime", scopePath+".uploadDuration", ref,
+			rt.UploadDuration.Pos.Line, rt.UploadDuration.Pos.Column,
+			"uploadDuration 为负数，需核对")
+	}
+	if rt.UploadThreading.Present && !rt.UploadThreading.Null && rt.UploadThreading.Valid && rt.UploadThreading.Value < 0 {
+		col.AddRef("runtime_upload_option_invalid", SeverityWarning, "runtime", scopePath+".uploadThreading", ref,
+			rt.UploadThreading.Pos.Line, rt.UploadThreading.Pos.Column,
+			"uploadThreading 为负数，需核对")
+	}
 	if rt.EnableUpload.Present && !rt.EnableUpload.Null && rt.EnableUpload.Valid && rt.EnableUpload.Value {
 		col.AddRef("runtime_upload_api_v3_gated_off", SeverityBlocker, "runtime", scopePath+".enableUpload", ref,
 			rt.EnableUpload.Pos.Line, rt.EnableUpload.Pos.Column,
@@ -806,6 +938,16 @@ func checkRuntimeScope(rt RuntimeConfig, scopePath, ref string, col *Collector) 
 		col.AddRef("runtime_option_bot_layer_only", SeverityInfo, "runtime", scopePath+".protectContent", ref,
 			rt.ProtectContent.Pos.Line, rt.ProtectContent.Pos.Column,
 			"protectContent 属 Telegram 媒体保护策略，独立于本地保存策略并在机器人阶段生效")
+	}
+	if rt.GeoClustering.Present && !rt.GeoClustering.Null && rt.GeoClustering.Valid && rt.GeoClustering.Value {
+		col.AddRef("runtime_option_v03_feature", SeverityInfo, "runtime", scopePath+".geoClustering", ref,
+			rt.GeoClustering.Pos.Line, rt.GeoClustering.Pos.Column,
+			"检测到 geoClustering 拓扑聚类参数，属后续拓扑与绘图阶段能力")
+	}
+	if rt.UseClashPing.Present && !rt.UseClashPing.Null && rt.UseClashPing.Valid && rt.UseClashPing.Value {
+		col.AddRef("runtime_option_v03_feature", SeverityInfo, "runtime", scopePath+".useClashPing", ref,
+			rt.UseClashPing.Pos.Line, rt.UseClashPing.Pos.Column,
+			"检测到 useClashPing=true，迁移时需确认目标后端延迟探测算法差异")
 	}
 	if (rt.Entrance.Present && !rt.Entrance.Null && strings.TrimSpace(rt.Entrance.Value) != "") ||
 		(rt.IPStack.Present && !rt.IPStack.Null && strings.TrimSpace(rt.IPStack.Value) != "") {

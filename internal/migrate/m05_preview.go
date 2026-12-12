@@ -134,17 +134,21 @@ func buildM05Previews(doc *KoipyDoc, m02 *m02Result, m03 *m03Result, m04 *m04Res
 				if rsr.MissingCount > 0 {
 					addUnresolved("missing_script_reference")
 				}
+				if rsr.UnsupportedExecAny {
+					addUnresolved("unsupported_builtin_execution")
+				}
 				if rsr.BlockedAny {
 					scriptBlocked = true
 					addUnresolved("script_blocked")
 				}
 			} else {
-				// Rule did not specify scripts: expose non-GEO selector candidate order anonymously,
+				// Rule did not specify scripts: expose non-GEO selector candidate order anonymously
+				// (using canonical `builtin:<NAME>` for reserved gofunc and `script#<index>` for custom JS),
 				// while explicitly marking script_selection_required so final selection is never fabricated.
 				for _, sIdx := range m04.OrderedSelectorScripts {
 					sc := m04.Scripts[sIdx]
 					if sc.Enabled && !sc.Blocked {
-						p.CandidateChecks = append(p.CandidateChecks, sc.Ref)
+						p.CandidateChecks = append(p.CandidateChecks, sc.PublicIdentifier())
 					}
 				}
 				addUnresolved("script_selection_required")
@@ -168,7 +172,7 @@ func buildM05Previews(doc *KoipyDoc, m02 *m02Result, m03 *m03Result, m04 *m04Res
 			selectionFixed = false
 		}
 
-		p.ParameterSources = resolveParameterSources(doc.Runtime, rawRule.Runtime, resolvedBackends, selectionFixed, addUnresolved)
+		p.ParameterSources = resolveParameterSources(doc.Runtime, rawRule.Runtime, resolvedBackends, selectionFixed, m03, addUnresolved)
 		p.DownloadTargetCategory = resolveDownloadCategory(doc.Runtime, rawRule.Runtime, resolvedBackends, selectionFixed, m03)
 		p.DNSCount = resolvePreviewDNSCount(doc.Runtime, rawRule.Runtime, resolvedBackends, selectionFixed, addUnresolved)
 
@@ -189,6 +193,7 @@ func buildM05Previews(doc *KoipyDoc, m02 *m02Result, m03 *m03Result, m04 *m04Res
 
 		// Quota conditions (static eligibility & accounting rules ONLY; never fabricate node counts/traffic/cost).
 		addQuota("requires_authorized_principal")
+		addQuota("subject_to_target_service_limits")
 		if cmd.AttachToInvite {
 			addQuota("invite_sender_authorization_required")
 		}
@@ -257,10 +262,11 @@ func undeterminedParamSources() map[string]string {
 		"download_target": "undetermined",
 		"timeout":         "undetermined",
 		"retry":           "undetermined",
+		"limits_policy":   "target_service_policy_required",
 	}
 }
 
-func resolveParameterSources(globalRT, ruleRT RuntimeConfig, backends []AnalyzedBackend, selectionFixed bool, addUnresolved func(string)) map[string]string {
+func resolveParameterSources(globalRT, ruleRT RuntimeConfig, backends []AnalyzedBackend, selectionFixed bool, m03 *m03Result, addUnresolved func(string)) map[string]string {
 	resolveField := func(ruleHas bool, backendHas func(AnalyzedBackend) bool, globalHas bool) string {
 		if ruleHas {
 			return "rule"
@@ -345,6 +351,13 @@ func resolveParameterSources(globalRT, ruleRT RuntimeConfig, backends []Analyzed
 		sortSource = "runtime_unverified_inheritance"
 	}
 
+	limitsPolicy := "target_service_policy_required"
+	if hasExplicitSourceLimits(ruleRT) || hasExplicitSourceLimits(globalRT) || (m03 != nil && m03.SourceLimitsExplicit) {
+		limitsPolicy = "configured_in_source"
+	} else {
+		addUnresolved("target_policy_limits_unconfigured_in_source")
+	}
+
 	return map[string]string{
 		"duration": resolveField(
 			ruleRT.Duration.Present && !ruleRT.Duration.Null && ruleRT.Duration.Valid,
@@ -388,6 +401,7 @@ func resolveParameterSources(globalRT, ruleRT RuntimeConfig, backends []Analyzed
 			},
 			globalRT.TaskRetry.Present && !globalRT.TaskRetry.Null && globalRT.TaskRetry.Valid,
 		),
+		"limits_policy": limitsPolicy,
 	}
 }
 

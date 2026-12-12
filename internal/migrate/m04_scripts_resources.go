@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -23,31 +24,146 @@ const (
 	ResourceRootInvalid          ResourceStatus = "root_invalid"
 )
 
+// ReservedCheckSpec describes one of the 20 official Koipy/Miaospeed reserved built-in checks.
+type ReservedCheckSpec struct {
+	Canonical       string
+	Category        string // latency | download | upload | udp | geo | hijack
+	ExecutionStatus string // supported | unsupported_upload_gated | unsupported_unregistered_in_480
+	Note            string
+}
+
+// officialReservedChecks covers all 20 documented Koipy/Miaospeed built-in matrix names independently.
+var officialReservedChecks = map[string]ReservedCheckSpec{
+	"TEST_PING_RTT":         {Canonical: "TEST_PING_RTT", Category: "latency", ExecutionStatus: "supported"},
+	"TEST_PING_CONN":        {Canonical: "TEST_PING_CONN", Category: "latency", ExecutionStatus: "supported"},
+	"TEST_PING_MAX_RTT":     {Canonical: "TEST_PING_MAX_RTT", Category: "latency", ExecutionStatus: "supported"},
+	"TEST_PING_TOTAL_RTT":   {Canonical: "TEST_PING_TOTAL_RTT", Category: "latency", ExecutionStatus: "supported"},
+	"TEST_PING_SD_RTT":      {Canonical: "TEST_PING_SD_RTT", Category: "latency", ExecutionStatus: "supported"},
+	"TEST_PING_MAX_CONN":    {Canonical: "TEST_PING_MAX_CONN", Category: "latency", ExecutionStatus: "unsupported_unregistered_in_480", Note: "官方预留名 TEST_PING_MAX_CONN 在 AirportR/miaospeed 4.8.0 未注册，当前不支持执行"},
+	"TEST_PING_TOTAL_CONN":  {Canonical: "TEST_PING_TOTAL_CONN", Category: "latency", ExecutionStatus: "supported"},
+	"TEST_PING_SD_CONN":     {Canonical: "TEST_PING_SD_CONN", Category: "latency", ExecutionStatus: "supported"},
+	"TEST_PING_PACKET_LOSS": {Canonical: "TEST_PING_PACKET_LOSS", Category: "latency", ExecutionStatus: "supported"},
+	"TEST_HTTP_CODE":        {Canonical: "TEST_HTTP_CODE", Category: "latency", ExecutionStatus: "supported"},
+	"SPEED_AVERAGE":         {Canonical: "SPEED_AVERAGE", Category: "download", ExecutionStatus: "supported"},
+	"SPEED_MAX":             {Canonical: "SPEED_MAX", Category: "download", ExecutionStatus: "supported"},
+	"SPEED_PER_SECOND":      {Canonical: "SPEED_PER_SECOND", Category: "download", ExecutionStatus: "supported"},
+	"USPEED_AVERAGE":        {Canonical: "USPEED_AVERAGE", Category: "upload", ExecutionStatus: "unsupported_upload_gated", Note: "官方预留上行测速项 USPEED_AVERAGE 需 API v3，当前阶段不支持执行"},
+	"USPEED_MAX":            {Canonical: "USPEED_MAX", Category: "upload", ExecutionStatus: "unsupported_upload_gated", Note: "官方预留上行测速项 USPEED_MAX 需 API v3，当前阶段不支持执行"},
+	"USPEED_PER_SECOND":     {Canonical: "USPEED_PER_SECOND", Category: "upload", ExecutionStatus: "unsupported_upload_gated", Note: "官方预留上行测速项 USPEED_PER_SECOND 需 API v3，当前阶段不支持执行"},
+	"UDP_TYPE":              {Canonical: "UDP_TYPE", Category: "udp", ExecutionStatus: "supported"},
+	"GEOIP_INBOUND":         {Canonical: "GEOIP_INBOUND", Category: "geo", ExecutionStatus: "supported"},
+	"GEOIP_OUTBOUND":        {Canonical: "GEOIP_OUTBOUND", Category: "geo", ExecutionStatus: "supported"},
+	"TEST_HIJACK_DETECTION": {Canonical: "TEST_HIJACK_DETECTION", Category: "hijack", ExecutionStatus: "supported"},
+}
+
+// shortBuiltinAliases maps unambiguous legacy shorthand aliases to their single canonical reserved name.
+// It NEVER merges distinct metrics or collapses GEOIP_INBOUND / GEOIP_OUTBOUND into one item.
+var shortBuiltinAliases = map[string]string{
+	"rtt":        "TEST_PING_RTT",
+	"ping":       "TEST_PING_RTT",
+	"http":       "TEST_PING_CONN",
+	"conn":       "TEST_PING_CONN",
+	"speed":      "SPEED_AVERAGE",
+	"download":   "SPEED_AVERAGE",
+	"udp":        "UDP_TYPE",
+	"udptype":    "UDP_TYPE",
+	"hijack":     "TEST_HIJACK_DETECTION",
+	"dns_hijack": "TEST_HIJACK_DETECTION",
+}
+
+// lookupExactReservedCheck checks the exact 20 official Koipy reserved names (case-exact).
+func lookupExactReservedCheck(raw string) (ReservedCheckSpec, bool) {
+	spec, ok := officialReservedChecks[strings.TrimSpace(raw)]
+	return spec, ok
+}
+
+// lookupRuleReservedCheck checks the 20 official reserved names first, then unambiguous shorthand aliases.
+func lookupRuleReservedCheck(raw string) (ReservedCheckSpec, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if spec, ok := officialReservedChecks[trimmed]; ok {
+		return spec, true
+	}
+	if canonical, ok := shortBuiltinAliases[strings.ToLower(trimmed)]; ok {
+		return officialReservedChecks[canonical], true
+	}
+	return ReservedCheckSpec{}, false
+}
+
+// isGojaContentFileRef distinguishes Koipy native `content` file path references
+// (e.g. `resources/scripts/builtin/youtube.js`, `./s.js`, `../escape.js`, `/app/s.js`)
+// from inline JavaScript source code (e.g. `function handler() { ... }`).
+func isGojaContentFileRef(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false
+	}
+	// Multi-line content is always inline code.
+	if strings.ContainsAny(trimmed, "\r\n") {
+		return false
+	}
+	// Presence of JS code delimiters/keywords marks inline source code.
+	if strings.ContainsAny(trimmed, ";{}()") ||
+		strings.Contains(trimmed, "=>") ||
+		strings.Contains(trimmed, "//") ||
+		strings.Contains(trimmed, "/*") {
+		return false
+	}
+	lower := strings.ToLower(trimmed)
+	for _, kw := range []string{"function ", "const ", "let ", "var ", "return ", "export ", "import "} {
+		if strings.HasPrefix(lower, kw) {
+			return false
+		}
+	}
+	if isAnyAbsolutePath(trimmed) {
+		return true
+	}
+	if strings.HasSuffix(lower, ".js") || strings.HasSuffix(lower, ".mjs") ||
+		strings.HasSuffix(lower, ".cjs") || strings.HasSuffix(lower, ".ts") {
+		return true
+	}
+	if strings.ContainsAny(trimmed, "/\\") {
+		return true
+	}
+	return false
+}
+
 // AnalyzedScript captures static metadata for one script entry without ever executing JS.
 type AnalyzedScript struct {
-	Index          int
-	Ref            string
-	Path           string
-	Pos            Pos
-	Name           string // in-memory only; never echoed
-	Engine         string // gofunc | gojajs | cpython | unknown
-	SourceKind     string // reserved_gofunc | file | inline | missing
-	Rank           int64
-	HasExplicitRnk bool
-	Enabled        bool
-	IsGeo          bool
-	ExactDuplicate bool
-	Blocked        bool
-	ResourceStatus ResourceStatus
+	Index           int
+	Ref             string
+	Path            string
+	Pos             Pos
+	Name            string // in-memory only; never echoed
+	Engine          string // gofunc | gojajs | cpython | unknown
+	SourceKind      string // reserved_gofunc | file | inline | missing
+	ReservedName    string // canonical name if this entry is one of the 20 official reserved names
+	ExecutionStatus string // supported | unsupported_upload_gated | unsupported_unregistered_in_480
+	Rank            int64
+	HasExplicitRnk  bool
+	Enabled         bool
+	IsGeo           bool
+	ExactDuplicate  bool
+	Blocked         bool
+	ResourceStatus  ResourceStatus
+}
+
+// PublicIdentifier returns the sanitized identifier used in previews:
+// official reserved token (`builtin:<NAME>`) for reserved gofunc/GEO overrides, or anonymous `script#<index>`.
+func (s AnalyzedScript) PublicIdentifier() string {
+	if s.ReservedName != "" && (s.Engine == "gofunc" || s.IsGeo) {
+		return "builtin:" + s.ReservedName
+	}
+	return s.Ref
 }
 
 // RuleScriptResolution captures static candidate check ordering for a rule (M04 -> M05).
 type RuleScriptResolution struct {
-	RuleIndex       int
-	Explicit        bool
-	CandidateChecks []string // builtin:<type> or script#<index>, sorted stably by rank
-	MissingCount    int
-	BlockedAny      bool
+	RuleIndex          int
+	Explicit           bool
+	CandidateChecks    []string // unified rank-sorted builtin:<NAME> and anonymous script#<index>
+	MissingCount       int
+	BlockedAny         bool
+	UnsupportedExecAny bool
 }
 
 type m04Result struct {
@@ -146,6 +262,13 @@ func (rc *resourceChecker) checkPath(raw string) ResourceStatus {
 		return ResourceContainerAbsUnmapped
 	}
 
+	// Reject lexical parent-directory traversal (`../...`) regardless of whether --resources is supplied.
+	norm := strings.ReplaceAll(trimmed, "\\", "/")
+	cleanRel := filepath.Clean(filepath.FromSlash(norm))
+	if cleanRel == "." || cleanRel == ".." || strings.HasPrefix(cleanRel, ".."+string(filepath.Separator)) || isAnyAbsolutePath(cleanRel) {
+		return ResourcePathEscape
+	}
+
 	if !rc.provided {
 		return ResourceUnverifiedNoRoot
 	}
@@ -153,14 +276,6 @@ func (rc *resourceChecker) checkPath(raw string) ResourceStatus {
 		return ResourceRootInvalid
 	}
 
-	// Normalize both '/' and '\' separators before lexical boundary check.
-	norm := strings.ReplaceAll(trimmed, "\\", "/")
-	cleanRel := filepath.Clean(filepath.FromSlash(norm))
-	if cleanRel == "." || cleanRel == ".." || strings.HasPrefix(cleanRel, ".."+string(filepath.Separator)) || isAnyAbsolutePath(cleanRel) {
-		return ResourcePathEscape
-	}
-
-	// Walk every path segment with os.Lstat to catch symlinks (including dangling ones escaping root).
 	parts := strings.Split(norm, "/")
 	curr := rc.realRoot
 	for _, seg := range parts {
@@ -173,14 +288,10 @@ func (rc *resourceChecker) checkPath(raw string) ResourceStatus {
 		next := filepath.Join(curr, seg)
 		info, err := os.Lstat(next)
 		if err != nil {
-			if os.IsNotExist(err) {
-				return ResourceMissing
-			}
 			return ResourceMissing
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
-			// Follow symlink chain manually up to 16 hops so even chained dangling symlinks
-			// escaping realRoot are caught as symlink escapes rather than mere missing files.
+			// Follow symlink chain up to 16 hops so even chained dangling symlinks escaping root are blocked.
 			targetPath := next
 			escaped := false
 			danglingMissing := false
@@ -240,7 +351,6 @@ func (rc *resourceChecker) checkPath(raw string) ResourceStatus {
 		curr = next
 	}
 
-	// Final real-path verification and file-type check.
 	resolvedFinal, err := filepath.EvalSymlinks(curr)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -311,29 +421,78 @@ func analyzeM04(doc *KoipyDoc, resourcesRoot string, m02 *m02Result, m03 *m03Res
 		ExactScriptIndex:      make(map[string][]int),
 	}
 
-	// 1. Check backend TLS/CA/mTLS files from M03 through the same safe resource root boundary.
+	// 1. Check backend TLS/CA/mTLS/reverse cert files from M03 through the safe resource root boundary.
+	// Propagate any resource blocker back to the backend's Blocked status & supported/blocked counts (R02).
 	if m03 != nil {
-		for _, b := range m03.Backends {
+		for i := range m03.Backends {
+			b := &m03.Backends[i]
+			blockedByRes := false
 			if b.CACert.Present && !b.CACert.Null && b.CACert.Valid && strings.TrimSpace(b.CACert.Value) != "" {
 				st := rc.checkPath(b.CACert.Value)
-				emitResourceFinding(st, "resource", b.Path+".ca", b.Ref, b.CACert.Pos,
-					SeverityBlocker, "resource_file_missing", "后端自定义 CA 证书文件在 --resources 根目录内缺失", col)
+				if emitResourceFinding(st, "resource", b.Path+".caCertFile", b.Ref, b.CACert.Pos,
+					SeverityBlocker, "resource_file_missing", "后端自定义 CA 证书文件在 --resources 根目录内缺失", col) {
+					blockedByRes = true
+				}
 			}
 			if b.ClientCert.Present && !b.ClientCert.Null && b.ClientCert.Valid && strings.TrimSpace(b.ClientCert.Value) != "" {
 				st := rc.checkPath(b.ClientCert.Value)
-				emitResourceFinding(st, "resource", b.Path+".clientCert", b.Ref, b.ClientCert.Pos,
-					SeverityBlocker, "resource_file_missing", "后端 mTLS 客户端证书文件在 --resources 根目录内缺失", col)
+				if emitResourceFinding(st, "resource", b.Path+".clientCertFile", b.Ref, b.ClientCert.Pos,
+					SeverityBlocker, "resource_file_missing", "后端 mTLS 客户端证书文件在 --resources 根目录内缺失", col) {
+					blockedByRes = true
+				}
 			}
 			if b.ClientKey.Present && !b.ClientKey.Null && b.ClientKey.Valid && strings.TrimSpace(b.ClientKey.Value) != "" {
 				st := rc.checkPath(b.ClientKey.Value)
-				emitResourceFinding(st, "resource", b.Path+".clientKey", b.Ref, b.ClientKey.Pos,
-					SeverityBlocker, "resource_file_missing", "后端 mTLS 客户端私钥文件在 --resources 根目录内缺失", col)
+				if emitResourceFinding(st, "resource", b.Path+".clientKeyFile", b.Ref, b.ClientKey.Pos,
+					SeverityBlocker, "resource_file_missing", "后端 mTLS 客户端私钥文件在 --resources 根目录内缺失", col) {
+					blockedByRes = true
+				}
+			}
+			if b.ReverseTLS {
+				if b.ReverseCertFile.Present && !b.ReverseCertFile.Null && b.ReverseCertFile.Valid && strings.TrimSpace(b.ReverseCertFile.Value) != "" {
+					st := rc.checkPath(b.ReverseCertFile.Value)
+					if emitResourceFinding(st, "resource", b.Path+".reverseCertFile", b.Ref, b.ReverseCertFile.Pos,
+						SeverityBlocker, "resource_file_missing", "反向后端 TLS 证书文件在 --resources 根目录内缺失", col) {
+						blockedByRes = true
+					}
+				}
+				if b.ReverseKeyFile.Present && !b.ReverseKeyFile.Null && b.ReverseKeyFile.Valid && strings.TrimSpace(b.ReverseKeyFile.Value) != "" {
+					st := rc.checkPath(b.ReverseKeyFile.Value)
+					if emitResourceFinding(st, "resource", b.Path+".reverseKeyFile", b.Ref, b.ReverseKeyFile.Pos,
+						SeverityBlocker, "resource_file_missing", "反向后端 TLS 私钥文件在 --resources 根目录内缺失", col) {
+						blockedByRes = true
+					}
+				}
+			}
+			if blockedByRes && !b.Blocked {
+				b.Blocked = true
+			}
+		}
+		// Recompute backend supported/blocked counts after resource verification so counts stay 100% consistent.
+		counts.BackendsSupported = 0
+		counts.BackendsBlocked = 0
+		for _, b := range m03.Backends {
+			if b.Blocked {
+				counts.BackendsBlocked++
+			} else if !b.Disabled {
+				counts.BackendsSupported++
+			}
+		}
+		// Keep rule mappings synchronized if a previously resolved backend became blocked by resource checks.
+		for ri := range m03.RuleMappings {
+			rm := &m03.RuleMappings[ri]
+			if rm.SelectionStatus == "resolved" {
+				for _, bIdx := range rm.BackendIndices {
+					if m03.Backends[bIdx].Blocked {
+						rm.SelectionStatus = "blocked"
+						break
+					}
+				}
 			}
 		}
 	}
 
-	// 2. Analyze scriptConfig: gofunc reserved, gojajs file vs inline, unknown/cpython, duplicates,
-	// stable rank ordering (ties preserve config order), and GEO separation. Never execute JS!
+	// 2. Analyze scriptConfig (R04: `content` file vs inline; R05: strict 20 reserved gofunc checks & rank mixing).
 	res.Scripts = make([]AnalyzedScript, len(doc.ScriptConfig.Scripts))
 	for i, s := range doc.ScriptConfig.Scripts {
 		ref := fmt.Sprintf("script#%d", i)
@@ -354,16 +513,19 @@ func analyzeM04(doc *KoipyDoc, resourcesRoot string, m02 *m02Result, m03 *m03Res
 		}
 
 		as := AnalyzedScript{
-			Index:          i,
-			Ref:            ref,
-			Path:           s.Path,
-			Pos:            s.Pos,
-			Rank:           rank,
-			HasExplicitRnk: hasExpRank,
-			Enabled:        enabled,
-			IsGeo:          isGeo,
+			Index:           i,
+			Ref:             ref,
+			Path:            s.Path,
+			Pos:             s.Pos,
+			Rank:            rank,
+			HasExplicitRnk:  hasExpRank,
+			Enabled:         enabled,
+			IsGeo:           isGeo,
+			ExecutionStatus: "supported",
 		}
 
+		var reservedSpec ReservedCheckSpec
+		var isReservedName bool
 		if !s.Name.Present || s.Name.Null || !s.Name.Valid || strings.TrimSpace(s.Name.Value) == "" {
 			as.Blocked = true
 			col.AddRef("script_name_missing", SeverityBlocker, "script", s.Path+".name", ref, s.Pos.Line, s.Pos.Column,
@@ -371,22 +533,26 @@ func analyzeM04(doc *KoipyDoc, resourcesRoot string, m02 *m02Result, m03 *m03Res
 		} else {
 			as.Name = s.Name.Value
 			res.ExactScriptIndex[as.Name] = append(res.ExactScriptIndex[as.Name], i)
-			upperName := strings.ToUpper(strings.TrimSpace(as.Name))
-			if upperName == "GEOIP" || strings.HasPrefix(upperName, "GEOIP_") || strings.HasPrefix(upperName, "GEOIP-") ||
-				upperName == "GEO_INBOUND" || upperName == "GEO_OUTBOUND" {
-				as.IsGeo = true
+			if spec, ok := lookupExactReservedCheck(as.Name); ok {
+				reservedSpec = spec
+				isReservedName = true
+				as.ReservedName = spec.Canonical
+				as.ExecutionStatus = spec.ExecutionStatus
+				if spec.Category == "geo" {
+					as.IsGeo = true
+				}
 			}
 		}
 
-		hasFile := s.FilePath.Present && !s.FilePath.Null && s.FilePath.Valid && strings.TrimSpace(s.FilePath.Value) != ""
-		hasInline := s.InlineCode.Present && !s.InlineCode.Null && s.InlineCode.Valid && strings.TrimSpace(s.InlineCode.Value) != ""
+		hasExplicitFile := s.FilePath.Present && !s.FilePath.Null && s.FilePath.Valid && strings.TrimSpace(s.FilePath.Value) != ""
+		hasContent := s.Content.Present && !s.Content.Null && s.Content.Valid && strings.TrimSpace(s.Content.Value) != ""
 
 		engineRaw := ""
 		if s.Engine.Present && !s.Engine.Null && s.Engine.Valid {
 			engineRaw = strings.ToLower(strings.TrimSpace(s.Engine.Value))
 		}
 		if engineRaw == "" {
-			if hasFile || hasInline {
+			if hasExplicitFile || hasContent {
 				engineRaw = "gojajs"
 				col.AddRef("script_engine_defaulted_gojajs", SeverityInfo, "script", s.Path+".type", ref, s.Pos.Line, s.Pos.Column,
 					"脚本未显式声明实现类型，已按 gojajs 静态登记元数据")
@@ -396,45 +562,67 @@ func analyzeM04(doc *KoipyDoc, resourcesRoot string, m02 *m02Result, m03 *m03Res
 		switch engineRaw {
 		case "gofunc":
 			as.Engine = "gofunc"
-			as.SourceKind = "reserved_gofunc"
-			counts.ScriptsGofunc++
-			col.AddRef("script_gofunc_reserved", SeverityInfo, "script", s.Path, ref, s.Pos.Line, s.Pos.Column,
-				"已登记 gofunc 预留脚本项（不作为外部 JS 文件执行）")
+			if !isReservedName {
+				// R05: unknown gofunc name MUST NOT be treated as an available reserved built-in!
+				as.SourceKind = "missing"
+				as.Blocked = true
+				col.AddRef("script_gofunc_unknown_name", SeverityBlocker, "script", s.Path+".name", ref, s.Pos.Line, s.Pos.Column,
+					"未知的 gofunc 脚本名称（不在 20 个官方预留测试项表内），不能算作可用内置项，已阻断")
+			} else {
+				as.SourceKind = "reserved_gofunc"
+				counts.ScriptsGofunc++
+				if reservedSpec.ExecutionStatus != "supported" {
+					col.AddRef("builtin_check_unsupported_execution", SeverityWarning, "script", s.Path, ref, s.Pos.Line, s.Pos.Column,
+						reservedSpec.Note)
+				} else {
+					col.AddRef("script_gofunc_reserved", SeverityInfo, "script", s.Path, ref, s.Pos.Line, s.Pos.Column,
+						"已登记官方预留 gofunc 内置测试项（参与统一 rank 排序，不作为外部 JS 执行）")
+				}
+			}
 		case "gojajs", "js", "goja":
 			as.Engine = "gojajs"
-			if hasFile && hasInline {
+			if hasExplicitFile && hasContent {
 				col.AddRef("script_both_file_and_inline", SeverityWarning, "script", s.Path, ref, s.Pos.Line, s.Pos.Column,
-					"gojajs 脚本同时提供文件路径与内联源码，迁移时需确认唯一来源")
+					"gojajs 脚本同时提供 path 与 content 字段，迁移时需确认唯一来源")
 			}
+			// R04: Koipy standard `content` holds EITHER a file path OR inline JS code.
+			var fileField StringField
+			var fileDiagPath string
+			useFile := false
 			switch {
-			case hasFile:
+			case hasExplicitFile:
+				useFile = true
+				fileField = s.FilePath
+				fileDiagPath = s.Path + ".path"
+			case hasContent && isGojaContentFileRef(s.Content.Value):
+				useFile = true
+				fileField = s.Content
+				fileDiagPath = s.Path + ".content"
+			}
+
+			switch {
+			case useFile:
 				as.SourceKind = "file"
 				counts.ScriptsGojaFile++
-				st := rc.checkPath(s.FilePath.Value)
+				st := rc.checkPath(fileField.Value)
 				as.ResourceStatus = st
-				blocked := emitResourceFinding(st, "script", s.Path+".path", ref, s.FilePath.Pos,
+				blocked := emitResourceFinding(st, "script", fileDiagPath, ref, fileField.Pos,
 					SeverityBlocker, "script_file_missing",
 					"gojajs 脚本文件在 --resources 根目录内缺失（绝不会将缺失路径当作内联源码处理）", col)
 				if blocked {
 					as.Blocked = true
 				}
-			case hasInline:
+			case hasContent:
 				as.SourceKind = "inline"
 				counts.ScriptsGojaInline++
-				if looksLikeBareFilePath(s.InlineCode.Value) {
-					col.AddRef("script_inline_looks_like_path", SeverityWarning, "script", s.Path+".content", ref,
-						s.InlineCode.Pos.Line, s.InlineCode.Pos.Column,
-						"内联脚本字段取值类似文件路径；预检不会自动加载文件也不会把路径当源码执行，请核对是否应使用 path 字段")
-				} else {
-					col.AddRef("script_gojajs_inline_registered", SeverityInfo, "script", s.Path+".content", ref,
-						s.InlineCode.Pos.Line, s.InlineCode.Pos.Column,
-						"已登记 gojajs 内联脚本元数据（仅静态核对，不执行且不回显正文）")
-				}
+				col.AddRef("script_gojajs_inline_registered", SeverityInfo, "script", s.Path+".content", ref,
+					s.Content.Pos.Line, s.Content.Pos.Column,
+					"已登记 gojajs 内联脚本元数据（仅静态核对，不执行且不回显正文）")
 			default:
 				as.SourceKind = "missing"
 				as.Blocked = true
 				col.AddRef("script_source_missing", SeverityBlocker, "script", s.Path, ref, s.Pos.Line, s.Pos.Column,
-					"gojajs 脚本缺少文件路径（path）或内联源码（content）")
+					"gojajs 脚本缺少文件路径或内联源码（content/path）")
 			}
 		case "cpython", "python":
 			as.Engine = "cpython"
@@ -456,6 +644,10 @@ func analyzeM04(doc *KoipyDoc, resourcesRoot string, m02 *m02Result, m03 *m03Res
 				"已将 GEO 专用脚本项与普通脚本选择器分离管理")
 		}
 
+		if col.HasBlockerForPrefix(s.Path) {
+			as.Blocked = true
+		}
+
 		res.Scripts[i] = as
 	}
 
@@ -475,7 +667,9 @@ func analyzeM04(doc *KoipyDoc, resourcesRoot string, m02 *m02Result, m03 *m03Res
 		}
 	}
 
-	// Stable rank ordering: sort selector scripts and GEO scripts independently by rank asc, preserving config order on ties.
+	// Stable unified rank ordering: sort selector scripts (gofunc + gojajs together) and GEO scripts by rank asc,
+	// strictly preserving config order on ties.
+	counts.ScriptsBlocked = 0
 	for i, s := range res.Scripts {
 		if s.Blocked {
 			counts.ScriptsBlocked++
@@ -498,7 +692,13 @@ func analyzeM04(doc *KoipyDoc, resourcesRoot string, m02 *m02Result, m03 *m03Res
 	})
 	counts.Scripts = len(res.Scripts)
 
-	// 3. Resolve rule->script references into ordered builtin types or anonymous script#<index>.
+	// 3. Resolve rule->script references with unified rank mixing across all 20 reserved checks + registered JS scripts (R05).
+	type rankedCandidate struct {
+		token     string
+		rank      int64
+		hasConfig bool
+		order     int
+	}
 	res.RuleScripts = make([]RuleScriptResolution, len(doc.Rules))
 	for i, r := range doc.Rules {
 		ref := fmt.Sprintf("rule#%d", i)
@@ -508,10 +708,8 @@ func analyzeM04(doc *KoipyDoc, resourcesRoot string, m02 *m02Result, m03 *m03Res
 		}
 		if r.Script.Present && !r.Script.Null && len(r.Script.Items) > 0 {
 			rsr.Explicit = true
-			var matchedScriptIndices []int
-			seenScript := make(map[int]bool)
-			var builtinChecks []string
-			seenBuiltin := make(map[string]bool)
+			var candidates []rankedCandidate
+			seenToken := make(map[string]bool)
 
 			for j, item := range r.Script.Items {
 				itemPath := r.Path + ".script"
@@ -524,91 +722,84 @@ func analyzeM04(doc *KoipyDoc, resourcesRoot string, m02 *m02Result, m03 *m03Res
 						"规则脚本引用为空项")
 					continue
 				}
-				if bType, isBuiltin := normalizeBuiltinCheck(item.Value); isBuiltin {
-					if !seenBuiltin[bType] {
-						seenBuiltin[bType] = true
-						builtinChecks = append(builtinChecks, "builtin:"+bType)
+
+				// First check explicit registration in scriptConfig (covers custom JS and rank-overridden gofunc/GEO).
+				if matches := res.ExactScriptIndex[item.Value]; len(matches) > 0 {
+					sIdx := matches[0]
+					sc := res.Scripts[sIdx]
+					if sc.Blocked || len(matches) > 1 {
+						rsr.BlockedAny = true
+						col.AddRef("rule_script_blocked", SeverityBlocker, "script", itemPath, ref, item.Pos.Line, item.Pos.Column,
+							"规则引用的脚本存在阻断项或重名冲突")
+					}
+					if sc.ExecutionStatus != "" && sc.ExecutionStatus != "supported" {
+						rsr.UnsupportedExecAny = true
+						if spec, ok := lookupExactReservedCheck(sc.ReservedName); ok {
+							col.AddRef("builtin_check_unsupported_execution", SeverityWarning, "script", itemPath, ref, item.Pos.Line, item.Pos.Column,
+								spec.Note)
+						}
+					}
+					tok := sc.PublicIdentifier()
+					if !seenToken[tok] {
+						seenToken[tok] = true
+						candidates = append(candidates, rankedCandidate{
+							token:     tok,
+							rank:      sc.Rank,
+							hasConfig: true,
+							order:     sc.Index,
+						})
 					}
 					continue
 				}
-				matches := res.ExactScriptIndex[item.Value]
-				if len(matches) == 0 {
-					rsr.MissingCount++
-					col.AddRef("rule_script_not_found", SeverityWarning, "script", itemPath, ref, item.Pos.Line, item.Pos.Column,
-						"规则引用的脚本未在 scriptConfig 中登记")
+
+				// Second check the 20 official Koipy reserved names (no duplicate registration required!).
+				if spec, ok := lookupRuleReservedCheck(item.Value); ok {
+					if spec.ExecutionStatus != "supported" {
+						rsr.UnsupportedExecAny = true
+						col.AddRef("builtin_check_unsupported_execution", SeverityWarning, "script", itemPath, ref, item.Pos.Line, item.Pos.Column,
+							spec.Note)
+					}
+					tok := "builtin:" + spec.Canonical
+					if !seenToken[tok] {
+						seenToken[tok] = true
+						candidates = append(candidates, rankedCandidate{
+							token:     tok,
+							rank:      0,
+							hasConfig: false,
+							order:     j,
+						})
+					}
 					continue
 				}
-				sIdx := matches[0]
-				if res.Scripts[sIdx].Blocked || len(matches) > 1 {
-					rsr.BlockedAny = true
-					col.AddRef("rule_script_blocked", SeverityBlocker, "script", itemPath, ref, item.Pos.Line, item.Pos.Column,
-						"规则引用的脚本存在阻断项或重名冲突")
-				}
-				if !seenScript[sIdx] {
-					seenScript[sIdx] = true
-					matchedScriptIndices = append(matchedScriptIndices, sIdx)
-				}
+
+				// Truly unrecognized script name (distinct from unsupported execution).
+				rsr.MissingCount++
+				col.AddRef("rule_script_not_found", SeverityWarning, "script", itemPath, ref, item.Pos.Line, item.Pos.Column,
+					"规则引用的检测项既不属于 20 个官方预留名称，也未在 scriptConfig 中登记")
 			}
 
-			// Sort matched registered scripts stably by rank ascending (preserving config index on tie).
-			sort.SliceStable(matchedScriptIndices, func(a, b int) bool {
-				sa := res.Scripts[matchedScriptIndices[a]]
-				sb := res.Scripts[matchedScriptIndices[b]]
-				if sa.Rank != sb.Rank {
-					return sa.Rank < sb.Rank
-				}
-				return sa.Index < sb.Index
+			// Unified stable rank sort: explicit rank adjusts relative order of builtins AND JS scripts together;
+			// equal ranks preserve original stable order (rule/config order).
+			sort.SliceStable(candidates, func(a, b int) bool {
+				return candidates[a].rank < candidates[b].rank
 			})
-			rsr.CandidateChecks = append(rsr.CandidateChecks, builtinChecks...)
-			for _, sIdx := range matchedScriptIndices {
-				rsr.CandidateChecks = append(rsr.CandidateChecks, res.Scripts[sIdx].Ref)
+			for _, c := range candidates {
+				rsr.CandidateChecks = append(rsr.CandidateChecks, c.token)
 			}
 		}
 		res.RuleScripts[i] = rsr
 	}
 
-	// 4. Analyze image theme, fonts, dimensions, colors, rendering, and privacy options.
+	// 4. Analyze image theme, fonts, pixelThreshold, speedFormat, typed colors, rendering, and privacy (R06).
 	analyzeImageTheme(doc.Image, rc, col)
 
 	// 5. Analyze translation language keys and custom language pack files.
 	analyzeTranslation(doc.Translation, rc, col)
 
-	// 6. Analyze external dependencies & external authorization boundaries (subconverter, Sub-Store, age, webapi, callbacks).
+	// 6. Analyze external dependencies & external authorization boundaries.
 	analyzeExternalDeps(doc, rc, res, counts, col)
 
 	return res
-}
-
-func looksLikeBareFilePath(s string) bool {
-	trimmed := strings.TrimSpace(s)
-	if trimmed == "" || strings.ContainsAny(trimmed, "\r\n;(){}") {
-		return false
-	}
-	lower := strings.ToLower(trimmed)
-	return strings.HasSuffix(lower, ".js") || strings.HasSuffix(lower, ".mjs") || strings.HasSuffix(lower, ".ts")
-}
-
-func normalizeBuiltinCheck(raw string) (string, bool) {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "rtt", "ping", "test_ping_rtt":
-		return "rtt", true
-	case "http", "conn", "test_ping_conn":
-		return "http", true
-	case "speed", "download", "speed_average":
-		return "speed", true
-	case "udp", "udptype", "nat":
-		return "udp", true
-	case "topo", "analyze", "inbound", "outbound":
-		return "topo", true
-	case "hijack", "dns_hijack":
-		return "hijack", true
-	case "geoip", "geo":
-		return "geoip", true
-	case "full", "all":
-		return "full_selector", true
-	default:
-		return "", false
-	}
 }
 
 func analyzeImageTheme(img ImageConfig, rc *resourceChecker, col *Collector) {
@@ -616,7 +807,7 @@ func analyzeImageTheme(img ImageConfig, rc *resourceChecker, col *Collector) {
 		return
 	}
 
-	// Font resources checked within --resources root.
+	// Font & logo resources checked within --resources root.
 	if img.Font.Present && !img.Font.Null && img.Font.Valid && strings.TrimSpace(img.Font.Value) != "" {
 		st := rc.checkPath(img.Font.Value)
 		emitResourceFinding(st, "resource", "image.font", "", img.Font.Pos,
@@ -627,17 +818,22 @@ func analyzeImageTheme(img ImageConfig, rc *resourceChecker, col *Collector) {
 		emitResourceFinding(st, "resource", "image.emojiFont", "", img.EmojiFont.Pos,
 			SeverityWarning, "resource_file_missing", "Emoji 字体文件在 --resources 根目录内缺失", col)
 	}
-	if img.WatermarkFont.Present && !img.WatermarkFont.Null && img.WatermarkFont.Valid && strings.TrimSpace(img.WatermarkFont.Value) != "" {
-		st := rc.checkPath(img.WatermarkFont.Value)
-		emitResourceFinding(st, "resource", "image.watermark.font", "", img.WatermarkFont.Pos,
+	if img.Logo.Present && !img.Logo.Null && img.Logo.Valid && strings.TrimSpace(img.Logo.Value) != "" {
+		st := rc.checkPath(img.Logo.Value)
+		emitResourceFinding(st, "resource", "image.logo", "", img.Logo.Pos,
+			SeverityWarning, "resource_file_missing", "Logo 资源文件在 --resources 根目录内缺失", col)
+	}
+	if img.Watermark.Font.Present && !img.Watermark.Font.Null && img.Watermark.Font.Valid && strings.TrimSpace(img.Watermark.Font.Value) != "" {
+		st := rc.checkPath(img.Watermark.Font.Value)
+		emitResourceFinding(st, "resource", "image.watermark.font", "", img.Watermark.Font.Pos,
 			SeverityWarning, "resource_file_missing", "水印字体文件在 --resources 根目录内缺失", col)
 	}
 
-	// Theme dimensions.
+	// Canvas dimensions vs Telegram photo/original sending threshold (`pixelThreshold`) are distinguished (R06).
 	checkPositiveDim := func(f Int64Field, path string) {
 		if f.Present && !f.Null && f.Valid && f.Value <= 0 {
 			col.AddAt("theme_dimension_non_positive", SeverityWarning, "theme", path, f.Pos.Line, f.Pos.Column,
-				"主题尺寸或像素阈值配置为非正数，需核对绘图尺寸设置")
+				"画布尺寸或节点阈值配置为非正数，需核对绘图尺寸设置")
 		}
 	}
 	checkPositiveDim(img.Width, "image.width")
@@ -645,37 +841,86 @@ func analyzeImageTheme(img ImageConfig, rc *resourceChecker, col *Collector) {
 	checkPositiveDim(img.FontSize, "image.fontSize")
 	checkPositiveDim(img.MaxNodes, "image.maxNodes")
 	checkPositiveDim(img.PixelLimit, "image.pixelLimit")
+	checkPositiveDim(img.Watermark.Size, "image.watermark.size")
 
-	// Color validation (hex or semantic names).
-	for _, ce := range img.ColorEntries {
-		if !ce.Value.Present || ce.Value.Null || !ce.Value.Valid {
+	if img.PixelThreshold.Present && !img.PixelThreshold.Null && img.PixelThreshold.Valid && strings.TrimSpace(img.PixelThreshold.Value) != "" {
+		if !isValidPixelThreshold(img.PixelThreshold.Value) {
+			col.AddAt("theme_pixel_threshold_invalid", SeverityWarning, "theme", "image.pixelThreshold",
+				img.PixelThreshold.Pos.Line, img.PixelThreshold.Pos.Column,
+				"image.pixelThreshold 格式无效（期望如 2500x3500 的照片发送像素阈值，区别于画布尺寸）")
+		} else {
+			col.AddAt("theme_pixel_threshold_configured", SeverityInfo, "theme", "image.pixelThreshold",
+				img.PixelThreshold.Pos.Line, img.PixelThreshold.Pos.Column,
+				"已识别照片原图发送像素阈值（image.pixelThreshold，独立于画布宽高尺寸）")
+		}
+	}
+
+	// Validate watermark alpha & top-level alpha range [0, 255].
+	if img.Alpha.Present && !img.Alpha.Null && img.Alpha.Valid {
+		if img.Alpha.Value < 0 || img.Alpha.Value > 255 {
+			col.AddAt("theme_alpha_invalid", SeverityWarning, "theme", "image.alpha",
+				img.Alpha.Pos.Line, img.Alpha.Pos.Column,
+				"透明度 alpha 超出合法范围（0–255）")
+		}
+	}
+	if img.Watermark.Alpha.Present && !img.Watermark.Alpha.Null && img.Watermark.Alpha.Valid {
+		if img.Watermark.Alpha.Value < 0 || img.Watermark.Alpha.Value > 255 {
+			col.AddAt("theme_alpha_invalid", SeverityWarning, "theme", "image.watermark.alpha",
+				img.Watermark.Alpha.Pos.Line, img.Watermark.Alpha.Pos.Column,
+				"水印透明度 alpha 超出合法范围（0–255）")
+		}
+	}
+
+	// Typed color validation (R06): validate ONLY actual color fields (`value`, `start_color`, `end_color`)
+	// and alpha bounds; NEVER treat `name` or `label` as color specs!
+	for _, item := range img.ColorItems {
+		if item.IsScalar {
+			if item.Value.Present && !item.Value.Null && item.Value.Valid && !isValidColorSpec(item.Value.Value) {
+				col.AddAt("theme_color_invalid", SeverityWarning, "theme", item.Path, item.Value.Pos.Line, item.Value.Pos.Column,
+					"主题颜色取值不是合法十六进制色值、RGB 三元组或已知语义色名（原值已脱敏）")
+			}
 			continue
 		}
-		if !isValidColorSpec(ce.Value.Value) {
-			col.AddAt("theme_color_invalid", SeverityWarning, "theme", ce.Path, ce.Value.Pos.Line, ce.Value.Pos.Column,
-				"主题颜色取值不是合法十六进制色值或已知语义色名（原值已脱敏）")
+		if item.Value.Present && !item.Value.Null && item.Value.Valid && !isValidColorSpec(item.Value.Value) {
+			col.AddAt("theme_color_invalid", SeverityWarning, "theme", item.Path+".value", item.Value.Pos.Line, item.Value.Pos.Column,
+				"主题颜色项 value 不是合法色值（原值已脱敏）")
+		}
+		if item.StartColor.Present && !item.StartColor.Null && item.StartColor.Valid && !isValidColorSpec(item.StartColor.Value) {
+			col.AddAt("theme_color_invalid", SeverityWarning, "theme", item.Path+".start_color", item.StartColor.Pos.Line, item.StartColor.Pos.Column,
+				"主题颜色项 start_color 不是合法色值（原值已脱敏）")
+		}
+		if item.EndColor.Present && !item.EndColor.Null && item.EndColor.Valid && !isValidColorSpec(item.EndColor.Value) {
+			col.AddAt("theme_color_invalid", SeverityWarning, "theme", item.Path+".end_color", item.EndColor.Pos.Line, item.EndColor.Pos.Column,
+				"主题颜色项 end_color 不是合法色值（原值已脱敏）")
+		}
+		if item.Alpha.Present && !item.Alpha.Null && item.Alpha.Valid {
+			if item.Alpha.Value < 0 || item.Alpha.Value > 255 {
+				col.AddAt("theme_alpha_invalid", SeverityWarning, "theme", item.Path+".alpha", item.Alpha.Pos.Line, item.Alpha.Pos.Column,
+					"颜色项透明度 alpha 超出合法范围（0–255）")
+			}
 		}
 	}
 
-	// Nightshift vs transparency mutual exclusion.
-	nightOn := img.Nightshift.Present && !img.Nightshift.Null && img.Nightshift.Valid && img.Nightshift.Value
+	// Nightshift / invert vs transparency mutual exclusion.
+	invertOn := img.Invert.Present && !img.Invert.Null && img.Invert.Valid && img.Invert.Value
 	transOn := (img.Transparent.Present && !img.Transparent.Null && img.Transparent.Valid && img.Transparent.Value) ||
-		(img.Alpha.Present && !img.Alpha.Null && img.Alpha.Valid && isNonOpaqueAlpha(img.Alpha.Value))
-	if nightOn && transOn {
-		col.AddAt("theme_nightshift_transparency_conflict", SeverityWarning, "theme", "image.nightshift",
-			img.Nightshift.Pos.Line, img.Nightshift.Pos.Column,
-			"黑底白字（nightshift）与背景透明度设置互斥，需确认最终主题模式")
+		(img.Alpha.Present && !img.Alpha.Null && img.Alpha.Valid && img.Alpha.Value >= 0 && img.Alpha.Value < 255 && img.Alpha.Value != 1)
+	if invertOn && transOn {
+		col.AddAt("theme_nightshift_transparency_conflict", SeverityWarning, "theme", "image.invert",
+			img.Invert.Pos.Line, img.Invert.Pos.Column,
+			"黑底白字/反色模式（invert/nightshift）与背景透明度设置互斥，需确认最终主题模式")
 	}
 
-	// Speed display unit (byte/bit × decimal/binary).
-	if img.SpeedUnit.Present && !img.SpeedUnit.Null && img.SpeedUnit.Valid && strings.TrimSpace(img.SpeedUnit.Value) != "" {
-		u := strings.ToLower(strings.TrimSpace(img.SpeedUnit.Value))
+	// Speed display format (`speedFormat`: byte/bit × decimal/binary).
+	if img.SpeedFormat.Present && !img.SpeedFormat.Null && img.SpeedFormat.Valid && strings.TrimSpace(img.SpeedFormat.Value) != "" {
+		u := strings.ToLower(strings.TrimSpace(img.SpeedFormat.Value))
 		switch u {
-		case "byte", "bytes", "b/s", "bit", "bits", "bps", "byte/decimal", "byte/binary", "bit/decimal", "bit/binary":
+		case "byte", "bytes", "b/s", "bit", "bits", "bps",
+			"byte/decimal", "byte/binary", "bit/decimal", "bit/binary":
 		default:
-			col.AddAt("theme_unit_invalid", SeverityWarning, "theme", "image.speedUnit",
-				img.SpeedUnit.Pos.Line, img.SpeedUnit.Pos.Column,
-				"速率单位配置不在已知 byte/bit 枚举内，迁移时需确认单位换算口径")
+			col.AddAt("theme_unit_invalid", SeverityWarning, "theme", "image.speedFormat",
+				img.SpeedFormat.Pos.Line, img.SpeedFormat.Pos.Column,
+				"速率格式配置不在已知枚举（byte|bit × decimal|binary）内，迁移时需确认单位换算口径")
 		}
 	}
 	if img.UnitBase.Present && !img.UnitBase.Null && img.UnitBase.Valid && strings.TrimSpace(img.UnitBase.Value) != "" {
@@ -724,6 +969,26 @@ func analyzeImageTheme(img ImageConfig, rc *resourceChecker, col *Collector) {
 	}
 }
 
+func isValidPixelThreshold(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return false
+	}
+	s = strings.ReplaceAll(s, "×", "x")
+	s = strings.ReplaceAll(s, "X", "x")
+	parts := strings.Split(s, "x")
+	if len(parts) == 1 {
+		v, err := strconv.ParseInt(strings.TrimSpace(parts[0]), 10, 64)
+		return err == nil && v > 0
+	}
+	if len(parts) != 2 {
+		return false
+	}
+	w, err1 := strconv.ParseInt(strings.TrimSpace(parts[0]), 10, 64)
+	h, err2 := strconv.ParseInt(strings.TrimSpace(parts[1]), 10, 64)
+	return err1 == nil && err2 == nil && w > 0 && h > 0
+}
+
 var semanticColorNames = map[string]bool{
 	"white": true, "black": true, "red": true, "green": true, "blue": true,
 	"yellow": true, "orange": true, "purple": true, "cyan": true, "magenta": true,
@@ -753,20 +1018,27 @@ func isValidColorSpec(raw string) bool {
 		}
 		return true
 	}
+	// Accept Koipy comma-separated RGB / RGBA tuples such as "186,230,126" or "255,255,255,255".
+	parts := strings.Split(s, ",")
+	if len(parts) == 3 || len(parts) == 4 {
+		for _, p := range parts {
+			v, err := strconv.Atoi(strings.TrimSpace(p))
+			if err != nil || v < 0 || v > 255 {
+				return false
+			}
+		}
+		return true
+	}
 	return false
 }
 
-func isNonOpaqueAlpha(raw string) bool {
-	s := strings.TrimSpace(raw)
-	if s == "" || s == "1" || s == "1.0" || s == "255" || s == "100%" {
-		return false
-	}
-	return true
+var builtinLanguages = map[string]bool{
+	"zh": true, "zh_cn": true, "zh_tw": true, "zh_hk": true,
+	"en": true, "en_us": true, "en_gb": true, "ja": true, "ko": true,
 }
 
-var builtinLanguages = map[string]bool{
-	"zh": true, "zh-cn": true, "zh_cn": true, "zh-tw": true, "zh_tw": true, "zh-hk": true,
-	"en": true, "en-us": true, "en_us": true, "en-gb": true, "ja": true, "ko": true,
+func normBuiltinLang(s string) string {
+	return strings.ReplaceAll(strings.ToLower(strings.TrimSpace(s)), "-", "_")
 }
 
 func analyzeTranslation(tr TranslationConfig, rc *resourceChecker, col *Collector) {
@@ -776,7 +1048,7 @@ func analyzeTranslation(tr TranslationConfig, rc *resourceChecker, col *Collecto
 	customKeys := make(map[string]int, len(tr.Resources))
 	for _, r := range tr.Resources {
 		customKeys[r.LangKey] = r.Index
-		if builtinLanguages[strings.ToLower(strings.TrimSpace(r.LangKey))] {
+		if builtinLanguages[normBuiltinLang(r.LangKey)] {
 			col.AddAt("translation_builtin_overridden", SeverityInfo, "translation", r.Path, r.Pos.Line, r.Pos.Column,
 				"自定义语言映射键与内置语言键重合，将按自定义覆盖项核对")
 		}
@@ -798,7 +1070,7 @@ func analyzeTranslation(tr TranslationConfig, rc *resourceChecker, col *Collecto
 	if tr.Lang.Present && !tr.Lang.Null && tr.Lang.Valid && strings.TrimSpace(tr.Lang.Value) != "" {
 		langVal := tr.Lang.Value
 		_, inCustom := customKeys[langVal]
-		inBuiltin := builtinLanguages[strings.ToLower(strings.TrimSpace(langVal))]
+		inBuiltin := builtinLanguages[normBuiltinLang(langVal)]
 		switch {
 		case inCustom:
 			col.AddAt("translation_lang_custom", SeverityInfo, "translation", "translation.lang", tr.Lang.Pos.Line, tr.Lang.Pos.Column,
@@ -814,7 +1086,7 @@ func analyzeTranslation(tr TranslationConfig, rc *resourceChecker, col *Collecto
 }
 
 func analyzeExternalDeps(doc *KoipyDoc, rc *resourceChecker, res *m04Result, counts *Counts, col *Collector) {
-	// 1. Subconverter (distinguish explicit disable vs builtin vs external converter/template/Sub-Store).
+	// 1. Subconverter (explicit disable vs builtin vs external subconverter/substore).
 	if doc.Subconverter.Present && !doc.Subconverter.Null {
 		explicitOff := (doc.Subconverter.Enable.Present && !doc.Subconverter.Enable.Null && doc.Subconverter.Enable.Valid && !doc.Subconverter.Enable.Value) ||
 			(doc.Subconverter.Disable.Present && !doc.Subconverter.Disable.Null && doc.Subconverter.Disable.Valid && doc.Subconverter.Disable.Value)
@@ -823,14 +1095,25 @@ func analyzeExternalDeps(doc *KoipyDoc, rc *resourceChecker, res *m04Result, cou
 				doc.Subconverter.Pos.Line, doc.Subconverter.Pos.Column,
 				"subconverter 已显式关闭，不计入启用中的外部转换器依赖")
 		} else {
-			backendKind := strings.ToLower(strings.TrimSpace(doc.Subconverter.Backend.Value))
+			modeKind := strings.ToLower(strings.TrimSpace(doc.Subconverter.Mode.Value))
 			hasExtAddr := (doc.Subconverter.Address.Present && !doc.Subconverter.Address.Null && strings.TrimSpace(doc.Subconverter.Address.Value) != "") ||
-				(doc.Subconverter.Template.Present && !doc.Subconverter.Template.Null && strings.TrimSpace(doc.Subconverter.Template.Value) != "")
-			if backendKind == "builtin" {
-				col.AddAt("subconverter_builtin_experimental", SeverityWarning, "external", "subconverter.backend",
-					doc.Subconverter.Backend.Pos.Line, doc.Subconverter.Backend.Pos.Column,
-					"subconverter 使用原版实验性 builtin 模式，迁移前需确认转换一致性")
-			} else if hasExtAddr {
+				(doc.Subconverter.Host.Present && !doc.Subconverter.Host.Null && strings.TrimSpace(doc.Subconverter.Host.Value) != "") ||
+				(doc.Subconverter.Template.Present && !doc.Subconverter.Template.Null && strings.TrimSpace(doc.Subconverter.Template.Value) != "") ||
+				(doc.Subconverter.TemplateBackend.Present && !doc.Subconverter.TemplateBackend.Null && strings.TrimSpace(doc.Subconverter.TemplateBackend.Value) != "") ||
+				(doc.Subconverter.RemoteConfig.Present && !doc.Subconverter.RemoteConfig.Null && strings.TrimSpace(doc.Subconverter.RemoteConfig.Value) != "")
+			switch {
+			case modeKind == "builtin":
+				col.AddAt("subconverter_builtin_experimental", SeverityWarning, "external", "subconverter.mode",
+					doc.Subconverter.Mode.Pos.Line, doc.Subconverter.Mode.Pos.Column,
+					"subconverter 使用原版实验性 builtin 本地转换模式，迁移前需确认转换一致性")
+			case modeKind == "substore":
+				res.HasExternalSubCvt = true
+				counts.ExternalDeps++
+				res.ExternalDepTags = append(res.ExternalDepTags, "external_substore_converter")
+				col.AddAt("external_dep_substore", SeverityWarning, "external", "subconverter",
+					doc.Subconverter.Pos.Line, doc.Subconverter.Pos.Column,
+					"subconverter 配置为外部 Sub-Store 转换模式（地址与参数已脱敏）；离线预检不探测地址")
+			case hasExtAddr || (doc.Subconverter.Enable.Present && doc.Subconverter.Enable.Valid && doc.Subconverter.Enable.Value):
 				res.HasExternalSubCvt = true
 				counts.ExternalDeps++
 				res.ExternalDepTags = append(res.ExternalDepTags, "external_subconverter")
@@ -862,12 +1145,18 @@ func analyzeExternalDeps(doc *KoipyDoc, rc *resourceChecker, res *m04Result, cou
 				col.AddAt("age_encryption_explicitly_disabled", SeverityInfo, "external", "subscription.age",
 					doc.Subscription.AgePos.Line, doc.Subscription.AgePos.Column,
 					"subscription.age 已显式关闭")
-			} else {
+			} else if doc.Subscription.AgeEnable.Present && !doc.Subscription.AgeEnable.Null && doc.Subscription.AgeEnable.Valid && doc.Subscription.AgeEnable.Value ||
+				doc.Subscription.AgeSecretNonEmpty || doc.Subscription.AgePublicNonEmpty {
 				counts.ExternalDeps++
 				res.ExternalDepTags = append(res.ExternalDepTags, "age_encryption")
 				col.AddAt("external_dep_age_encryption", SeverityWarning, "external", "subscription.age",
 					doc.Subscription.AgePos.Line, doc.Subscription.AgePos.Column,
 					"检测到 age 加密订阅配置（公私钥已脱敏）；属延期评估能力，本阶段不解密且不探测源")
+				if doc.Subscription.AgeEnable.Present && doc.Subscription.AgeEnable.Valid && doc.Subscription.AgeEnable.Value && !doc.Subscription.AgeSecretNonEmpty {
+					col.AddAt("subscription_age_secret_key_empty", SeverityWarning, "external", "subscription.age.secretKey",
+						doc.Subscription.AgePos.Line, doc.Subscription.AgePos.Column,
+						"subscription.age 已启用但缺少非空私钥（secretKey），无法解密上游加密订阅")
+				}
 				if res.HasExternalSubCvt {
 					col.AddAt("age_with_external_subconverter_risk", SeverityWarning, "external", "subscription.age",
 						doc.Subscription.AgePos.Line, doc.Subscription.AgePos.Column,
@@ -877,7 +1166,7 @@ func analyzeExternalDeps(doc *KoipyDoc, rc *resourceChecker, res *m04Result, cou
 		}
 	}
 
-	// 3. WebAPI & portal / external auth boundary.
+	// 3. WebAPI & portal / external auth boundary (Koipy native `address`, `tlsCertFile`, `tlsKeyFile`).
 	if doc.WebAPI.Present && !doc.WebAPI.Null {
 		explicitOff := doc.WebAPI.Enable.Present && !doc.WebAPI.Enable.Null && doc.WebAPI.Enable.Valid && !doc.WebAPI.Enable.Value
 		if explicitOff {
@@ -899,19 +1188,33 @@ func analyzeExternalDeps(doc *KoipyDoc, rc *resourceChecker, res *m04Result, cou
 			}
 			hasCert := doc.WebAPI.TLSCert.Present && !doc.WebAPI.TLSCert.Null && doc.WebAPI.TLSCert.Valid && strings.TrimSpace(doc.WebAPI.TLSCert.Value) != ""
 			hasKey := doc.WebAPI.TLSKey.Present && !doc.WebAPI.TLSKey.Null && doc.WebAPI.TLSKey.Valid && strings.TrimSpace(doc.WebAPI.TLSKey.Value) != ""
-			if hasCert != hasKey {
-				col.AddAt("webapi_tls_incomplete", SeverityBlocker, "webapi", "webapi.tls", doc.WebAPI.Pos.Line, doc.WebAPI.Pos.Column,
-					"webapi TLS 证书与私钥未成对配置，已阻断")
-			} else if hasCert && hasKey {
-				emitResourceFinding(rc.checkPath(doc.WebAPI.TLSCert.Value), "resource", "webapi.tls.cert", "", doc.WebAPI.TLSCert.Pos,
+			tlsExplicitOn := doc.WebAPI.TLSEnable.Present && !doc.WebAPI.TLSEnable.Null && doc.WebAPI.TLSEnable.Valid && doc.WebAPI.TLSEnable.Value
+
+			if tlsExplicitOn && !hasCert {
+				col.AddAt("webapi_tls_cert_missing", SeverityBlocker, "webapi", "webapi.tlsCertFile",
+					doc.WebAPI.Pos.Line, doc.WebAPI.Pos.Column,
+					"webapi 启用了 TLS（tls: true），但缺少 tlsCertFile 证书文件路径，已阻断")
+			} else if !hasCert && hasKey {
+				col.AddAt("webapi_tls_incomplete", SeverityBlocker, "webapi", "webapi.tlsCertFile",
+					doc.WebAPI.Pos.Line, doc.WebAPI.Pos.Column,
+					"webapi 仅配置了 tlsKeyFile 而缺少 tlsCertFile，已阻断")
+			} else if hasCert {
+				emitResourceFinding(rc.checkPath(doc.WebAPI.TLSCert.Value), "resource", "webapi.tlsCertFile", "", doc.WebAPI.TLSCert.Pos,
 					SeverityWarning, "resource_file_missing", "webapi TLS 证书文件在 --resources 根目录内缺失", col)
-				emitResourceFinding(rc.checkPath(doc.WebAPI.TLSKey.Value), "resource", "webapi.tls.key", "", doc.WebAPI.TLSKey.Pos,
-					SeverityWarning, "resource_file_missing", "webapi TLS 私钥文件在 --resources 根目录内缺失", col)
+				if hasKey {
+					emitResourceFinding(rc.checkPath(doc.WebAPI.TLSKey.Value), "resource", "webapi.tlsKeyFile", "", doc.WebAPI.TLSKey.Pos,
+						SeverityWarning, "resource_file_missing", "webapi TLS 私钥文件在 --resources 根目录内缺失", col)
+				} else if tlsExplicitOn {
+					col.AddAt("webapi_tls_key_empty_verify_bundle", SeverityInfo, "webapi", "webapi.tlsKeyFile",
+						doc.WebAPI.Pos.Line, doc.WebAPI.Pos.Column,
+						"webapi.tlsKeyFile 为空，迁移时请确认 tlsCertFile 是否已内嵌私钥")
+				}
 			}
-			tlsEnabled := (doc.WebAPI.TLSEnable.Present && doc.WebAPI.TLSEnable.Valid && doc.WebAPI.TLSEnable.Value) || (hasCert && hasKey)
+
+			tlsEnabled := tlsExplicitOn || (hasCert && hasKey)
 			host := strings.ToLower(strings.TrimSpace(doc.WebAPI.Host.Value))
 			if !tlsEnabled && host != "" && !isLoopbackHost(host) {
-				col.AddAt("webapi_non_loopback_no_tls", SeverityWarning, "webapi", "webapi.host",
+				col.AddAt("webapi_non_loopback_no_tls", SeverityWarning, "webapi", "webapi.address",
 					doc.WebAPI.Host.Pos.Line, doc.WebAPI.Host.Pos.Column,
 					"webapi 监听非回环地址且未启用 TLS，存在凭据明文暴露风险（地址已脱敏）")
 			}
@@ -928,7 +1231,7 @@ func analyzeExternalDeps(doc *KoipyDoc, rc *resourceChecker, res *m04Result, cou
 		}
 	}
 
-	// 4. HTTP Callbacks (onMessage / onPreSend / onResult).
+	// 4. HTTP Callbacks (empty strings are unconfigured and do NOT count as active external deps).
 	if doc.Callbacks.Present && !doc.Callbacks.Null {
 		explicitOff := doc.Callbacks.Enable.Present && !doc.Callbacks.Enable.Null && doc.Callbacks.Enable.Valid && !doc.Callbacks.Enable.Value
 		if explicitOff {
@@ -970,7 +1273,6 @@ func analyzeExternalDeps(doc *KoipyDoc, rc *resourceChecker, res *m04Result, cou
 
 func isLoopbackHost(host string) bool {
 	h := strings.TrimSpace(host)
-	// Strip port if provided as host:port (excluding bare IPv6 without brackets).
 	if strings.HasPrefix(h, "[") {
 		if end := strings.IndexByte(h, ']'); end > 0 {
 			h = h[1:end]

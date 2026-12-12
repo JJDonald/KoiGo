@@ -33,14 +33,14 @@ scriptConfig:
       type: gojajs
       content: "function handler() { return 'SECRET_INLINE_JS_BODY_77'; }"
       rank: 10
-    - name: "top_builtin"
+    - name: "TEST_PING_RTT"
       type: gofunc
       rank: 5
     - name: "GEOIP_OUTBOUND"
       type: gojajs
       content: "function geo() { return 'SECRET_GEO_BODY_88'; }"
       rank: 1
-    - name: "tie_third"
+    - name: "TEST_PING_CONN"
       type: gofunc
       rank: 10
 `
@@ -163,9 +163,9 @@ scriptConfig:
     - name: "bad_py"
       type: cpython
       path: "scripts/x.py"
-    - name: "dup_script"
+    - name: "TEST_PING_RTT"
       type: gofunc
-    - name: "dup_script"
+    - name: "TEST_PING_RTT"
       type: gofunc` + symEntry
 
 	if err := os.WriteFile(cfgPath, []byte(content), 0o600); err != nil {
@@ -196,7 +196,7 @@ scriptConfig:
 		{"resource_path_escape", SeverityBlocker, "image.watermark.font"},
 		{"theme_dimension_non_positive", SeverityWarning, "image.width"},
 		{"theme_color_invalid", SeverityWarning, "image.background"},
-		{"theme_nightshift_transparency_conflict", SeverityWarning, "image.nightshift"},
+		{"theme_nightshift_transparency_conflict", SeverityWarning, "image.invert"},
 		{"privacy_full_ip_requires_explicit_policy", SeverityWarning, "image.showFullIP"},
 		{"image_realtime_explicitly_disabled", SeverityInfo, "image.realtime"},
 		{"image_video_explicitly_disabled", SeverityInfo, "image.video"},
@@ -332,7 +332,7 @@ callbacks:
 			{"external_dep_age_encryption", SeverityWarning, "subscription.age"},
 			{"age_with_external_subconverter_risk", SeverityWarning, "subscription.age"},
 			{"webapi_password_empty", SeverityBlocker, "webapi.password"},
-			{"webapi_non_loopback_no_tls", SeverityWarning, "webapi.host"},
+			{"webapi_non_loopback_no_tls", SeverityWarning, "webapi.address"},
 			{"webapi_cors_wildcard", SeverityWarning, "webapi.allowOrigins[0]"},
 			{"external_dep_webapi_portal", SeverityWarning, "webapi"},
 			{"external_dep_callback", SeverityWarning, "callbacks.onMessage"},

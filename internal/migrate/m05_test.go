@@ -40,9 +40,9 @@ rules:
       - "west-fixed"
       - "east-v2"
     script:
-      - rtt
+      - TEST_PING_RTT
       - s_late
-      - s_early
+      - TEST_PING_CONN
     runtime:
       duration: 6
   - name: tpl_needs_sel
@@ -51,23 +51,24 @@ runtime:
   duration: 10
   speedThreads: 1
   pingURL: "https://ping.example.invalid/204"
-  dnsServers:
+  dnsServer:
     - "198.51.100.53"
     - "203.0.113.53"
   speedFiles:
     - "https://dl.example.invalid/a.bin"
 slaveConfig:
-  dispatchMode: sequential
+  speedScheduling: sequential
   slaves:
     - id: "east-v2"
       address: "wss://east.example.invalid:443"
-      apiVersion: 2
       token: "TOK_EAST"
+      option:
+        apiVersion: 2
     - id: "west-fixed"
       address: "wss://west.example.invalid:443"
-      apiVersion: 1
       token: "TOK_WEST"
       option:
+        apiVersion: 1
         downloadURL: "https://fixed.example.invalid/f.bin"
 scriptConfig:
   scripts:
@@ -75,9 +76,9 @@ scriptConfig:
       type: gojajs
       content: "function a() {}"
       rank: 20
-    - name: "s_early"
+    - name: "TEST_PING_CONN"
       type: gofunc
-      rank: 5
+      rank: -5
     - name: "GEOIP_INBOUND"
       type: gojajs
       content: "function g() {}"
@@ -107,8 +108,9 @@ scriptConfig:
 	if p0.BackendSelectionStatus != "resolved" || !reflect.DeepEqual(p0.BackendRefs, []string{"backend#1", "backend#0"}) {
 		t.Fatalf("expected ordered backend refs [backend#1, backend#0], got %+v", p0.BackendRefs)
 	}
-	if !reflect.DeepEqual(p0.CandidateChecks, []string{"builtin:rtt", "script#1", "script#0"}) {
-		t.Fatalf("expected rank-ordered anonymous checks [builtin:rtt, script#1, script#0], got %+v", p0.CandidateChecks)
+	// Unified rank mixing: TEST_PING_CONN (rank -5) -> TEST_PING_RTT (default rank 0) -> script#0 (rank 20).
+	if !reflect.DeepEqual(p0.CandidateChecks, []string{"builtin:TEST_PING_CONN", "builtin:TEST_PING_RTT", "script#0"}) {
+		t.Fatalf("expected unified rank-ordered checks [builtin:TEST_PING_CONN, builtin:TEST_PING_RTT, script#0], got %+v", p0.CandidateChecks)
 	}
 	if p0.ParameterSources["duration"] != "rule" || p0.ParameterSources["threads"] != "runtime" || p0.ParameterSources["download_target"] != "mixed_backends" {
 		t.Fatalf("unexpected parameter sources on preview[0]: %+v", p0.ParameterSources)
@@ -135,8 +137,8 @@ scriptConfig:
 		t.Fatalf("undetermined backend must not fabricate params/download/DNS: %+v", p1)
 	}
 	// Unspecified scripts expose non-GEO selector candidate order anonymously while flagging script_selection_required.
-	if !reflect.DeepEqual(p1.CandidateChecks, []string{"script#1", "script#0"}) {
-		t.Fatalf("expected non-GEO selector candidate checks [script#1, script#0], got %v", p1.CandidateChecks)
+	if !reflect.DeepEqual(p1.CandidateChecks, []string{"builtin:TEST_PING_CONN", "script#0"}) {
+		t.Fatalf("expected non-GEO selector candidate checks [builtin:TEST_PING_CONN, script#0], got %v", p1.CandidateChecks)
 	}
 	if !containsStr(p1.Unresolved, "backend_selection_required") || !containsStr(p1.Unresolved, "script_selection_required") {
 		t.Fatalf("expected backend_selection_required & script_selection_required, got %v", p1.Unresolved)

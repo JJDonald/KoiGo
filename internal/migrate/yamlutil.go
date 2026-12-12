@@ -92,6 +92,13 @@ type Int64Field struct {
 	Valid bool
 }
 
+// Float64Field preserves presence, explicit null, and numeric float/int value (e.g. echoLimit: 0.8).
+type Float64Field struct {
+	FieldState
+	Value float64
+	Valid bool
+}
+
 // StringListItem represents a single entry in an ordered string list with its source location.
 type StringListItem struct {
 	Value  string
@@ -357,10 +364,12 @@ func isSafeFixedSubKey(key string) bool {
 	case "admin", "user", "bot", "callbacks", "image", "license", "log-level", "log_level",
 		"network", "rules", "runtime", "scriptConfig", "slaveConfig", "subconverter", "subscription",
 		"translation", "webapi", "commands", "slaves", "scripts", "resources", "option", "options",
-		"health", "tls", "age", "watermark", "theme", "color", "colors", "geo", "geoip", "default",
-		"defaults", "limits", "adminLimits", "userLimits", "proxy", "httpProxy", "socks5Proxy",
+		"health", "healthCheck", "speedScheduling", "tls", "age", "watermark", "theme", "color", "colors",
+		"delay", "speed", "yes", "no", "warn", "na", "fail", "wait", "outwall", "inbound", "outbound",
+		"iprisk", "background", "grid", "emoji", "logo", "title", "geo", "geoip", "default",
+		"defaults", "template", "limits", "adminLimits", "userLimits", "proxy", "httpProxy", "socks5Proxy",
 		"onMessage", "onPreSend", "onResult", "inviteGroup", "invite_group", "guestMode", "bypass",
-		"substore", "subStore", "portal", "cors":
+		"bypassMode", "substore", "subStore", "portal", "cors":
 		return true
 	}
 	return false
@@ -660,6 +669,37 @@ func ReadInt64Field(n *yaml.Node, scope, path string, col *Collector) Int64Field
 		// Explicitly lossless int64 preservation; no error.
 	}
 	return Int64Field{
+		FieldState: FieldState{Present: true, Pos: pos},
+		Value:      v,
+		Valid:      true,
+	}
+}
+
+// ReadFloat64Field parses a numeric scalar (integer or float) without echoing raw values.
+func ReadFloat64Field(n *yaml.Node, scope, path string, col *Collector) Float64Field {
+	if n == nil {
+		return Float64Field{}
+	}
+	n = DerefAlias(n)
+	pos := NodePos(n)
+	if IsNullNode(n) {
+		return Float64Field{
+			FieldState: FieldState{Present: true, Null: true, Pos: pos},
+			Valid:      true,
+		}
+	}
+	if n.Kind != yaml.ScalarNode {
+		col.AddAt("field_type_invalid", SeverityWarning, scope, path, pos.Line, pos.Column,
+			"期望数值，但实际为复合结构")
+		return Float64Field{FieldState: FieldState{Present: true, Pos: pos}, Valid: false}
+	}
+	v, err := strconv.ParseFloat(strings.TrimSpace(n.Value), 64)
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+		col.AddAt("field_type_invalid", SeverityWarning, scope, path, pos.Line, pos.Column,
+			"期望合法数值，但标量无法解析")
+		return Float64Field{FieldState: FieldState{Present: true, Pos: pos}, Valid: false}
+	}
+	return Float64Field{
 		FieldState: FieldState{Present: true, Pos: pos},
 		Value:      v,
 		Valid:      true,

@@ -1,4 +1,4 @@
-# Pure synthetic Koipy-compatible config example (OK baseline -> exit code 0).
+# Pure synthetic Koipy 2.x native-spelling config example (OK baseline -> exit code 0).
 # Uses RFC 2606 `.example.invalid` domains, RFC 5737 TEST-NET IPs, and fictional IDs/tokens only.
 # Passing `koigo migrate check` with exit code 0 is NOT production migration approval.
 
@@ -13,7 +13,15 @@ user:
   - -1001234567890
 
 bot:
+  bot-token: "9988776655:SYNTHETIC_ONLY_BOT_TOKEN_NOT_REAL"
+  api-id: null
+  api-hash: ""
+  autoResetCommands: false
   strictMode: true
+  antiGroup: true
+  parseMode: DEFAULT
+  echoLimit: 0.8
+  cacheTime: 60
   inviteGroup:
     - -1009876543210
   commands:
@@ -41,8 +49,9 @@ rules:
   - name: probe
     slaveid: "east-v2"
     script:
-      - rtt
-      - http
+      - TEST_PING_RTT
+      - TEST_PING_CONN
+      - TEST_PING_PACKET_LOSS
       - nf_check
   - name: Probe
     url: "https://sub.example.invalid/synthetic-private-only"
@@ -52,6 +61,13 @@ rules:
     slaveid:
       - "west-v1-fixed"
       - "east-v2"
+    script:
+      - SPEED_AVERAGE
+      - SPEED_MAX
+      - SPEED_PER_SECOND
+      - UDP_TYPE
+      - GEOIP_INBOUND
+      - GEOIP_OUTBOUND
     runtime:
       duration: 8
       speedThreads: 2
@@ -59,80 +75,161 @@ rules:
 runtime:
   duration: 10
   speedThreads: 1
-  userMaxDuration: 10
-  adminMaxDuration: 15
-  userMaxThreads: 2
-  adminMaxThreads: 4
   pingURL: "https://ping.example.invalid/generate_204"
   pingAverageOver: 3
   taskRetry: 1
   taskTimeout: 8000
-  dnsServers:
+  dnsServer:
     - "198.51.100.53"
   speedFiles:
     - "https://dl.example.invalid/10m.bin"
 
+network:
+  httpProxy: ""
+  socks5Proxy: ""
+  userAgent: "ClashMetaForAndroid/2.0"
+
 slaveConfig:
-  dispatchMode: concurrent
-  health:
+  speedScheduling: concurrent
+  healthCheck:
     numSamples: 3
+    showStatusStyle: emoji
     autoHideOnFailure: true
     showID: false
   slaves:
     - id: "east-v2"
-      address: "wss://east.example.invalid:443"
+      type: miaospeed
+      address: "east.example.invalid:443"
       path: "/ws"
-      apiVersion: 2
+      tls: true
+      skipCertVerify: false
+      mtls: false
+      caCertFile: ""
+      clientCertFile: ""
+      clientKeyFile: ""
+      reverse: false
+      reverseTLS: false
+      reverseListen: ""
+      reverseCertFile: ""
+      reverseKeyFile: ""
       invoker: "synth-invoker-1"
       token: "synthetic-only-east-token"
+      option:
+        apiVersion: 2
+        downloadDuration: 8
+        downloadThreading: 2
+        uploadURL: ""
+        uploadDuration: 0
+        uploadThreading: 0
+        pingAddress: "https://ping.example.invalid/generate_204"
+        pingAverageOver: 3
+        taskRetry: 1
+        taskTimeout: 8000
+        dnsServer:
+          - "198.51.100.53"
     - id: "west-v1-fixed"
-      address: "wss://west.example.invalid:443"
-      apiVersion: 1
+      type: miaospeed
+      address: "west.example.invalid:443"
+      tls: true
+      mtls: false
+      reverse: false
       token: "synthetic-only-west-token"
       option:
+        apiVersion: 1
         downloadURL: "https://fixed.example.invalid/100m.bin"
 
 scriptConfig:
   scripts:
+    - name: "TEST_PING_RTT"
+      type: gofunc
+      rank: -10
     - name: "nf_check"
       type: gojajs
-      content: "function handler() { return 'synthetic'; }"
+      content: "function handler() { return { text: 'synthetic', background: '186,230,126' }; }"
       rank: 10
-    - name: "builtin_probe"
-      type: gofunc
-      rank: 5
     - name: "GEOIP_OUTBOUND"
       type: gojajs
-      content: "function geo() { return 'synthetic-geo'; }"
+      content: "function handler() { return 'synthetic-geo'; }"
       rank: 1
 
 image:
-  width: 1280
-  height: 720
-  start_color: "#112233"
-  end_color: "#445566"
-  speedUnit: "byte"
-  unitBase: "1000"
+  title: "Synthetic Probe"
+  logo: true
+  pixelThreshold: "2500x3500"
+  speedFormat: "bit/decimal"
+  speedEndColorSwitch: true
+  invert: false
+  nonCommercial: false
   realtime: false
   video: false
   hideIP: true
+  emoji:
+    enable: true
+    source: "TwemojiLocalSource"
+  watermark:
+    enable: false
+    text: "Synthetic"
+    alpha: 32
+    angle: -16
+    color: "#cccccc"
+  color:
+    "yes":
+      alpha: 255
+      name: "ok"
+      label: 0
+      value: "#bae67e"
+    "no":
+      alpha: 255
+      name: "no"
+      label: 0
+      value: "#ee6b73"
+    delay:
+      - label: 50
+        name: "1"
+        value: "#e4f8f9"
+        alpha: 255
+      - label: 200
+        name: "2"
+        value: "#bdedf1"
+        alpha: 255
+    speed:
+      - label: 0.0
+        name: "1"
+        value: "#fae0e4"
+        alpha: 255
+        end_color: "#ffffff"
 
 translation:
   lang: "zh-CN"
 
 subconverter:
   enable: false
+  mode: builtin
+  template:
+    backend: "http://$Host:$Port/sub?target=$Target&url=$EncodedURL"
 
 subscription:
   cacheTime: 60
   age:
     enable: false
+    secretKey: ""
+    publicKey: ""
+    publicKeyHeader: "X-Age-Public-Key"
 
 webapi:
   enable: false
+  address: "127.0.0.1:8899"
+  password: ""
+  tls: false
+  tlsCertFile: ""
+  tlsKeyFile: ""
+  allowOrigins:
+    - "http://127.0.0.1:8899"
 
 callbacks:
   enable: false
+  onMessage: ""
+  onPreSend: ""
+  onResult: ""
 
-license:
-  note: "synthetic-ignored-legacy-placeholder"
+license: "synthetic-ignored-legacy-placeholder"

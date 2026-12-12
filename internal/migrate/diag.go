@@ -203,6 +203,25 @@ func (c *Collector) HasBlockers() bool {
 	return false
 }
 
+// HasBlockerForPrefix reports whether any SeverityBlocker or SeverityError finding
+// belongs to the exact object path prefix or any nested field/element under it.
+func (c *Collector) HasBlockerForPrefix(prefix string) bool {
+	if prefix == "" {
+		return false
+	}
+	dotPrefix := prefix + "."
+	bracketPrefix := prefix + "["
+	for _, f := range c.findings {
+		if f.Severity != SeverityBlocker && f.Severity != SeverityError {
+			continue
+		}
+		if f.Path == prefix || strings.HasPrefix(f.Path, dotPrefix) || strings.HasPrefix(f.Path, bracketPrefix) {
+			return true
+		}
+	}
+	return false
+}
+
 // Findings returns a deterministically sorted copy of all findings.
 func (c *Collector) Findings() []Finding {
 	out := make([]Finding, len(c.findings))
