@@ -1410,3 +1410,320 @@ func TestR01NaturalExpiryNoIntermediateQueryRenewalReplayRestartAndFullIPDecisio
 		}
 	})
 }
+
+func TestR01LockWaitCrossExpiryAndInValidityRenewalHTTP(t *testing.T) {
+	ctx := context.Background()
+
+	newRealClockHTTP := func(t *testing.T) (st *store.Store, keys *store.CryptoKeyRing, ta *access.TelegramAuthorizer, armEnter func() <-chan struct{}, post func(path, idem, body string) (*http.Response, []byte)) {
+		t.Helper()
+		dbPath := filepath.Join(t.TempDir(), "private", "r01-lockwait-http.db")
+		t.Setenv("TEST_LW_HTTP_DATA_KEY", newRandomBase64Key(t))
+		t.Setenv("TEST_LW_HTTP_INDEX_KEY", newRandomBase64Key(t))
+		t.Setenv("TEST_LW_HTTP_TOK", "synth-lw-http-token-001")
+		var err error
+		keys, err = store.LoadCryptoKeyRingFromEnv("TEST_LW_HTTP_DATA_KEY", "TEST_LW_HTTP_INDEX_KEY")
+		if err != nil {
+			t.Fatalf("LoadCryptoKeyRingFromEnv: %v", err)
+		}
+		st, err = store.Open(ctx, dbPath)
+		if err != nil {
+			t.Fatalf("store.Open: %v", err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+		if err := st.EnsureIdentityKeyMetadata(ctx, keys, store.DBPurposeTrialMigration); err != nil {
+			t.Fatalf("EnsureIdentityKeyMetadata: %v", err)
+		}
+		ta, err = access.NewTelegramAuthorizer(st, keys, access.TelegramPolicy{
+			AllowedBackends:       []string{"east"},
+			AllowedModes:          []string{"ping"},
+			MaxConcurrency:        1,
+			MaxQueueDepth:         4,
+			MaxNodesPerTask:       20,
+			DailyNodeUnitLimit:    100,
+			DailyWorkLimit:        200,
+			AdminFullIPExempt:     false,
+			AllowedFullIPCommands: []string{"topo"},
+		})
+		if err != nil {
+			t.Fatalf("NewTelegramAuthorizer: %v", err)
+		}
+		auth, err := NewAuthorizer([]CallerConfig{{
+			ID:       "portal-lw",
+			TokenEnv: "TEST_LW_HTTP_TOK",
+			Scopes:   []string{ScopeGrantsLookup, ScopeGrantsChangeUse, ScopeGrantsChangeFullIP, ScopeGrantsReceipt},
+		}}, nil)
+		if err != nil {
+			t.Fatalf("NewAuthorizer: %v", err)
+		}
+		// Production configuration: Now is nil -> server MUST NOT fix evaluation time before write lock!
+		srv := NewServer(Options{Store: st, Keys: keys, Authorizer: auth})
+		var enterMu sync.Mutex
+		var enterCh chan struct{}
+		armEnter = func() <-chan struct{} {
+			ch := make(chan struct{})
+			enterMu.Lock()
+			enterCh = ch
+			enterMu.Unlock()
+			return ch
+		}
+		handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			enterMu.Lock()
+			ch := enterCh
+			enterCh = nil
+			enterMu.Unlock()
+			if ch != nil {
+				close(ch)
+			}
+			srv.ServeHTTP(w, r)
+		})
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("net.Listen: %v", err)
+		}
+		hs := &http.Server{Handler: handler}
+		go func() { _ = hs.Serve(ln) }()
+		t.Cleanup(func() {
+			shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_ = hs.Shutdown(shutCtx)
+			cancel()
+		})
+		baseURL := "http://" + ln.Addr().String()
+		post = func(path, idem, body string) (*http.Response, []byte) {
+			req, err := http.NewRequest(http.MethodPost, baseURL+path, strings.NewReader(body))
+			if err != nil {
+				t.Fatalf("NewRequest: %v", err)
+			}
+			req.Header.Set("Authorization", "Bearer synth-lw-http-token-001")
+			if body != "" {
+				req.Header.Set("Content-Type", "application/json")
+			}
+			if idem != "" {
+				req.Header.Set("Idempotency-Key", idem)
+			}
+			resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+			if err != nil {
+				t.Fatalf("POST %s: %v", path, err)
+			}
+			defer func() { _ = resp.Body.Close() }()
+			b, _ := io.ReadAll(resp.Body)
+			return resp, b
+		}
+		return st, keys, ta, armEnter, post
+	}
+
+	holdWriteLock := func(t *testing.T, st *store.Store, keys *store.CryptoKeyRing, blockerUID int64, idemKey string) func() {
+		t.Helper()
+		locked := make(chan struct{})
+		release := make(chan struct{})
+		done := make(chan error, 1)
+		go func() {
+			_, err := st.ChangeTelegramGrant(ctx, keys, store.GrantChangeInput{
+				CallerID:         "lock-blocker",
+				IdempotencyKey:   idemKey,
+				TelegramUID:      blockerUID,
+				Permission:       store.PermissionUse,
+				Enabled:          true,
+				ExpectedRevision: 0,
+				CommitHook: func(tx *sql.Tx) error {
+					close(locked)
+					<-release
+					return tx.Commit()
+				},
+			})
+			done <- err
+		}()
+		<-locked
+		return func() {
+			close(release)
+			if err := <-done; err != nil {
+				t.Fatalf("lock-blocker tx failed: %v", err)
+			}
+		}
+	}
+
+	dmReq := func(uid int64) access.FullIPRequest {
+		return access.FullIPRequest{
+			Actor: access.VerifiedTelegramIdentity{
+				Kind:     access.TelegramActorPersonal,
+				UserID:   uid,
+				ChatID:   uid,
+				ChatType: access.ChatPrivate,
+			},
+			RawCommand: "/topo",
+		}
+	}
+
+	// Scenario 1: Queued `use` renewal enters BEFORE expiry, write lock releases AFTER expiry -> clears stale full_ip!
+	t.Run("http_queued_use_renewal_crosses_expiry_clears_full_ip", func(t *testing.T) {
+		st, keys, ta, armEnter, post := newRealClockHTTP(t)
+		const uidStr = "9007199254744001"
+		const uidInt int64 = 9007199254744001
+
+		useExp := time.Now().UTC().Add(650 * time.Millisecond).Truncate(time.Millisecond)
+		resp, body := post("/management/v1/grants/change", "lw-http-1-use",
+			fmt.Sprintf(`{"telegram_uid":%q,"permission":"use","enabled":true,"expected_revision":0,"expires_at":%q}`, uidStr, useExp.Format(time.RFC3339Nano)))
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("seed use: %d %s", resp.StatusCode, string(body))
+		}
+		resp, body = post("/management/v1/grants/change", "lw-http-1-ip",
+			fmt.Sprintf(`{"telegram_uid":%q,"permission":"full_ip","enabled":true,"expected_revision":1}`, uidStr))
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("seed full_ip: %d %s", resp.StatusCode, string(body))
+		}
+
+		// Acquire write lock well before expiry.
+		release := holdWriteLock(t, st, keys, 9007199254744091, "lw-http-1-blocker")
+		enteredCh := armEnter()
+
+		type httpRes struct {
+			status int
+			body   []byte
+		}
+		resCh := make(chan httpRes, 1)
+		go func() {
+			r, b := post("/management/v1/grants/change", "lw-http-1-regrant",
+				fmt.Sprintf(`{"telegram_uid":%q,"permission":"use","enabled":true,"expected_revision":2}`, uidStr))
+			resCh <- httpRes{r.StatusCode, b}
+		}()
+
+		// Confirm the HTTP request genuinely entered the server handler strictly BEFORE useExp!
+		<-enteredCh
+		if !time.Now().UTC().Before(useExp) {
+			release()
+			t.Fatalf("HTTP request entered handler after useExp; cannot validate pre-expiry queue wait")
+		}
+		// Keep write lock held until strictly past useExp (+180ms), then release!
+		time.Sleep(time.Until(useExp) + 180*time.Millisecond)
+		release()
+
+		got := <-resCh
+		if got.status != http.StatusOK {
+			t.Fatalf("queued use re-grant failed: %d %s", got.status, string(got.body))
+		}
+		m := mustDecodeMap(t, got.body)
+		if m["changed"] != true || m["revision"] != float64(3) || m["reason_code"] != "regranted_use_and_cleared_stale_full_ip" {
+			t.Fatalf("expected stale full_ip cleared after lock-wait cross-expiry, got %s", string(got.body))
+		}
+		resp, body = post("/management/v1/grants/lookup", "", fmt.Sprintf(`{"telegram_uid":%q}`, uidStr))
+		lu := mustDecodeMap(t, body)
+		fullIPMap := lu["full_ip"].(map[string]any)
+		if lu["effective_use"] != true || lu["effective_full_ip"] != false || fullIPMap["enabled"] != false {
+			t.Fatalf("lookup must show full_ip cleared: %s", string(body))
+		}
+		if dec := ta.DecideFullIP(ctx, dmReq(uidInt), time.Now().UTC()); dec.Allowed {
+			t.Fatalf("DecideFullIP must deny after lock-wait cross-expiry re-grant: %+v", dec)
+		}
+	})
+
+	// Scenario 2: Queued standalone `full_ip=true` enters BEFORE `use` expiry, write lock releases AFTER expiry -> 422!
+	t.Run("http_queued_full_ip_grant_crosses_use_expiry_returns_422", func(t *testing.T) {
+		st, keys, ta, armEnter, post := newRealClockHTTP(t)
+		const uidStr = "9007199254744002"
+		const uidInt int64 = 9007199254744002
+
+		useExp := time.Now().UTC().Add(650 * time.Millisecond).Truncate(time.Millisecond)
+		resp, body := post("/management/v1/grants/change", "lw-http-2-use",
+			fmt.Sprintf(`{"telegram_uid":%q,"permission":"use","enabled":true,"expected_revision":0,"expires_at":%q}`, uidStr, useExp.Format(time.RFC3339Nano)))
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("seed use: %d %s", resp.StatusCode, string(body))
+		}
+
+		release := holdWriteLock(t, st, keys, 9007199254744092, "lw-http-2-blocker")
+		enteredCh := armEnter()
+
+		type httpRes struct {
+			status int
+			body   []byte
+		}
+		resCh := make(chan httpRes, 1)
+		go func() {
+			r, b := post("/management/v1/grants/change", "lw-http-2-ip",
+				fmt.Sprintf(`{"telegram_uid":%q,"permission":"full_ip","enabled":true,"expected_revision":1}`, uidStr))
+			resCh <- httpRes{r.StatusCode, b}
+		}()
+
+		<-enteredCh
+		if !time.Now().UTC().Before(useExp) {
+			release()
+			t.Fatalf("HTTP full_ip request entered handler after useExp")
+		}
+		time.Sleep(time.Until(useExp) + 180*time.Millisecond)
+		release()
+
+		got := <-resCh
+		if got.status != http.StatusUnprocessableEntity || errCodeOf(t, got.body) != "use_required_for_full_ip" {
+			t.Fatalf("queued full_ip across use expiry must return 422 use_required_for_full_ip, got %d %s", got.status, string(got.body))
+		}
+		resp, body = post("/management/v1/grants/lookup", "", fmt.Sprintf(`{"telegram_uid":%q}`, uidStr))
+		lu := mustDecodeMap(t, body)
+		fullIPMap := lu["full_ip"].(map[string]any)
+		if lu["revision"] != float64(1) || fullIPMap["enabled"] != false || lu["effective_full_ip"] != false {
+			t.Fatalf("422 rejected full_ip must not mutate state: %s", string(body))
+		}
+		resp, body = post("/management/v1/grants/receipt", "lw-http-2-ip", "")
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("422 rejected full_ip must not persist receipt, got %d %s", resp.StatusCode, string(body))
+		}
+		if dec := ta.DecideFullIP(ctx, dmReq(uidInt), time.Now().UTC()); dec.Allowed {
+			t.Fatalf("DecideFullIP must deny after 422 rejected full_ip: %+v", dec)
+		}
+	})
+
+	// Scenario 3: Queued `use` renewal waits for write lock but executes strictly WITHIN validity -> preserves active full_ip!
+	t.Run("http_queued_use_renewal_within_validity_preserves_full_ip", func(t *testing.T) {
+		st, keys, ta, armEnter, post := newRealClockHTTP(t)
+		const uidStr = "9007199254744003"
+		const uidInt int64 = 9007199254744003
+
+		useExp := time.Now().UTC().Add(10 * time.Second).Truncate(time.Millisecond)
+		fullIPExp := time.Now().UTC().Add(5 * time.Second).Truncate(time.Millisecond)
+		newUseExp := time.Now().UTC().Add(30 * time.Minute).Truncate(time.Millisecond)
+
+		resp, body := post("/management/v1/grants/change", "lw-http-3-use",
+			fmt.Sprintf(`{"telegram_uid":%q,"permission":"use","enabled":true,"expected_revision":0,"expires_at":%q}`, uidStr, useExp.Format(time.RFC3339Nano)))
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("seed use: %d %s", resp.StatusCode, string(body))
+		}
+		resp, body = post("/management/v1/grants/change", "lw-http-3-ip",
+			fmt.Sprintf(`{"telegram_uid":%q,"permission":"full_ip","enabled":true,"expected_revision":1,"expires_at":%q}`, uidStr, fullIPExp.Format(time.RFC3339Nano)))
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("seed full_ip: %d %s", resp.StatusCode, string(body))
+		}
+
+		release := holdWriteLock(t, st, keys, 9007199254744093, "lw-http-3-blocker")
+		enteredCh := armEnter()
+
+		type httpRes struct {
+			status int
+			body   []byte
+		}
+		resCh := make(chan httpRes, 1)
+		go func() {
+			r, b := post("/management/v1/grants/change", "lw-http-3-renew",
+				fmt.Sprintf(`{"telegram_uid":%q,"permission":"use","enabled":true,"expected_revision":2,"expires_at":%q}`, uidStr, newUseExp.Format(time.RFC3339Nano)))
+			resCh <- httpRes{r.StatusCode, b}
+		}()
+
+		<-enteredCh
+		time.Sleep(120 * time.Millisecond)
+		release()
+
+		got := <-resCh
+		if got.status != http.StatusOK {
+			t.Fatalf("in-validity queued renewal failed: %d %s", got.status, string(got.body))
+		}
+		m := mustDecodeMap(t, got.body)
+		if m["changed"] != true || m["revision"] != float64(3) || m["reason_code"] != "renewed_use" {
+			t.Fatalf("expected renewed_use within validity, got %s", string(got.body))
+		}
+		resp, body = post("/management/v1/grants/lookup", "", fmt.Sprintf(`{"telegram_uid":%q}`, uidStr))
+		lu := mustDecodeMap(t, body)
+		fullIPMap := lu["full_ip"].(map[string]any)
+		if lu["effective_use"] != true || lu["effective_full_ip"] != true || fullIPMap["enabled"] != true || fullIPMap["expires_at"] != fullIPExp.Format(time.RFC3339Nano) {
+			t.Fatalf("in-validity renewal must preserve active full_ip and its original expires_at: %s", string(body))
+		}
+		if dec := ta.DecideFullIP(ctx, dmReq(uidInt), time.Now().UTC()); !dec.Allowed {
+			t.Fatalf("DecideFullIP must stay allowed after in-validity renewal: %+v", dec)
+		}
+	})
+}

@@ -62,16 +62,12 @@ func NewServer(opts Options) *Server {
 	if maxBody <= 0 {
 		maxBody = DefaultMaxBodyBytes
 	}
-	nowFn := opts.Now
-	if nowFn == nil {
-		nowFn = func() time.Time { return time.Now().UTC() }
-	}
 	s := &Server{
 		store:        opts.Store,
 		keys:         opts.Keys,
 		auth:         opts.Authorizer,
 		maxBodyBytes: maxBody,
-		nowFn:        nowFn,
+		nowFn:        opts.Now,
 		commitHook:   opts.ChangeCommitHook,
 		mux:          http.NewServeMux(),
 	}
@@ -94,10 +90,6 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /management/v1/grants/lookup", s.handleLookup)
 	s.mux.HandleFunc("POST /management/v1/grants/change", s.handleChange)
 	s.mux.HandleFunc("POST /management/v1/grants/receipt", s.handleReceipt)
-}
-
-func (s *Server) now() time.Time {
-	return s.nowFn().UTC()
 }
 
 func newRequestID() string {
@@ -286,8 +278,7 @@ func (s *Server) handleLookup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	now := s.now()
-	state, err := s.store.LookupTelegramGrantState(r.Context(), s.keys, uid, now)
+	state, err := s.store.LookupTelegramGrantStateWithClock(r.Context(), s.keys, uid, s.nowFn)
 	if err != nil {
 		writeError(w, http.StatusServiceUnavailable, "storage_unavailable", "failed to query live grant state", reqID)
 		return
@@ -296,7 +287,7 @@ func (s *Server) handleLookup(w http.ResponseWriter, r *http.Request) {
 	resp := lookupResponse{
 		Exists:      state.Exists,
 		Revision:    state.Revision,
-		EvaluatedAt: now.Format(time.RFC3339Nano),
+		EvaluatedAt: state.EvaluatedAt.UTC().Format(time.RFC3339Nano),
 	}
 	if caller.CanLookupUse() {
 		effUse := state.EffectiveUse
@@ -436,7 +427,7 @@ func (s *Server) handleChange(w http.ResponseWriter, r *http.Request) {
 		Enabled:          *req.Enabled,
 		ExpiresAt:        expiresAt,
 		ExpectedRevision: *req.ExpectedRevision,
-		Now:              s.now(),
+		NowFunc:          s.nowFn,
 		CommitHook:       s.commitHook,
 	})
 	if err != nil {

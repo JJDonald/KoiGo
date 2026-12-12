@@ -55,6 +55,7 @@ type TelegramGrantState struct {
 	IdentityID       string
 	OwnerNamespaceID string
 	Revision         int64
+	EvaluatedAt      time.Time // UTC timestamp captured inside the transaction when grant status was evaluated
 	Admin            GrantStatus
 	Use              GrantStatus
 	FullIP           GrantStatus
@@ -80,7 +81,8 @@ type GrantChangeInput struct {
 	Enabled          bool
 	ExpiresAt        *time.Time // optional; stored normalized to UTC ms
 	ExpectedRevision int64
-	Now              time.Time
+	Now              time.Time        // optional fixed timestamp for deterministic tests; ignored when NowFunc != nil
+	NowFunc          func() time.Time // optional clock callback invoked inside the write tx AFTER reading current grant rows
 
 	// Internal test hook for simulating lost-response / commit_unknown (never exposed via HTTP/CLI).
 	CommitHook func(tx *sql.Tx) error
@@ -311,17 +313,35 @@ func evalGrantStatus(present bool, enabled bool, source string, expiresAtMs sql.
 
 // LookupTelegramGrantState reads live subject revision and independent grants from SQLite in a single
 // read-only transaction (never uses startup cache, never creates a subject row).
+// When now is zero, the current UTC time is captured inside the transaction AFTER reading the grant rows.
 func (s *Store) LookupTelegramGrantState(ctx context.Context, keys *CryptoKeyRing, telegramUID int64, now time.Time) (TelegramGrantState, error) {
+	if now.IsZero() {
+		return s.LookupTelegramGrantStateWithClock(ctx, keys, telegramUID, nil)
+	}
+	fixed := now.UTC()
+	return s.LookupTelegramGrantStateWithClock(ctx, keys, telegramUID, func() time.Time { return fixed })
+}
+
+// LookupTelegramGrantStateWithClock reads live subject revision and independent grants from SQLite
+// in a single read-only transaction, invoking nowFn (or time.Now().UTC() when nil) strictly AFTER
+// reading current grant rows so waiting on SQLite never evaluates expiry against a stale timestamp.
+func (s *Store) LookupTelegramGrantStateWithClock(ctx context.Context, keys *CryptoKeyRing, telegramUID int64, nowFn func() time.Time) (TelegramGrantState, error) {
 	if keys == nil {
 		return TelegramGrantState{}, ErrWrongKey
 	}
 	if telegramUID <= 0 {
 		return TelegramGrantState{}, ErrInvalidTelegramID
 	}
-	if now.IsZero() {
-		now = time.Now().UTC()
+	evalClock := func() (time.Time, int64) {
+		var t time.Time
+		if nowFn != nil {
+			t = nowFn()
+		} else {
+			t = time.Now()
+		}
+		t = t.UTC()
+		return t, t.UnixMilli()
 	}
-	nowMs := now.UTC().UnixMilli()
 	lookupHMAC := keys.IndexHMAC("identity:tg_uid", strconv.FormatInt(telegramUID, 10))
 
 	db, err := s.activeDB()
@@ -341,18 +361,21 @@ func (s *Store) LookupTelegramGrantState(ctx context.Context, keys *CryptoKeyRin
 		IdentityKindTelegramUID, lookupHMAC,
 	).Scan(&id, &ownerNS, &rev)
 	if errors.Is(err, sql.ErrNoRows) {
-		return TelegramGrantState{Exists: false, Revision: 0}, nil
+		evalAt, _ := evalClock()
+		return TelegramGrantState{Exists: false, Revision: 0, EvaluatedAt: evalAt}, nil
 	}
 	if err != nil {
 		return TelegramGrantState{}, err
 	}
 
-	state := TelegramGrantState{
-		Exists:           true,
-		IdentityID:       id,
-		OwnerNamespaceID: ownerNS,
-		Revision:         rev,
+	type rawGrantRow struct {
+		perm string
+		en   bool
+		src  string
+		exp  sql.NullInt64
+		rev  int64
 	}
+	rawRows := make([]rawGrantRow, 0, 3)
 
 	rows, err := tx.QueryContext(ctx,
 		`SELECT permission, enabled, source, expires_at, revision FROM grants WHERE identity_id = ?`,
@@ -370,8 +393,31 @@ func (s *Store) LookupTelegramGrantState(ctx context.Context, keys *CryptoKeyRin
 			_ = rows.Close()
 			return TelegramGrantState{}, sErr
 		}
-		gs := evalGrantStatus(true, en == 1, src, exp, gRev, nowMs)
-		switch perm {
+		rawRows = append(rawRows, rawGrantRow{
+			perm: perm,
+			en:   en == 1,
+			src:  src,
+			exp:  exp,
+			rev:  gRev,
+		})
+	}
+	_ = rows.Close()
+	if err := rows.Err(); err != nil {
+		return TelegramGrantState{}, err
+	}
+
+	// Capture evaluation timestamp strictly AFTER reading current grant rows inside the transaction.
+	evalAt, nowMs := evalClock()
+	state := TelegramGrantState{
+		Exists:           true,
+		IdentityID:       id,
+		OwnerNamespaceID: ownerNS,
+		Revision:         rev,
+		EvaluatedAt:      evalAt,
+	}
+	for _, r := range rawRows {
+		gs := evalGrantStatus(true, r.en, r.src, r.exp, r.rev, nowMs)
+		switch r.perm {
 		case PermissionAdmin:
 			state.Admin = gs
 		case PermissionUse:
@@ -379,10 +425,6 @@ func (s *Store) LookupTelegramGrantState(ctx context.Context, keys *CryptoKeyRin
 		case PermissionFullIP:
 			state.FullIP = gs
 		}
-	}
-	_ = rows.Close()
-	if err := rows.Err(); err != nil {
-		return TelegramGrantState{}, err
 	}
 
 	state.EffectiveUse = state.Use.Effective
@@ -399,10 +441,6 @@ func (s *Store) LookupGroupGrantState(ctx context.Context, keys *CryptoKeyRing, 
 	if chatID >= 0 {
 		return GroupGrantState{}, ErrInvalidTelegramID
 	}
-	if now.IsZero() {
-		now = time.Now().UTC()
-	}
-	nowMs := now.UTC().UnixMilli()
 	lookupHMAC := keys.IndexHMAC("identity:tg_group", strconv.FormatInt(chatID, 10))
 
 	db, err := s.activeDB()
@@ -444,7 +482,11 @@ func (s *Store) LookupGroupGrantState(ctx context.Context, keys *CryptoKeyRing, 
 		id, PermissionInviteGroup,
 	).Scan(&en, &src, &exp, &gRev)
 	if err == nil {
-		state.InviteGroup = evalGrantStatus(true, en == 1, src, exp, gRev, nowMs)
+		evalAt := now
+		if evalAt.IsZero() {
+			evalAt = time.Now()
+		}
+		state.InviteGroup = evalGrantStatus(true, en == 1, src, exp, gRev, evalAt.UTC().UnixMilli())
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return GroupGrantState{}, err
 	}
@@ -534,12 +576,21 @@ func (s *Store) ChangeTelegramGrant(ctx context.Context, keys *CryptoKeyRing, in
 		return GrantChangeResult{}, fmt.Errorf("%w: expires_at cannot be set when disabling a grant", ErrInvalidGrantParameter)
 	}
 
-	now := in.Now
-	if now.IsZero() {
-		now = time.Now().UTC()
+	// Do NOT fix the evaluation timestamp before acquiring s.mu and reading current grant rows
+	// inside the write transaction; resolveNow is called strictly inside the transaction below.
+	resolveNow := func() (time.Time, int64) {
+		var t time.Time
+		switch {
+		case in.NowFunc != nil:
+			t = in.NowFunc()
+		case !in.Now.IsZero():
+			t = in.Now
+		default:
+			t = time.Now()
+		}
+		t = t.UTC()
+		return t, t.UnixMilli()
 	}
-	now = now.UTC()
-	nowMs := now.UnixMilli()
 
 	var reqExpMs *int64
 	var reqExpStr *string
@@ -655,8 +706,12 @@ func (s *Store) ChangeTelegramGrant(ctx context.Context, keys *CryptoKeyRing, in
 	reasonCode := "noop_unchanged"
 	opType := fmt.Sprintf("portal_grant_%s_%s", in.Permission, boolVerb(in.Enabled))
 	var auditIdentityID sql.NullString
+	var now time.Time
+	var nowMs int64
 
 	if !subjectExists {
+		// Capture timestamp inside the write transaction after confirming subject absence.
+		now, nowMs = resolveNow()
 		if !in.Enabled {
 			// Disabling an unknown subject MUST NOT create an identity row.
 			changed = false
@@ -727,6 +782,10 @@ func (s *Store) ChangeTelegramGrant(ctx context.Context, keys *CryptoKeyRing, in
 			return GrantChangeResult{}, wrapTxErr(ctx, "change_telegram_grant", rErr)
 		}
 
+		// Capture actual decision timestamp strictly AFTER acquiring the write lock and reading
+		// the current grant rows inside this transaction, so requests queued across expiry evaluate
+		// against post-wait live UTC time.
+		now, nowMs = resolveNow()
 		useEffectiveNow := useRow.present && useRow.enabled && (useRow.exp == nil || nowMs < *useRow.exp)
 
 		switch in.Permission {
