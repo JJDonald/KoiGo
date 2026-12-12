@@ -118,7 +118,7 @@ Koipy 指令可接受 1–60 秒，AirportR 基础配置 `Check()` 为下载 1�
 
 - 已对照 `json-iterator/go`（`ConfigDefault`、`stream_str.go`）核对字符串转义行为：其 `WriteStringWithHTMLEscaped` 对控制字符、`\"`、`\\`、`\n`、`\r`、`\t`、HTML 字符（`<`、`>`、`&`）、无效 UTF-8（`\ufffd`）及 `U+2028`/`U+2029` 的转义规则与 Go 标准库 `encoding/json` 完全一致；且 `SlaveRequest` 签名结构体不含浮点数或 `map`，字段顺序由结构体声明顺序严格决定。
 - `internal/miaospeed/sign_test.go` 已从 Go 结构体独立序列化（非复用预制字节）复现上述 API 1（462 B）、API 2（477 B）、API 3（531 B）及 API 0 兼容路径的精确字节数和 SHA-512 URL-safe Base64 摘要，并覆盖了非 ASCII、脚本内容、空数组（`[]` 而非 `null`）、多行 YAML、HTML 转义、`build token` 空段 `SOME_TOKEN` 与 API v4 拒绝用例。
-- **仍待实测验证**：以上均为离线与本地 Mock WebSocket 服务端验证结果；尚未在获授权的隔离真实后端构建上核实握手、验签、排队帧、终帧、取消和流量统计口径。
+- **真实验证范围**：目标 4.8.0 的 API 1/2 鉴权、排队、终帧、取消和 API 1 下载结果见[联调验收](v0.1-acceptance.md)。不能由此推断所有构建或计费口径。
 
 **首版放行**：API 1 延迟闭环 → API 2 空排队帧与零号节点 → 同名乱序、重复、缺帧、断线和取消 → 限额下载并核对单位。确认身份、流量预算和版本后才发任务。API 3 上行、API 4、反向连接不得借前两项通过而宣称支持。
 
