@@ -1,0 +1,217 @@
+# Pure synthetic Koipy 2.x native-spelling config example for KoiGo v0.3.4 M12 (A15-A17).
+# - ZERO real tokens, ZERO real URLs (RFC 2606 `.example.invalid` domains + RFC 5737 TEST-NET IPs only),
+#   ZERO real UIDs (lossless >2^53 synthetic UIDs and negative synthetic group ID only).
+# - Passes BOTH `koigo migrate check` (status: ok, 0 blockers, 0 unknown fields) AND M06 isolated
+#   trial migration (`koigo migrate plan` / `koigo migrate apply`) cleanly.
+# - The synthetic `bot.bot-token` below is strictly a legacy Koipy placeholder and is NEVER reused
+#   as `koigo serve`'s Telegram Bot Token or service HMAC secret.
+# - Owner-isolated private rules: legacy Koipy 2.x YAML uses a flat `rules:` namespace where exact
+#   duplicate rule names are blocked by M02 (`rule_name_duplicate_exact`), so this synthetic YAML
+#   defines `probe` (owner 9007199254740993) and `probe_user` (owner 9007199254740995) with distinct
+#   synthetic `.example.invalid` URLs. Once persisted in KoiGo's SQLite `private_rules` table, exact
+#   same-name per-owner rules are natively supported via `UNIQUE(owner_identity_id, name_hmac)`.
+# - Passing offline check / trial migration is NOT production migration approval.
+
+log-level: info
+
+admin:
+  - 9007199254740993
+
+user:
+  - 9007199254740993
+  - 9007199254740995
+
+bot:
+  bot-token: "900000001:SYNTHETIC_LEGACY_KOIPY_PLACEHOLDER_NEVER_REUSE"
+  api-id: null
+  api-hash: ""
+  strictMode: true
+  autoResetCommands: false
+  antiGroup: true
+  parseMode: DEFAULT
+  cacheTime: 0
+  echoLimit: 0
+  inviteGroup:
+    - -100900719925474
+  commands:
+    - name: ping
+      title: "纯延迟探测"
+      rule: LatencyProbe
+      enable: true
+      pin: true
+      attachToInvite: false
+    - name: speed_ab
+      title: "双后端下载测速"
+      rule: SpeedDual
+      enable: true
+      attachToInvite: true
+    - name: notice
+      title: "合成文本说明"
+      text: "这是仅返回受控纯文本的合成自定义指令（不绑定测速模板、不读取来源、不创建任务）。"
+      enable: true
+    - name: disabled_probe
+      title: "已禁用探测指令"
+      rule: LatencyProbe
+      enable: false
+
+rules:
+  # Static non-URL executable templates (exposed via migrate.LoadStaticCatalog; zero private URLs).
+  - name: LatencyProbe
+    slaveid:
+      - beA
+      - beB
+    script:
+      - TEST_PING_RTT
+      - TEST_PING_CONN
+    runtime:
+      sort: "rtt"
+
+  - name: SpeedDual
+    slaveid:
+      - beA
+      - beB
+    script:
+      - TEST_PING_RTT
+      - TEST_PING_CONN
+      - SPEED_AVERAGE
+      - SPEED_MAX
+      - SPEED_PER_SECOND
+      - UDP_TYPE
+    runtime:
+      sort: "ras"
+
+  # Owner-isolated private URL rules (encrypted into SQLite `private_rules` by M06; excluded from StaticCatalog).
+  # Note: KoiGo's SQLite `private_rules` table natively supports exact same-name rules per owner via
+  # `UNIQUE(owner_identity_id, name_hmac)`. Distinct YAML names (`probe` vs `probe_user`) are used here
+  # so legacy Koipy flat-namespace M02 validation passes with 0 blockers.
+  - name: probe
+    url: "https://sub-a.example.invalid/m12-owner-a?token=SYNTHETIC_M12_PRIV_SECRET_A"
+    owner: 9007199254740993
+    slaveid:
+      - beA
+      - beB
+
+  - name: probe_user
+    url: "https://sub-b.example.invalid/m12-owner-b?token=SYNTHETIC_M12_PRIV_SECRET_B"
+    owner: 9007199254740995
+    slaveid:
+      - beA
+    script:
+      - TEST_PING_RTT
+      - TEST_PING_CONN
+    runtime:
+      sort: "rtt"
+
+scriptConfig:
+  scripts:
+    - name: TEST_PING_RTT
+      type: gofunc
+      enable: true
+      rank: 10
+    - name: TEST_PING_CONN
+      type: gofunc
+      enable: true
+      rank: 20
+    - name: SPEED_AVERAGE
+      type: gofunc
+      enable: true
+      rank: 30
+    - name: SPEED_MAX
+      type: gofunc
+      enable: true
+      rank: 40
+    - name: SPEED_PER_SECOND
+      type: gofunc
+      enable: true
+      rank: 50
+    - name: UDP_TYPE
+      type: gofunc
+      enable: true
+      rank: 60
+
+runtime:
+  duration: 8
+  speedThreads: 1
+  sort: "rtt"
+  pingURL: "https://ping.example.invalid/generate_204"
+  pingAverageOver: 3
+  taskRetry: 1
+  taskTimeout: 8000
+  stunURL: "stun://stun.example.invalid:3478"
+  userMaxDuration: 15
+  adminMaxDuration: 30
+  userMaxThreads: 4
+  adminMaxThreads: 8
+  speedFiles:
+    - "https://dl.example.invalid/pool-100m.bin"
+    - "https://dl.example.invalid/pool-50m.bin"
+
+slaveConfig:
+  speedScheduling: pipeline
+  slaves:
+    - id: beA
+      type: miaospeed
+      address: "bea.example.invalid:443"
+      path: "/ws"
+      tls: true
+      skipCertVerify: false
+      mtls: false
+      reverse: false
+      invoker: "100001"
+      token: "synthetic-only-bea-token"
+      option:
+        apiVersion: 1
+        downloadURL: "https://fixed.example.invalid/bea-100m.bin"
+        downloadDuration: 8
+        downloadThreading: 1
+        pingAddress: "https://ping.example.invalid/generate_204"
+        pingAverageOver: 3
+        taskRetry: 1
+        taskTimeout: 8000
+        dnsServer:
+          - "198.51.100.53:53"
+          - "198.51.100.54:53"
+    - id: beB
+      type: miaospeed
+      address: "beb.example.invalid:443"
+      path: "/ws"
+      tls: true
+      skipCertVerify: false
+      mtls: false
+      reverse: false
+      invoker: "100001"
+      token: "synthetic-only-beb-token"
+      option:
+        apiVersion: 2
+        downloadDuration: 5
+        downloadThreading: 2
+        speedFiles:
+          - "https://dl.example.invalid/pool-100m.bin"
+          - "https://dl.example.invalid/pool-50m.bin"
+        pingAddress: "https://ping.example.invalid/generate_204"
+        pingAverageOver: 3
+        taskRetry: 1
+        taskTimeout: 8000
+        dnsServer:
+          - "203.0.113.53:53"
+          - "203.0.113.54:53"
+          - "203.0.113.55:53"
+    - id: beHidden
+      type: miaospeed
+      address: "behidden.example.invalid:443"
+      path: "/ws"
+      tls: true
+      skipCertVerify: false
+      mtls: false
+      reverse: false
+      hidden: true
+      invoker: "100001"
+      token: "synthetic-only-behidden-token"
+      option:
+        apiVersion: 2
+        downloadDuration: 5
+        downloadThreading: 1
+        pingAddress: "https://ping.example.invalid/generate_204"
+        pingAverageOver: 3
+        taskRetry: 1
+        taskTimeout: 8000

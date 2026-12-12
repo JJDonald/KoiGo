@@ -1,0 +1,603 @@
+package telegram
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/JJDonald/KoiGo/internal/miaospeed"
+)
+
+const (
+	// DefaultAPIBaseURL is the official Telegram Bot API HTTPS endpoint.
+	DefaultAPIBaseURL = "https://api.telegram.org"
+
+	// Telegram Bot API wire limits enforced before issuing outbound requests.
+	MaxCallbackDataBytes   = 64
+	MaxCallbackAnswerRunes = 200
+	MaxMessageTextRunes    = 4096
+
+	// DefaultRequestTimeout is the default timeout for normal Bot API RPC calls.
+	DefaultRequestTimeout = 15 * time.Second
+
+	// MinPollReadTimeout is the minimum read timeout margin above GetUpdatesParams.Timeout.
+	MinPollReadTimeout = 10 * time.Second
+
+	maxAPIResponseBytes = 16 << 20 // 16 MiB defensive upper bound for Bot API JSON responses
+)
+
+var (
+	// Sentinel client validation errors.
+	ErrInvalidToken            = errors.New("telegram: bot token is required and must not contain whitespace or path delimiters")
+	ErrInvalidBaseURL          = errors.New("telegram: invalid API base URL")
+	ErrInvalidProxy            = errors.New("telegram: invalid outbound HTTP proxy URL")
+	ErrNegativeOffsetForbidden = errors.New("telegram: negative getUpdates offset is forbidden")
+	ErrInvalidMessageText      = errors.New("telegram: message text must be 1..4096 runes")
+	ErrInvalidCallbackData     = errors.New("telegram: inline keyboard callback_data must be 1..64 bytes")
+	ErrInvalidCallbackAnswer   = errors.New("telegram: invalid callback answer parameters")
+
+	// Sentinel Bot API protocol/service errors matched by (*APIError).Unwrap().
+	ErrUnauthorized       = errors.New("telegram: unauthorized (401)")
+	ErrForbidden          = errors.New("telegram: forbidden (403)")
+	ErrPollingConflict    = errors.New("telegram: polling conflict (409)")
+	ErrRateLimited        = errors.New("telegram: rate limited (429)")
+	ErrMessageNotModified = errors.New("telegram: message is not modified")
+
+	botTokenPathPattern = regexp.MustCompile(`(?i)(/bot)([^/\s"'<>]+)`)
+)
+
+// BotAPI defines the strictly M12-permitted Telegram Bot API surface.
+// Forbidden methods (deleteWebhook, setWebhook, setMyCommands, getFile,
+// sendPhoto, sendDocument, sendInvoice) are intentionally absent.
+type BotAPI interface {
+	GetMe(ctx context.Context) (User, error)
+	GetWebhookInfo(ctx context.Context) (WebhookInfo, error)
+	GetUpdates(ctx context.Context, params GetUpdatesParams) ([]Update, error)
+	SendMessage(ctx context.Context, params SendMessageParams) (Message, error)
+	EditMessageText(ctx context.Context, params EditMessageTextParams) (Message, error)
+	AnswerCallbackQuery(ctx context.Context, params AnswerCallbackQueryParams) error
+}
+
+// APIError represents an error returned by the Telegram Bot API envelope (including
+// HTTP 200 responses with ok=false) or a non-2xx HTTP error response.
+type APIError struct {
+	Method      string
+	HTTPStatus  int
+	ErrorCode   int
+	Description string
+	RetryAfter  time.Duration
+	Parameters  *ResponseParameters
+}
+
+func (e *APIError) Error() string {
+	if e == nil {
+		return "<nil>"
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "telegram %s failed (http=%d, code=%d)", e.Method, e.HTTPStatus, e.ErrorCode)
+	if e.Description != "" {
+		fmt.Fprintf(&b, ": %s", e.Description)
+	}
+	if e.RetryAfter > 0 {
+		fmt.Fprintf(&b, " (retry_after=%s)", e.RetryAfter)
+	}
+	return b.String()
+}
+
+// Unwrap maps known Telegram error codes and descriptions to exported sentinel errors.
+func (e *APIError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	code := e.ErrorCode
+	if code == 0 {
+		code = e.HTTPStatus
+	}
+	switch code {
+	case http.StatusUnauthorized:
+		return ErrUnauthorized
+	case http.StatusForbidden:
+		return ErrForbidden
+	case http.StatusConflict:
+		return ErrPollingConflict
+	case http.StatusTooManyRequests:
+		return ErrRateLimited
+	}
+	if strings.Contains(strings.ToLower(e.Description), "message is not modified") {
+		return ErrMessageNotModified
+	}
+	return nil
+}
+
+// IsMessageNotModifiedError reports whether err represents Telegram's idempotent
+// "message is not modified" response from editMessageText.
+func IsMessageNotModifiedError(err error) bool {
+	return errors.Is(err, ErrMessageNotModified)
+}
+
+// ClientOptions configures an HTTPClient for the Telegram Bot API.
+// Custom BaseURL is intended strictly for Go struct dependency injection in tests and loopback demos.
+type ClientOptions struct {
+	Token          string
+	BaseURL        string
+	HTTPProxy      string
+	HTTPClient     *http.Client
+	RequestTimeout time.Duration
+}
+
+// String redacts Token and HTTPProxy credentials when ClientOptions is formatted.
+func (o ClientOptions) String() string {
+	base := o.BaseURL
+	if base == "" {
+		base = DefaultAPIBaseURL
+	}
+	return fmt.Sprintf("ClientOptions{BaseURL:%q, HasToken:%t, HasProxy:%t, RequestTimeout:%s}",
+		miaospeed.RedactURL(base), strings.TrimSpace(o.Token) != "", strings.TrimSpace(o.HTTPProxy) != "", o.RequestTimeout)
+}
+
+// GoString redacts Token and HTTPProxy credentials under %#v formatting.
+func (o ClientOptions) GoString() string {
+	return o.String()
+}
+
+// HTTPClient implements BotAPI over standard HTTPS/HTTP JSON POST requests.
+type HTTPClient struct {
+	token            string
+	baseURL          string
+	httpClient       *http.Client
+	requestTimeout   time.Duration
+	tokenRedactor    *miaospeed.Redactor
+	endpointRedactor *miaospeed.Redactor
+}
+
+var _ BotAPI = (*HTTPClient)(nil)
+
+// NewHTTPClient constructs a validated Telegram Bot API HTTP long-polling client.
+func NewHTTPClient(opts ClientOptions) (*HTTPClient, error) {
+	token := strings.TrimSpace(opts.Token)
+	if token == "" || strings.ContainsAny(token, "/?#") || strings.IndexFunc(token, unicode.IsSpace) >= 0 {
+		return nil, ErrInvalidToken
+	}
+
+	rawProxy := strings.TrimSpace(opts.HTTPProxy)
+	tokenRedactor, endpointRedactor := buildTelegramRedactors(token, rawProxy)
+
+	rawBase := strings.TrimSpace(opts.BaseURL)
+	if rawBase == "" {
+		rawBase = DefaultAPIBaseURL
+	}
+	baseU, err := url.Parse(rawBase)
+	if err != nil || (baseU.Scheme != "https" && baseU.Scheme != "http") || baseU.Host == "" || baseU.User != nil || baseU.RawQuery != "" || baseU.Fragment != "" {
+		return nil, fmt.Errorf("%w: must be a clean http/https origin", ErrInvalidBaseURL)
+	}
+	baseURL := strings.TrimRight(baseU.String(), "/")
+
+	var proxyFunc func(*http.Request) (*url.URL, error)
+	if rawProxy != "" {
+		proxyU, pErr := url.Parse(rawProxy)
+		if pErr != nil || (proxyU.Scheme != "http" && proxyU.Scheme != "https") || proxyU.Host == "" {
+			return nil, fmt.Errorf("%w: must be an http or https proxy URL", ErrInvalidProxy)
+		}
+		proxyFunc = http.ProxyURL(proxyU)
+	}
+	// When rawProxy == "", proxyFunc stays nil so Transport.Proxy = nil and never inherits
+	// HTTP_PROXY/HTTPS_PROXY from unrelated subsystems or process environment.
+
+	reqTimeout := opts.RequestTimeout
+	if reqTimeout <= 0 {
+		reqTimeout = DefaultRequestTimeout
+	}
+
+	httpClient := opts.HTTPClient
+	if httpClient == nil {
+		transport := &http.Transport{
+			Proxy: proxyFunc,
+			DialContext: (&net.Dialer{
+				Timeout:   10 * time.Second,
+				KeepAlive: 30 * time.Second,
+			}).DialContext,
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          10,
+			MaxIdleConnsPerHost:   10,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+			TLSClientConfig: &tls.Config{
+				MinVersion: tls.VersionTLS12,
+			},
+		}
+		httpClient = &http.Client{
+			Transport: transport,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+			// Timeout stays 0 so per-request context deadlines govern normal RPCs vs long-poll GetUpdates.
+		}
+	}
+
+	return &HTTPClient{
+		token:            token,
+		baseURL:          baseURL,
+		httpClient:       httpClient,
+		requestTimeout:   reqTimeout,
+		tokenRedactor:    tokenRedactor,
+		endpointRedactor: endpointRedactor,
+	}, nil
+}
+
+// String redacts secrets when HTTPClient is logged or formatted.
+func (c *HTTPClient) String() string {
+	if c == nil {
+		return "<nil>"
+	}
+	return fmt.Sprintf("telegram.HTTPClient{BaseURL:%q, RequestTimeout:%s}", miaospeed.RedactURL(c.baseURL), c.requestTimeout)
+}
+
+// GoString redacts secrets under %#v formatting.
+func (c *HTTPClient) GoString() string {
+	return c.String()
+}
+
+// GetMe calls Telegram Bot API getMe to verify bot identity, is_bot, and current username.
+func (c *HTTPClient) GetMe(ctx context.Context) (User, error) {
+	var out User
+	if err := c.doMethod(ctx, "getMe", nil, &out, c.requestTimeout); err != nil {
+		return User{}, err
+	}
+	return out, nil
+}
+
+// GetWebhookInfo calls Telegram Bot API getWebhookInfo to verify no active webhook exists.
+func (c *HTTPClient) GetWebhookInfo(ctx context.Context) (WebhookInfo, error) {
+	var out WebhookInfo
+	if err := c.doMethod(ctx, "getWebhookInfo", nil, &out, c.requestTimeout); err != nil {
+		return WebhookInfo{}, err
+	}
+	return out, nil
+}
+
+// GetUpdates performs long-polling via Telegram Bot API getUpdates.
+// Negative offsets are strictly rejected; AllowedUpdates defaults to ["message", "callback_query"].
+// The per-request read timeout is strictly greater than params.Timeout (at least MinPollReadTimeout).
+func (c *HTTPClient) GetUpdates(ctx context.Context, params GetUpdatesParams) ([]Update, error) {
+	if params.Offset < 0 {
+		return nil, ErrNegativeOffsetForbidden
+	}
+	if params.Timeout < 0 {
+		return nil, errors.New("telegram getUpdates: negative timeout is forbidden")
+	}
+
+	reqParams := params
+	if len(reqParams.AllowedUpdates) == 0 {
+		reqParams.AllowedUpdates = []string{"message", "callback_query"}
+	} else {
+		reqParams.AllowedUpdates = append([]string(nil), reqParams.AllowedUpdates...)
+	}
+
+	margin := c.requestTimeout
+	if margin < MinPollReadTimeout {
+		margin = MinPollReadTimeout
+	}
+	readTimeout := time.Duration(reqParams.Timeout)*time.Second + margin
+	if readTimeout < MinPollReadTimeout {
+		readTimeout = MinPollReadTimeout
+	}
+
+	var out []Update
+	if err := c.doMethod(ctx, "getUpdates", reqParams, &out, readTimeout); err != nil {
+		return nil, err
+	}
+	if out == nil {
+		out = []Update{}
+	}
+	return out, nil
+}
+
+// SendMessage sends a message via Telegram Bot API sendMessage.
+// Plain text is used by default (ParseMode==""), link previews are disabled by default,
+// and text length (1..4096 runes) plus inline button callback_data (1..64 bytes) are validated pre-send.
+func (c *HTTPClient) SendMessage(ctx context.Context, params SendMessageParams) (Message, error) {
+	if params.ChatID == 0 {
+		return Message{}, errors.New("telegram sendMessage: chat_id is required")
+	}
+	if err := validateMessageText(params.Text); err != nil {
+		return Message{}, err
+	}
+	if err := validateInlineKeyboard(params.ReplyMarkup); err != nil {
+		return Message{}, err
+	}
+
+	reqParams := params
+	if reqParams.LinkPreviewOptions == nil {
+		reqParams.LinkPreviewOptions = &LinkPreviewOptions{IsDisabled: true}
+	}
+
+	var out Message
+	if err := c.doMethod(ctx, "sendMessage", reqParams, &out, c.requestTimeout); err != nil {
+		return Message{}, err
+	}
+	return out, nil
+}
+
+// EditMessageText edits a message via Telegram Bot API editMessageText.
+// Validates text length (1..4096 runes) and inline button callback_data (1..64 bytes) pre-send.
+func (c *HTTPClient) EditMessageText(ctx context.Context, params EditMessageTextParams) (Message, error) {
+	if params.ChatID == 0 || params.MessageID <= 0 {
+		return Message{}, errors.New("telegram editMessageText: valid chat_id and positive message_id are required")
+	}
+	if err := validateMessageText(params.Text); err != nil {
+		return Message{}, err
+	}
+	if err := validateInlineKeyboard(params.ReplyMarkup); err != nil {
+		return Message{}, err
+	}
+
+	reqParams := params
+	if reqParams.LinkPreviewOptions == nil {
+		reqParams.LinkPreviewOptions = &LinkPreviewOptions{IsDisabled: true}
+	}
+
+	var out Message
+	if err := c.doMethod(ctx, "editMessageText", reqParams, &out, c.requestTimeout); err != nil {
+		return Message{}, err
+	}
+	return out, nil
+}
+
+// AnswerCallbackQuery acknowledges an inline callback query via Telegram Bot API answerCallbackQuery.
+// Validates CallbackQueryID is non-empty, Text is <= 200 runes, and CacheTime >= 0.
+func (c *HTTPClient) AnswerCallbackQuery(ctx context.Context, params AnswerCallbackQueryParams) error {
+	if strings.TrimSpace(params.CallbackQueryID) == "" {
+		return fmt.Errorf("%w: callback_query_id is required", ErrInvalidCallbackAnswer)
+	}
+	if utf8.RuneCountInString(params.Text) > MaxCallbackAnswerRunes {
+		return fmt.Errorf("%w: text exceeds %d runes", ErrInvalidCallbackAnswer, MaxCallbackAnswerRunes)
+	}
+	if params.CacheTime < 0 {
+		return fmt.Errorf("%w: cache_time must be >= 0", ErrInvalidCallbackAnswer)
+	}
+
+	var okRes bool
+	if err := c.doMethod(ctx, "answerCallbackQuery", params, &okRes, c.requestTimeout); err != nil {
+		return err
+	}
+	if !okRes {
+		return errors.New("telegram answerCallbackQuery: API returned false result")
+	}
+	return nil
+}
+
+type apiEnvelope struct {
+	OK          *bool               `json:"ok"`
+	Result      json.RawMessage     `json:"result"`
+	ErrorCode   int                 `json:"error_code"`
+	Description string              `json:"description"`
+	Parameters  *ResponseParameters `json:"parameters"`
+}
+
+func (c *HTTPClient) doMethod(ctx context.Context, method string, payload any, out any, timeout time.Duration) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	var bodyReader io.Reader
+	if payload != nil {
+		rawBody, err := json.Marshal(payload)
+		if err != nil {
+			return fmt.Errorf("telegram %s: marshal request: %s", method, c.redactString(err.Error()))
+		}
+		bodyReader = bytes.NewReader(rawBody)
+	} else {
+		bodyReader = bytes.NewReader([]byte("{}"))
+	}
+
+	endpoint := fmt.Sprintf("%s/bot%s/%s", c.baseURL, c.token, method)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bodyReader)
+	if err != nil {
+		return c.wrapTransportError(method, err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return c.wrapTransportError(method, err)
+	}
+	defer resp.Body.Close()
+
+	limited := io.LimitReader(resp.Body, maxAPIResponseBytes+1)
+	rawResp, readErr := io.ReadAll(limited)
+	if readErr != nil {
+		return c.wrapTransportError(method, readErr)
+	}
+	if int64(len(rawResp)) > maxAPIResponseBytes {
+		return fmt.Errorf("telegram %s: response body exceeds %d byte safety limit", method, maxAPIResponseBytes)
+	}
+
+	var env apiEnvelope
+	if decErr := DecodeJSONLossless(rawResp, &env); decErr != nil || env.OK == nil {
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			apiErr := &APIError{
+				Method:      method,
+				HTTPStatus:  resp.StatusCode,
+				ErrorCode:   resp.StatusCode,
+				Description: fmt.Sprintf("non-JSON HTTP %d response", resp.StatusCode),
+			}
+			applyRetryAfterHeader(apiErr, resp.Header.Get("Retry-After"))
+			return apiErr
+		}
+		return fmt.Errorf("telegram %s: invalid Bot API JSON envelope (http=%d)", method, resp.StatusCode)
+	}
+
+	if !*env.OK {
+		apiErr := &APIError{
+			Method:      method,
+			HTTPStatus:  resp.StatusCode,
+			ErrorCode:   env.ErrorCode,
+			Description: c.redactString(env.Description),
+			Parameters:  env.Parameters,
+		}
+		if env.Parameters != nil && env.Parameters.RetryAfter > 0 {
+			apiErr.RetryAfter = time.Duration(env.Parameters.RetryAfter) * time.Second
+		} else {
+			applyRetryAfterHeader(apiErr, resp.Header.Get("Retry-After"))
+		}
+		return apiErr
+	}
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		apiErr := &APIError{
+			Method:      method,
+			HTTPStatus:  resp.StatusCode,
+			ErrorCode:   env.ErrorCode,
+			Description: c.redactString(env.Description),
+			Parameters:  env.Parameters,
+		}
+		if apiErr.ErrorCode == 0 {
+			apiErr.ErrorCode = resp.StatusCode
+		}
+		if apiErr.Description == "" {
+			apiErr.Description = fmt.Sprintf("unexpected HTTP status %d with ok=true", resp.StatusCode)
+		}
+		return apiErr
+	}
+
+	if out != nil {
+		trimmed := bytes.TrimSpace(env.Result)
+		if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+			return fmt.Errorf("telegram %s: missing result in ok=true response", method)
+		}
+		if err := DecodeJSONLossless(trimmed, out); err != nil {
+			return fmt.Errorf("telegram %s: decode result: %s", method, c.redactString(err.Error()))
+		}
+	}
+	return nil
+}
+
+func applyRetryAfterHeader(apiErr *APIError, headerVal string) {
+	if apiErr == nil || apiErr.RetryAfter > 0 {
+		return
+	}
+	if sec, err := strconv.Atoi(strings.TrimSpace(headerVal)); err == nil && sec > 0 {
+		apiErr.RetryAfter = time.Duration(sec) * time.Second
+	}
+}
+
+type redactedError struct {
+	msg   string
+	cause error // strictly limited to safe sentinels that never contain URLs or secrets
+}
+
+func (e *redactedError) Error() string { return e.msg }
+func (e *redactedError) Unwrap() error { return e.cause }
+
+func (c *HTTPClient) wrapTransportError(method string, err error) error {
+	var safeCause error
+	switch {
+	case errors.Is(err, context.Canceled):
+		safeCause = context.Canceled
+	case errors.Is(err, context.DeadlineExceeded):
+		safeCause = context.DeadlineExceeded
+	case errors.Is(err, io.ErrUnexpectedEOF):
+		safeCause = io.ErrUnexpectedEOF
+	case errors.Is(err, io.EOF):
+		safeCause = io.EOF
+	}
+	return &redactedError{
+		msg:   fmt.Sprintf("telegram %s: %s", method, c.redactString(err.Error())),
+		cause: safeCause,
+	}
+}
+
+func (c *HTTPClient) redactString(s string) string {
+	out := botTokenPathPattern.ReplaceAllString(s, `${1}[REDACTED]`)
+	if c != nil {
+		if c.endpointRedactor != nil {
+			out = c.endpointRedactor.RedactString(out)
+		}
+		if c.tokenRedactor != nil {
+			out = c.tokenRedactor.RedactString(out)
+		}
+	}
+	return out
+}
+
+func buildTelegramRedactors(token, rawProxy string) (*miaospeed.Redactor, *miaospeed.Redactor) {
+	secrets := []string{
+		token,
+		"bot" + token,
+		url.PathEscape(token),
+		url.QueryEscape(token),
+	}
+	if colon := strings.IndexByte(token, ':'); colon >= 0 {
+		if secretPart := strings.TrimSpace(token[colon+1:]); len(secretPart) >= 4 {
+			secrets = append(secrets, secretPart, url.PathEscape(secretPart), url.QueryEscape(secretPart))
+		}
+	}
+	if rawProxy != "" {
+		if u, err := url.Parse(rawProxy); err == nil && u.User != nil {
+			if user := u.User.Username(); user != "" {
+				secrets = append(secrets, u.User.String()+"@")
+			}
+			if pass, ok := u.User.Password(); ok && pass != "" {
+				secrets = append(secrets, pass, url.QueryEscape(pass), url.PathEscape(pass))
+			}
+		} else if idx := strings.Index(rawProxy, "://"); idx >= 0 {
+			rest := rawProxy[idx+3:]
+			if slash := strings.IndexByte(rest, '/'); slash >= 0 {
+				rest = rest[:slash]
+			}
+			if at := strings.IndexByte(rest, '@'); at >= 0 {
+				userInfo := rest[:at]
+				secrets = append(secrets, userInfo+"@")
+				if colon := strings.IndexByte(userInfo, ':'); colon >= 0 {
+					if pass := userInfo[colon+1:]; pass != "" {
+						secrets = append(secrets, pass)
+					}
+				}
+			}
+		}
+	}
+	return miaospeed.NewRedactor(secrets...), miaospeed.NewRedactorForEndpoint(token, "", rawProxy)
+}
+
+func validateMessageText(text string) error {
+	n := utf8.RuneCountInString(text)
+	if n < 1 || n > MaxMessageTextRunes {
+		return fmt.Errorf("%w: got %d runes", ErrInvalidMessageText, n)
+	}
+	return nil
+}
+
+func validateInlineKeyboard(markup *InlineKeyboardMarkup) error {
+	if markup == nil {
+		return nil
+	}
+	for rowIdx, row := range markup.InlineKeyboard {
+		for colIdx, btn := range row {
+			dataBytes := len(btn.CallbackData)
+			if dataBytes > MaxCallbackDataBytes {
+				return fmt.Errorf("%w: button[%d][%d] has %d bytes (max %d)", ErrInvalidCallbackData, rowIdx, colIdx, dataBytes, MaxCallbackDataBytes)
+			}
+			if dataBytes == 0 && strings.TrimSpace(btn.URL) == "" {
+				return fmt.Errorf("%w: button[%d][%d] has empty callback_data", ErrInvalidCallbackData, rowIdx, colIdx)
+			}
+		}
+	}
+	return nil
+}

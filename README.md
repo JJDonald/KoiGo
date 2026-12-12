@@ -2,7 +2,7 @@
 
 KoiGo 是一个用 Go 开发的测速控制中心。目标是让 Telegram 机器人和 Web 工作台共用同一套任务队列、权限和结果，实际测速由已有的 Miaospeed 后端执行。
 
-**当前开发：[v0.3.4 Telegram 测试机器人](docs/v0.3.4-spec.md)** · [开发交接](docs/handoff.md)。第一批只做 M12（Bot 接入、身份与严格按钮会话），中期独立验收通过后再做 M13、M14。仅用合成数据和本机回环，不接入真实机器人。
+**当前阶段：[v0.3.4 Telegram 测试机器人](docs/v0.3.4-spec.md)** · [开发交接](docs/handoff.md) · [M12 使用与回环演示说明](docs/v0.3.4-m12-usage.md)。第一批 **M12（A15–A17：默认关闭 Bot 适配、可信身份、基本命令、安全轮询与严格按钮会话）** 已完成本机回环实现并在此暂停，等待 Astra 中期独立验收；未进入 M13/M14，仅用合成数据和本机回环，未批准接入真实 Telegram 或生产环境。
 
 [v0.3.3 指令、订阅与多后端任务构建](docs/v0.3.3-spec.md) 已于 [`760050e`](https://github.com/JJDonald/KoiGo/commit/760050e) 通过第四轮综合独立验收（M09–M11，A07–A14 全通过，R01–R04 全部关闭）。[使用与演示说明](docs/v0.3.3-usage.md)
 
@@ -26,6 +26,7 @@ go vet ./...
 go build -o bin/koigo ./cmd/koigo
 ```
 
+- **[v0.3.4 M12 Telegram 适配与本机回环演示说明（A15–A17）](docs/v0.3.4-m12-usage.md)** · **[M12 本机回环演示](examples/v034-m12-bot-demo/main.go)** · **[M12 合成服务配置示例](examples/serve-telegram-m12.synthetic.yaml)** · **[M12 合成 Koipy 样例](examples/koipy-m12-bot.synthetic.yaml)**
 - **[v0.3.3 完整使用与三模式调度说明（M09–M11）](docs/v0.3.3-usage.md)** · **[A14 端到端离线回环演示](examples/v033-e2e-demo/main.go)**
 - **[v0.3.3 M09 指令解析、规则组合与脱敏预览说明](docs/v0.3.3-m09-usage.md)** · **[M09 合成配置示例](examples/koipy-m09-resolve.synthetic.yaml)** · **[离线解析演示](examples/m09-resolve-demo/main.go)**
 - **[v0.3.2 隔离试迁移与恢复说明（M06）](docs/v0.3.2-m06-usage.md)** · **[M07/M08 身份与门户管理 API 说明](docs/v0.3.2-management-api.md)** · **[M08 合成配置示例](examples/serve-management.synthetic.yaml)**

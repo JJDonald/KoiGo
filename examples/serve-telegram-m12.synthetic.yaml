@@ -1,0 +1,189 @@
+# KoiGo v0.3.4 M12 纯合成 `koigo serve` 配置示例（含默认关闭的独立测试 Bot 适配配置）
+# 警告：
+# 1. 所有域名均使用 RFC 2606 保留后缀 `.example.invalid`，所有 DNS 地址均使用 RFC 5737 TEST-NET 网段，
+#    所有令牌与加密密钥均仅填写环境变量名（严禁将真实 Token、真实后端地址、真实 UID 或生产库路径写入配置）。
+# 2. `telegram.enabled` 默认关闭（false）：关闭时不要求 Telegram 令牌或加密密钥环境变量，也不产生任何 Telegram 调用。
+# 3. `management.enabled` 保持默认关闭（false）：启用 Telegram Bot 不会顺带打开 M08 管理监听器；
+#    Telegram 独立通过 M06 密钥校验已初始化的隔离 SQLite 库（与顶层 db_path 规范一致、共享单实例锁）。
+# 4. 启用 `telegram.enabled: true` 所需的独立环境变量（严禁相互复用，且绝不复用 koipy-m12-bot.synthetic.yaml 中的旧 bot-token）：
+#    - 核心服务与后端环境变量：
+#        KOIGO_SERVE_HMAC_SECRET       (>= 16 字节稳定服务 HMAC 根密钥；Telegram 回调/会话/幂等键按域从此派生，不从 Bot Token 派生)
+#        KOIGO_API_DEMO_TOKEN          (可选 HTTP 任务 API 主体令牌；与 Bot 令牌、加密密钥隔离)
+#        KOIGO_BACKEND_BEA_TOKEN       (正向 Miaospeed 后端 beA 通信令牌)
+#        KOIGO_BACKEND_BEB_TOKEN       (正向 Miaospeed 后端 beB 通信令牌)
+#        KOIGO_BACKEND_BEHIDDEN_TOKEN  (隐藏后端 beHidden 通信令牌)
+#    - 启用 Telegram Bot 时额外需要的环境变量：
+#        KOIGO_TEST_BOT_TOKEN          (独立测试 Bot 令牌，绝不与生产 Bot 共享)
+#        KOIGO_TEST_DATA_KEY           (32 字节标准 Base64 数据加密密钥，与 M06 试迁移一致)
+#        KOIGO_TEST_INDEX_KEY          (32 字节标准 Base64 索引 HMAC 密钥，与 M06 试迁移一致)
+#        # 可选独立 Bot 出站 HTTP/HTTPS 代理（不继承进程/后端/订阅代理）：KOIGO_TEST_BOT_HTTP_PROXY
+
+listen: "127.0.0.1:8787"
+db_path: "./private/m12-trial.db"
+hmac_secret_env: "KOIGO_SERVE_HMAC_SECRET"
+
+global_concurrency: 4
+max_request_body_bytes: 1048576
+sse_heartbeat_interval: "15s"
+sse_write_timeout: "10s"
+sse_buffer_size: 32
+
+health_check:
+  enabled: false
+  interval: "30s"
+  timeout: "5s"
+  failure_threshold: 3
+  success_threshold: 2
+
+principals:
+  - id: "api-demo"
+    name: "Synthetic HTTP Task API Caller"
+    role: "user"
+    token_env: "KOIGO_API_DEMO_TOKEN"
+    allowed_backends: ["beA", "beB"]
+    allowed_modes: ["ping"]
+    max_concurrency: 1
+    max_queue_depth: 4
+    max_nodes_per_task: 50
+    daily_node_unit_limit: 200
+    daily_work_limit: 500
+
+# 按精确 ID 对齐 koipy-m12-bot.synthetic.yaml 中的后端（显式声明 M12 能力元数据）
+backends:
+  - id: "beA"
+    name: "Synthetic Backend A (API v1)"
+    enabled: true
+    allowed_modes: ["ping", "speed"]
+    api_version: 1
+    invoker: "100001"
+    address: "wss://bea.example.invalid:443"
+    path: "/ws"
+    tls: true
+    token_env: "KOIGO_BACKEND_BEA_TOKEN"
+    max_concurrency: 1
+    ping_address: "https://ping.example.invalid/generate_204"
+    ping_average_over: 3
+    download_url: "https://fixed.example.invalid/bea-100m.bin"
+    fixed_download_url: true
+    supports_udp: true
+    dns_servers:
+      - "198.51.100.53:53"
+      - "198.51.100.54:53"
+    stun_url: "stun://stun.example.invalid:3478"
+    hidden: false
+    max_download_duration_s: 8
+    max_download_threads: 1
+    task_retry: 1
+    task_timeout_ms: 8000
+
+  - id: "beB"
+    name: "Synthetic Backend B (API v2)"
+    enabled: true
+    allowed_modes: ["ping", "speed"]
+    api_version: 2
+    invoker: "100001"
+    address: "wss://beb.example.invalid:443"
+    path: "/ws"
+    tls: true
+    token_env: "KOIGO_BACKEND_BEB_TOKEN"
+    max_concurrency: 2
+    ping_address: "https://ping.example.invalid/generate_204"
+    ping_average_over: 3
+    download_url: "https://dl.example.invalid/default-synthetic.bin"
+    fixed_download_url: false
+    supports_udp: true
+    dns_servers:
+      - "203.0.113.53:53"
+      - "203.0.113.54:53"
+      - "203.0.113.55:53"
+    stun_url: "stun://stun.example.invalid:3478"
+    hidden: false
+    max_download_duration_s: 5
+    max_download_threads: 2
+    task_retry: 1
+    task_timeout_ms: 8000
+
+  - id: "beHidden"
+    name: "Synthetic Hidden Backend (API v2)"
+    enabled: true
+    allowed_modes: ["ping"]
+    api_version: 2
+    invoker: "100001"
+    address: "wss://behidden.example.invalid:443"
+    path: "/ws"
+    tls: true
+    token_env: "KOIGO_BACKEND_BEHIDDEN_TOKEN"
+    max_concurrency: 1
+    ping_address: "https://ping.example.invalid/generate_204"
+    ping_average_over: 3
+    fixed_download_url: false
+    supports_udp: false
+    dns_servers: []
+    hidden: true
+    task_retry: 1
+    task_timeout_ms: 8000
+
+# M08 独立回环管理监听器保持默认关闭（证明启用 Telegram 不强制开启管理入口）
+management:
+  enabled: false
+
+# M12 可选 Telegram 测试 Bot 长轮询适配（默认关闭；保留严格未知字段校验）
+telegram:
+  enabled: false
+  transport: "polling"
+  token_env: "KOIGO_TEST_BOT_TOKEN"
+  # 合成占位 Bot ID；启用时启动预检必须严格匹配 getMe.id 且 is_bot=true
+  expected_bot_id: "900000001"
+  # 相对本配置文件目录解析，仅通过 migrate.LoadStaticCatalog 读取静态命令/模板/选项
+  catalog_path: "./koipy-m12-bot.synthetic.yaml"
+  # 必须与顶层 db_path 规范一致（由同一单实例持锁）
+  db_path: "./private/m12-trial.db"
+  data_key_env: "KOIGO_TEST_DATA_KEY"
+  index_key_env: "KOIGO_TEST_INDEX_KEY"
+  # http_proxy_env: "KOIGO_TEST_BOT_HTTP_PROXY"
+  session_ttl: "10m"
+  confirm_ttl: "2m"
+  draft_max_ttl: "30m"
+  poll_timeout: "25s"
+  progress_min_interval: "3s"
+  # 仅允许指定的合成测试群做脱敏受限验证；绝不将群组 ID 当作授权用户
+  allowed_group_ids:
+    - "-100900719925474"
+  protect_content: true
+  policy:
+    # 明确限定允许后端（故意不包含 beHidden）与允许模式
+    allowed_backends:
+      - "beA"
+      - "beB"
+    allowed_modes:
+      - "ping"
+      - "speed"
+    max_concurrency: 2
+    max_queue_depth: 6
+    max_nodes_per_task: 50
+    daily_node_unit_limit: 200
+    daily_work_limit: 2000
+    max_download_duration_s: 15
+    max_download_threads: 4
+    admin_full_ip_exempt: false
+    allowed_full_ip_commands: []
+    allow_subscription_import: false
+    allowed_subscription_sources: []
+    allowed_substore_resources: []
+    trusted_download_urls:
+      - "https://fixed.example.invalid/bea-100m.bin"
+      - "https://dl.example.invalid/default-synthetic.bin"
+      - "https://dl.example.invalid/pool-100m.bin"
+      - "https://dl.example.invalid/pool-50m.bin"
+    trusted_ping_urls:
+      - "https://ping.example.invalid/generate_204"
+    trusted_stun_urls:
+      - "stun://stun.example.invalid:3478"
+    allow_dynamic_all: false
+    allow_external_subconverter: false
+    allow_private_rule_subconverter: false
+    render_limits:
+      rows_per_page: 32
+      max_pixels_per_page: 16000000
+      max_concurrency: 1
+      max_pages_per_task: 8

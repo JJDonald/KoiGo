@@ -44,6 +44,7 @@ type ServeFileConfig struct {
 	SubscriptionImport  SubscriptionImportConfig `yaml:"subscription_import" json:"subscription_import"`
 	SubStore            SubStoreConfig           `yaml:"substore" json:"substore"`
 	Management          ManagementConfig         `yaml:"management" json:"management"`
+	Telegram            TelegramConfig           `yaml:"telegram" json:"telegram"`
 }
 
 // ManagementConfig configures the optional M08 loopback-only single-subject portal grant listener
@@ -80,39 +81,44 @@ type HealthCheckConfig struct {
 
 // ServeBackendConfig defines one admin-managed forward Miaospeed backend for `koigo serve`.
 type ServeBackendConfig struct {
-	ID                   string   `yaml:"id" json:"id"`
-	Name                 string   `yaml:"name" json:"name"`
-	Enabled              *bool    `yaml:"enabled" json:"enabled"`
-	AllowedModes         []string `yaml:"allowed_modes" json:"allowed_modes"`
-	APIVersion           *int     `yaml:"api_version" json:"api_version"`
-	Invoker              string   `yaml:"invoker" json:"invoker"`
-	Address              string   `yaml:"address" json:"address"`
-	Path                 string   `yaml:"path" json:"path"`
-	TLS                  *bool    `yaml:"tls" json:"tls"`
-	ServerName           string   `yaml:"server_name" json:"server_name"`
-	CACertPath           string   `yaml:"ca_cert_path" json:"ca_cert_path"`
-	ClientCertPath       string   `yaml:"client_cert_path" json:"client_cert_path"`
-	ClientKeyPath        string   `yaml:"client_key_path" json:"client_key_path"`
-	InsecureSkipVerify   bool     `yaml:"insecure_skip_verify" json:"insecure_skip_verify"`
-	HTTPProxy            string   `yaml:"http_proxy" json:"http_proxy"`
-	HTTPProxyEnv         string   `yaml:"http_proxy_env" json:"http_proxy_env"`
-	Token                string   `yaml:"token" json:"token"`
-	TokenEnv             string   `yaml:"token_env" json:"token_env"`
-	BuildToken           string   `yaml:"build_token" json:"build_token"`
-	BuildTokenEnv        string   `yaml:"build_token_env" json:"build_token_env"`
-	OmitV1ApiVersionWire bool     `yaml:"omit_v1_api_version_on_wire" json:"omit_v1_api_version_on_wire"`
-	MaxConcurrency       int      `yaml:"max_concurrency" json:"max_concurrency"`
-	PingAddress          string   `yaml:"ping_address" json:"ping_address"`
-	PingAverageOver      int64    `yaml:"ping_average_over" json:"ping_average_over"`
-	DownloadURL          string   `yaml:"download_url" json:"download_url"`
-	MaxDownloadDurationS int64    `yaml:"max_download_duration_s" json:"max_download_duration_s"`
-	MaxDownloadThreads   uint     `yaml:"max_download_threads" json:"max_download_threads"`
-	TaskRetry            uint     `yaml:"task_retry" json:"task_retry"`
-	TaskTimeoutMs        uint     `yaml:"task_timeout_ms" json:"task_timeout_ms"`
-	DialTimeout          string   `yaml:"dial_timeout" json:"dial_timeout"`
-	WriteTimeout         string   `yaml:"write_timeout" json:"write_timeout"`
-	IdleTimeout          string   `yaml:"idle_timeout" json:"idle_timeout"`
-	TotalTimeout         string   `yaml:"total_timeout" json:"total_timeout"`
+	ID                   string    `yaml:"id" json:"id"`
+	Name                 string    `yaml:"name" json:"name"`
+	Enabled              *bool     `yaml:"enabled" json:"enabled"`
+	AllowedModes         []string  `yaml:"allowed_modes" json:"allowed_modes"`
+	APIVersion           *int      `yaml:"api_version" json:"api_version"`
+	Invoker              string    `yaml:"invoker" json:"invoker"`
+	Address              string    `yaml:"address" json:"address"`
+	Path                 string    `yaml:"path" json:"path"`
+	TLS                  *bool     `yaml:"tls" json:"tls"`
+	ServerName           string    `yaml:"server_name" json:"server_name"`
+	CACertPath           string    `yaml:"ca_cert_path" json:"ca_cert_path"`
+	ClientCertPath       string    `yaml:"client_cert_path" json:"client_cert_path"`
+	ClientKeyPath        string    `yaml:"client_key_path" json:"client_key_path"`
+	InsecureSkipVerify   bool      `yaml:"insecure_skip_verify" json:"insecure_skip_verify"`
+	HTTPProxy            string    `yaml:"http_proxy" json:"http_proxy"`
+	HTTPProxyEnv         string    `yaml:"http_proxy_env" json:"http_proxy_env"`
+	Token                string    `yaml:"token" json:"token"`
+	TokenEnv             string    `yaml:"token_env" json:"token_env"`
+	BuildToken           string    `yaml:"build_token" json:"build_token"`
+	BuildTokenEnv        string    `yaml:"build_token_env" json:"build_token_env"`
+	OmitV1ApiVersionWire bool      `yaml:"omit_v1_api_version_on_wire" json:"omit_v1_api_version_on_wire"`
+	MaxConcurrency       int       `yaml:"max_concurrency" json:"max_concurrency"`
+	PingAddress          string    `yaml:"ping_address" json:"ping_address"`
+	PingAverageOver      int64     `yaml:"ping_average_over" json:"ping_average_over"`
+	DownloadURL          string    `yaml:"download_url" json:"download_url"`
+	MaxDownloadDurationS int64     `yaml:"max_download_duration_s" json:"max_download_duration_s"`
+	MaxDownloadThreads   uint      `yaml:"max_download_threads" json:"max_download_threads"`
+	TaskRetry            uint      `yaml:"task_retry" json:"task_retry"`
+	TaskTimeoutMs        uint      `yaml:"task_timeout_ms" json:"task_timeout_ms"`
+	DialTimeout          string    `yaml:"dial_timeout" json:"dial_timeout"`
+	WriteTimeout         string    `yaml:"write_timeout" json:"write_timeout"`
+	IdleTimeout          string    `yaml:"idle_timeout" json:"idle_timeout"`
+	TotalTimeout         string    `yaml:"total_timeout" json:"total_timeout"`
+	SupportsUDP          *bool     `yaml:"supports_udp" json:"supports_udp"`
+	FixedDownloadURL     *bool     `yaml:"fixed_download_url" json:"fixed_download_url"`
+	DNSServers           *[]string `yaml:"dns_servers" json:"dns_servers"`
+	STUNURL              string    `yaml:"stun_url" json:"stun_url"`
+	Hidden               bool      `yaml:"hidden" json:"hidden"`
 }
 
 // SubscriptionImportConfig configures optional P1 T07 restricted HTTPS subscription importing (disabled by default).
@@ -167,10 +173,12 @@ type ResolvedServeConfig struct {
 	HealthSuccThresh    int
 	Principals          []access.PrincipalConfig
 	Backends            []scheduler.BackendSpec
+	BackendCapabilities map[string]ResolvedBackendCapability
 	SubscriptionImport  SubscriptionImportConfig
 	SubStore            SubStoreConfig
 	SubStoreAuthToken   string
 	Management          ResolvedManagementConfig
+	Telegram            ResolvedTelegramConfig
 }
 
 // LoadServeFile loads and validates a `koigo serve` YAML/JSON config file.
@@ -253,7 +261,22 @@ func ParseServeConfig(data []byte, baseDir string) (*ResolvedServeConfig, error)
 	}
 
 	backends := make([]scheduler.BackendSpec, 0, len(fc.Backends))
+	backendCaps := make(map[string]ResolvedBackendCapability, len(fc.Backends))
 	for i, b := range fc.Backends {
+		backendID := strings.TrimSpace(b.ID)
+		if backendID == "" {
+			return nil, fmt.Errorf("serve config: backends[%d].id is required", i)
+		}
+		if _, dup := backendCaps[backendID]; dup {
+			return nil, fmt.Errorf("serve config: duplicate backend id %q", backendID)
+		}
+
+		capMeta, err := resolveBackendCapability(i, backendID, b)
+		if err != nil {
+			return nil, err
+		}
+		backendCaps[backendID] = capMeta
+
 		token, err := resolveConfigSecret(fmt.Sprintf("backends[%d].token_env", i), b.Token, b.TokenEnv)
 		if err != nil {
 			return nil, err
@@ -302,8 +325,14 @@ func ParseServeConfig(data []byte, baseDir string) (*ResolvedServeConfig, error)
 			return nil, fmt.Errorf("backends[%d].total_timeout: %w", i, err)
 		}
 
+		var specDNS []string
+		if capMeta.HasExplicitDNS {
+			specDNS = make([]string, len(capMeta.DNSServers))
+			copy(specDNS, capMeta.DNSServers)
+		}
+
 		backends = append(backends, scheduler.BackendSpec{
-			ID:           b.ID,
+			ID:           backendID,
 			Name:         b.Name,
 			AdminEnabled: enabled,
 			AllowedModes: b.AllowedModes,
@@ -332,7 +361,12 @@ func ParseServeConfig(data []byte, baseDir string) (*ResolvedServeConfig, error)
 			MaxConcurrency:       b.MaxConcurrency,
 			PingAddress:          b.PingAddress,
 			PingAverageOver:      uint16(b.PingAverageOver),
+			STUNURL:              capMeta.STUNURL,
 			DownloadURL:          b.DownloadURL,
+			HasFixedDownloadURL:  capMeta.FixedDownloadURL,
+			DNSServers:           specDNS,
+			HasExplicitDNS:       capMeta.HasExplicitDNS,
+			SupportsUDP:          capMeta.SupportsUDP,
 			MaxDownloadDurationS: b.MaxDownloadDurationS,
 			MaxDownloadThreads:   b.MaxDownloadThreads,
 			TaskRetry:            b.TaskRetry,
@@ -359,6 +393,21 @@ func ParseServeConfig(data []byte, baseDir string) (*ResolvedServeConfig, error)
 		return nil, err
 	}
 
+	resolvedTelegram, err := resolveTelegramConfig(
+		fc.Telegram,
+		baseDir,
+		dbPath,
+		hmacEnv,
+		hmacSecret,
+		fc.Principals,
+		fc.Management,
+		resolvedMgmt,
+		backendCaps,
+	)
+	if err != nil {
+		return nil, err
+	}
+
 	return &ResolvedServeConfig{
 		BaseDir:             baseDir,
 		Listen:              listen,
@@ -376,10 +425,12 @@ func ParseServeConfig(data []byte, baseDir string) (*ResolvedServeConfig, error)
 		HealthSuccThresh:    healthSucc,
 		Principals:          fc.Principals,
 		Backends:            backends,
+		BackendCapabilities: backendCaps,
 		SubscriptionImport:  subCfg,
 		SubStore:            ssCfg,
 		SubStoreAuthToken:   ssToken,
 		Management:          resolvedMgmt,
+		Telegram:            resolvedTelegram,
 	}, nil
 }
 

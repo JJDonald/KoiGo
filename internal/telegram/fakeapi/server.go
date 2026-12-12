@@ -1,0 +1,1036 @@
+package fakeapi
+
+import (
+	"bytes"
+	"context"
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/JJDonald/KoiGo/internal/telegram"
+)
+
+// ServerOptions configures a loopback fake Telegram Bot API server for tests and demos.
+type ServerOptions struct {
+	ExpectedToken         string
+	Me                    telegram.User
+	Webhook               telegram.WebhookInfo
+	BlockWhenEmpty        bool
+	AutoDetectNotModified bool
+}
+
+// Fault injects an error, malformed response, or dropped TCP connection on a Bot API method.
+type Fault struct {
+	HTTPStatus   int
+	OK           bool
+	ErrorCode    int
+	Description  string
+	Parameters   *telegram.ResponseParameters
+	RawBody      string
+	DropResponse bool
+}
+
+// FaultConflict returns a 409 polling conflict fault.
+func FaultConflict(desc string) Fault {
+	if desc == "" {
+		desc = "Conflict: terminated by other getUpdates request; make sure that only one bot instance is running"
+	}
+	return Fault{
+		HTTPStatus:  http.StatusConflict,
+		ErrorCode:   http.StatusConflict,
+		Description: desc,
+	}
+}
+
+// FaultRateLimit returns a 429 rate-limit fault with Telegram parameters.retry_after.
+func FaultRateLimit(retryAfterSec int) Fault {
+	if retryAfterSec <= 0 {
+		retryAfterSec = 1
+	}
+	return Fault{
+		HTTPStatus:  http.StatusTooManyRequests,
+		ErrorCode:   http.StatusTooManyRequests,
+		Description: fmt.Sprintf("Too Many Requests: retry after %d", retryAfterSec),
+		Parameters:  &telegram.ResponseParameters{RetryAfter: retryAfterSec},
+	}
+}
+
+// FaultMessageNotModified returns Telegram's 400 "message is not modified" fault.
+func FaultMessageNotModified() Fault {
+	return Fault{
+		HTTPStatus:  http.StatusBadRequest,
+		ErrorCode:   http.StatusBadRequest,
+		Description: "Bad Request: message is not modified: specified new message content and reply markup are exactly the same",
+	}
+}
+
+// FaultForbidden returns a 403 forbidden fault.
+func FaultForbidden(desc string) Fault {
+	if desc == "" {
+		desc = "Forbidden: bot was blocked by the user"
+	}
+	return Fault{
+		HTTPStatus:  http.StatusForbidden,
+		ErrorCode:   http.StatusForbidden,
+		Description: desc,
+	}
+}
+
+// FaultOKFalse200 returns an HTTP 200 response carrying ok=false to verify strict envelope checks.
+func FaultOKFalse200(code int, desc string) Fault {
+	if code == 0 {
+		code = http.StatusBadRequest
+	}
+	if desc == "" {
+		desc = "Bad Request: ok=false inside HTTP 200"
+	}
+	return Fault{
+		HTTPStatus:  http.StatusOK,
+		OK:          false,
+		ErrorCode:   code,
+		Description: desc,
+	}
+}
+
+// FaultBadGateway returns a non-JSON 502 Bad Gateway response.
+func FaultBadGateway() Fault {
+	return Fault{
+		HTTPStatus: http.StatusBadGateway,
+		RawBody:    "<html><body>502 Bad Gateway</body></html>",
+	}
+}
+
+// FaultDropConnection drops the underlying TCP connection without sending a response.
+func FaultDropConnection() Fault {
+	return Fault{
+		DropResponse: true,
+	}
+}
+
+// GetUpdatesResponse configures one queued response for getUpdates.
+type GetUpdatesResponse struct {
+	Updates       []telegram.Update
+	Delay         time.Duration
+	BlockUntilCtx bool
+	Fault         *Fault
+}
+
+// CallRecord captures one audited Bot API request without storing any bot token.
+type CallRecord struct {
+	Timestamp  time.Time
+	Method     string
+	HTTPStatus int
+	Payload    json.RawMessage
+}
+
+// RecordedSendMessage captures one audited sendMessage call.
+type RecordedSendMessage struct {
+	Timestamp time.Time
+	Params    telegram.SendMessageParams
+	MessageID int64
+}
+
+// RecordedEditMessage captures one audited editMessageText call.
+type RecordedEditMessage struct {
+	Timestamp time.Time
+	Params    telegram.EditMessageTextParams
+}
+
+// RecordedAnswerCallback captures one audited answerCallbackQuery call.
+type RecordedAnswerCallback struct {
+	Timestamp time.Time
+	Params    telegram.AnswerCallbackQueryParams
+}
+
+// AuditSnapshot is a race-free copy of the server's call counters and recorded payloads.
+type AuditSnapshot struct {
+	GetMeCalls           int
+	GetWebhookInfoCalls  int
+	GetUpdatesCalls      int
+	SendMessageCalls     int
+	EditMessageTextCalls int
+	AnswerCallbackCalls  int
+	ForbiddenCalls       int
+	UnauthorizedCalls    int
+	NegativeOffsetCalls  int
+	MaxCallbackDataBytes int
+
+	ForbiddenMethods   []string
+	GetUpdatesPayloads []telegram.GetUpdatesParams
+	SentMessages       []RecordedSendMessage
+	EditedMessages     []RecordedEditMessage
+	AnsweredCallbacks  []RecordedAnswerCallback
+	Calls              []CallRecord
+}
+
+type messageKey struct {
+	chatID    int64
+	messageID int64
+}
+
+type storedMessage struct {
+	msg        telegram.Message
+	markupJSON string
+}
+
+// Server is a reusable local loopback (127.0.0.1:0) fake Telegram Bot API server.
+type Server struct {
+	expectedToken string
+	listener      net.Listener
+	httpSrv       *http.Server
+	url           string
+
+	closeOnce sync.Once
+	closed    chan struct{}
+	wg        sync.WaitGroup
+
+	mu                    sync.Mutex
+	closing               bool
+	me                    telegram.User
+	webhook               telegram.WebhookInfo
+	blockWhenEmpty        bool
+	autoDetectNotModified bool
+
+	getMeFaults       []Fault
+	getWebhookFaults  []Fault
+	getUpdatesQueue   []GetUpdatesResponse
+	sendMessageFaults []Fault
+	editMessageFaults []Fault
+	answerFaults      []Fault
+
+	queueNotify chan struct{}
+	auditNotify chan struct{}
+
+	nextMessageID int64
+	messages      map[messageKey]storedMessage
+
+	audit AuditSnapshot
+}
+
+// NewServer starts a local loopback fake Telegram Bot API server on 127.0.0.1:0.
+func NewServer(opts ServerOptions) (*Server, error) {
+	token := strings.TrimSpace(opts.ExpectedToken)
+	if token == "" {
+		return nil, errors.New("fakeapi: ExpectedToken is required")
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return nil, fmt.Errorf("fakeapi: listen 127.0.0.1:0: %w", err)
+	}
+
+	s := &Server{
+		expectedToken:         token,
+		listener:              ln,
+		url:                   "http://" + ln.Addr().String(),
+		closed:                make(chan struct{}),
+		me:                    opts.Me,
+		webhook:               opts.Webhook,
+		blockWhenEmpty:        opts.BlockWhenEmpty,
+		autoDetectNotModified: opts.AutoDetectNotModified,
+		queueNotify:           make(chan struct{}),
+		auditNotify:           make(chan struct{}),
+		nextMessageID:         1000,
+		messages:              make(map[messageKey]storedMessage),
+	}
+
+	s.httpSrv = &http.Server{
+		Handler: s,
+	}
+
+	go func() {
+		_ = s.httpSrv.Serve(ln)
+	}()
+
+	return s, nil
+}
+
+// URL returns the loopback base URL (http://127.0.0.1:<port>) for DI into telegram.ClientOptions.BaseURL.
+func (s *Server) URL() string {
+	return s.url
+}
+
+// Close shuts down the fake API server and immediately releases any blocked long-poll requests.
+func (s *Server) Close() error {
+	var err error
+	s.closeOnce.Do(func() {
+		s.mu.Lock()
+		s.closing = true
+		close(s.closed)
+		s.mu.Unlock()
+		err = s.httpSrv.Close()
+		s.wg.Wait()
+	})
+	return err
+}
+
+// SetMe updates the User returned by getMe.
+func (s *Server) SetMe(me telegram.User) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.me = me
+}
+
+// SetWebhook updates the WebhookInfo returned by getWebhookInfo.
+func (s *Server) SetWebhook(info telegram.WebhookInfo) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.webhook = info
+}
+
+// SetBlockWhenEmpty toggles whether getUpdates blocks when the queue is empty until
+// a response is enqueued, the poll timeout elapses, or the request context is cancelled.
+func (s *Server) SetBlockWhenEmpty(block bool) {
+	s.mu.Lock()
+	s.blockWhenEmpty = block
+	s.broadcastQueueLocked()
+	s.mu.Unlock()
+}
+
+// EnqueueGetMeFault queues a one-shot fault for the next getMe call.
+func (s *Server) EnqueueGetMeFault(f Fault) {
+	s.mu.Lock()
+	s.getMeFaults = append(s.getMeFaults, cloneFault(f))
+	s.mu.Unlock()
+}
+
+// EnqueueGetWebhookInfoFault queues a one-shot fault for the next getWebhookInfo call.
+func (s *Server) EnqueueGetWebhookInfoFault(f Fault) {
+	s.mu.Lock()
+	s.getWebhookFaults = append(s.getWebhookFaults, cloneFault(f))
+	s.mu.Unlock()
+}
+
+// EnqueueUpdates appends one batch of updates to the getUpdates FIFO queue.
+func (s *Server) EnqueueUpdates(updates ...telegram.Update) {
+	s.EnqueueGetUpdatesResponse(GetUpdatesResponse{
+		Updates: updates,
+	})
+}
+
+// EnqueueGetUpdatesFault appends one fault response to the getUpdates FIFO queue.
+func (s *Server) EnqueueGetUpdatesFault(f Fault) {
+	cp := cloneFault(f)
+	s.EnqueueGetUpdatesResponse(GetUpdatesResponse{
+		Fault: &cp,
+	})
+}
+
+// EnqueueGetUpdatesResponse appends a custom response (batch, empty batch, delay, block, or fault)
+// to the getUpdates FIFO queue and wakes any waiting long-poll request.
+func (s *Server) EnqueueGetUpdatesResponse(resp GetUpdatesResponse) {
+	cloned := GetUpdatesResponse{
+		Updates:       append([]telegram.Update(nil), resp.Updates...),
+		Delay:         resp.Delay,
+		BlockUntilCtx: resp.BlockUntilCtx,
+	}
+	if resp.Fault != nil {
+		cp := cloneFault(*resp.Fault)
+		cloned.Fault = &cp
+	}
+
+	s.mu.Lock()
+	s.getUpdatesQueue = append(s.getUpdatesQueue, cloned)
+	s.broadcastQueueLocked()
+	s.mu.Unlock()
+}
+
+// EnqueueSendMessageFault queues a one-shot fault for the next sendMessage call.
+func (s *Server) EnqueueSendMessageFault(f Fault) {
+	s.mu.Lock()
+	s.sendMessageFaults = append(s.sendMessageFaults, cloneFault(f))
+	s.mu.Unlock()
+}
+
+// EnqueueEditMessageTextFault queues a one-shot fault for the next editMessageText call.
+func (s *Server) EnqueueEditMessageTextFault(f Fault) {
+	s.mu.Lock()
+	s.editMessageFaults = append(s.editMessageFaults, cloneFault(f))
+	s.mu.Unlock()
+}
+
+// EnqueueAnswerCallbackFault queues a one-shot fault for the next answerCallbackQuery call.
+func (s *Server) EnqueueAnswerCallbackFault(f Fault) {
+	s.mu.Lock()
+	s.answerFaults = append(s.answerFaults, cloneFault(f))
+	s.mu.Unlock()
+}
+
+// Audit returns a thread-safe deep copy of all counters and recorded payloads.
+func (s *Server) Audit() AuditSnapshot {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.snapshotLocked()
+}
+
+// WaitForAudit blocks until pred(s.Audit()) returns true or ctx is cancelled.
+func (s *Server) WaitForAudit(ctx context.Context, pred func(AuditSnapshot) bool) (AuditSnapshot, error) {
+	for {
+		s.mu.Lock()
+		snap := s.snapshotLocked()
+		ch := s.auditNotify
+		s.mu.Unlock()
+		if pred(snap) {
+			return snap, nil
+		}
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return snap, ctx.Err()
+		case <-s.closed:
+			return snap, errors.New("fakeapi: server closed")
+		}
+	}
+}
+
+func (s *Server) broadcastQueueLocked() {
+	close(s.queueNotify)
+	s.queueNotify = make(chan struct{})
+}
+
+func (s *Server) broadcastAuditLocked() {
+	close(s.auditNotify)
+	s.auditNotify = make(chan struct{})
+}
+
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	if s.closing {
+		s.mu.Unlock()
+		return
+	}
+	s.wg.Add(1)
+	s.mu.Unlock()
+	defer s.wg.Done()
+
+	now := time.Now().UTC()
+
+	// Expect /bot<ExpectedToken>/<method>
+	path := r.URL.Path
+	if !strings.HasPrefix(path, "/bot") {
+		writeEnvelope(w, http.StatusNotFound, false, nil, http.StatusNotFound, "Not Found", nil)
+		return
+	}
+	rest := path[len("/bot"):]
+	slashIdx := strings.IndexByte(rest, '/')
+	if slashIdx <= 0 || slashIdx == len(rest)-1 {
+		writeEnvelope(w, http.StatusNotFound, false, nil, http.StatusNotFound, "Not Found", nil)
+		return
+	}
+	gotToken := rest[:slashIdx]
+	method := rest[slashIdx+1:]
+
+	if subtle.ConstantTimeCompare([]byte(gotToken), []byte(s.expectedToken)) != 1 {
+		s.mu.Lock()
+		s.audit.UnauthorizedCalls++
+		s.audit.Calls = append(s.audit.Calls, CallRecord{
+			Timestamp:  now,
+			Method:     method,
+			HTTPStatus: http.StatusUnauthorized,
+		})
+		s.broadcastAuditLocked()
+		s.mu.Unlock()
+		writeEnvelope(w, http.StatusUnauthorized, false, nil, http.StatusUnauthorized, "Unauthorized", nil)
+		return
+	}
+
+	rawBody, _ := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+	trimmedBody := bytes.TrimSpace(rawBody)
+
+	switch method {
+	case "getMe":
+		s.handleGetMe(w, now, trimmedBody)
+	case "getWebhookInfo":
+		s.handleGetWebhookInfo(w, now, trimmedBody)
+	case "getUpdates":
+		s.handleGetUpdates(w, r, now, trimmedBody)
+	case "sendMessage":
+		s.handleSendMessage(w, now, trimmedBody)
+	case "editMessageText":
+		s.handleEditMessageText(w, now, trimmedBody)
+	case "answerCallbackQuery":
+		s.handleAnswerCallbackQuery(w, now, trimmedBody)
+	default:
+		// Track all forbidden methods (deleteWebhook, setWebhook, setMyCommands,
+		// getFile, sendPhoto, sendDocument, sendInvoice, or any other non-M12 method).
+		s.mu.Lock()
+		s.audit.ForbiddenCalls++
+		s.audit.ForbiddenMethods = append(s.audit.ForbiddenMethods, method)
+		s.audit.Calls = append(s.audit.Calls, CallRecord{
+			Timestamp:  now,
+			Method:     method,
+			HTTPStatus: http.StatusForbidden,
+			Payload:    cloneBytes(trimmedBody),
+		})
+		s.broadcastAuditLocked()
+		s.mu.Unlock()
+		writeEnvelope(w, http.StatusForbidden, false, nil, http.StatusForbidden,
+			fmt.Sprintf("Forbidden: method %q is not allowed in M12", method), nil)
+	}
+}
+
+func (s *Server) handleGetMe(w http.ResponseWriter, now time.Time, rawBody []byte) {
+	s.mu.Lock()
+	s.audit.GetMeCalls++
+	var fault *Fault
+	if len(s.getMeFaults) > 0 {
+		f := s.getMeFaults[0]
+		s.getMeFaults = s.getMeFaults[1:]
+		fault = &f
+	}
+	me := s.me
+	status := http.StatusOK
+	if fault != nil {
+		status = faultStatus(*fault)
+	}
+	s.audit.Calls = append(s.audit.Calls, CallRecord{
+		Timestamp:  now,
+		Method:     "getMe",
+		HTTPStatus: status,
+		Payload:    cloneBytes(rawBody),
+	})
+	s.broadcastAuditLocked()
+	s.mu.Unlock()
+
+	if fault != nil {
+		writeFault(w, *fault)
+		return
+	}
+	writeEnvelope(w, http.StatusOK, true, me, 0, "", nil)
+}
+
+func (s *Server) handleGetWebhookInfo(w http.ResponseWriter, now time.Time, rawBody []byte) {
+	s.mu.Lock()
+	s.audit.GetWebhookInfoCalls++
+	var fault *Fault
+	if len(s.getWebhookFaults) > 0 {
+		f := s.getWebhookFaults[0]
+		s.getWebhookFaults = s.getWebhookFaults[1:]
+		fault = &f
+	}
+	wh := s.webhook
+	wh.AllowedUpdates = append([]string(nil), s.webhook.AllowedUpdates...)
+	status := http.StatusOK
+	if fault != nil {
+		status = faultStatus(*fault)
+	}
+	s.audit.Calls = append(s.audit.Calls, CallRecord{
+		Timestamp:  now,
+		Method:     "getWebhookInfo",
+		HTTPStatus: status,
+		Payload:    cloneBytes(rawBody),
+	})
+	s.broadcastAuditLocked()
+	s.mu.Unlock()
+
+	if fault != nil {
+		writeFault(w, *fault)
+		return
+	}
+	writeEnvelope(w, http.StatusOK, true, wh, 0, "", nil)
+}
+
+func (s *Server) handleGetUpdates(w http.ResponseWriter, r *http.Request, now time.Time, rawBody []byte) {
+	var params telegram.GetUpdatesParams
+	if len(rawBody) > 0 {
+		if err := telegram.DecodeJSONLossless(rawBody, &params); err != nil {
+			writeEnvelope(w, http.StatusBadRequest, false, nil, http.StatusBadRequest, "Bad Request: invalid getUpdates JSON", nil)
+			return
+		}
+	}
+
+	s.mu.Lock()
+	s.audit.GetUpdatesCalls++
+	paramsCopy := params
+	paramsCopy.AllowedUpdates = append([]string(nil), params.AllowedUpdates...)
+	s.audit.GetUpdatesPayloads = append(s.audit.GetUpdatesPayloads, paramsCopy)
+	if params.Offset < 0 {
+		s.audit.NegativeOffsetCalls++
+		s.audit.Calls = append(s.audit.Calls, CallRecord{
+			Timestamp:  now,
+			Method:     "getUpdates",
+			HTTPStatus: http.StatusBadRequest,
+			Payload:    cloneBytes(rawBody),
+		})
+		s.broadcastAuditLocked()
+		s.mu.Unlock()
+		writeEnvelope(w, http.StatusBadRequest, false, nil, http.StatusBadRequest, "Bad Request: negative offset is forbidden", nil)
+		return
+	}
+	s.broadcastAuditLocked()
+	s.mu.Unlock()
+
+	resp, cancelled := s.dequeueGetUpdates(r.Context(), params.Timeout)
+	if cancelled {
+		return
+	}
+
+	if resp.BlockUntilCtx {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-s.closed:
+			return
+		}
+	}
+
+	if resp.Delay > 0 {
+		timer := time.NewTimer(resp.Delay)
+		select {
+		case <-timer.C:
+		case <-r.Context().Done():
+			timer.Stop()
+			return
+		case <-s.closed:
+			timer.Stop()
+			return
+		}
+	}
+
+	status := http.StatusOK
+	if resp.Fault != nil {
+		status = faultStatus(*resp.Fault)
+	}
+
+	s.mu.Lock()
+	s.audit.Calls = append(s.audit.Calls, CallRecord{
+		Timestamp:  now,
+		Method:     "getUpdates",
+		HTTPStatus: status,
+		Payload:    cloneBytes(rawBody),
+	})
+	s.broadcastAuditLocked()
+	s.mu.Unlock()
+
+	if resp.Fault != nil {
+		writeFault(w, *resp.Fault)
+		return
+	}
+
+	updates := resp.Updates
+	if updates == nil {
+		updates = []telegram.Update{}
+	}
+	writeEnvelope(w, http.StatusOK, true, updates, 0, "", nil)
+}
+
+func (s *Server) dequeueGetUpdates(ctx context.Context, pollTimeoutSec int) (GetUpdatesResponse, bool) {
+	var deadlineCh <-chan time.Time
+	var timer *time.Timer
+	if pollTimeoutSec > 0 {
+		timer = time.NewTimer(time.Duration(pollTimeoutSec) * time.Second)
+		deadlineCh = timer.C
+		defer timer.Stop()
+	}
+
+	for {
+		s.mu.Lock()
+		if len(s.getUpdatesQueue) > 0 {
+			resp := s.getUpdatesQueue[0]
+			s.getUpdatesQueue = s.getUpdatesQueue[1:]
+			s.mu.Unlock()
+			return resp, false
+		}
+		if !s.blockWhenEmpty {
+			s.mu.Unlock()
+			return GetUpdatesResponse{Updates: []telegram.Update{}}, false
+		}
+		notify := s.queueNotify
+		s.mu.Unlock()
+
+		select {
+		case <-notify:
+		case <-deadlineCh:
+			return GetUpdatesResponse{Updates: []telegram.Update{}}, false
+		case <-ctx.Done():
+			return GetUpdatesResponse{}, true
+		case <-s.closed:
+			return GetUpdatesResponse{}, true
+		}
+	}
+}
+
+func (s *Server) handleSendMessage(w http.ResponseWriter, now time.Time, rawBody []byte) {
+	var params telegram.SendMessageParams
+	if err := telegram.DecodeJSONLossless(rawBody, &params); err != nil {
+		writeEnvelope(w, http.StatusBadRequest, false, nil, http.StatusBadRequest, "Bad Request: invalid sendMessage JSON", nil)
+		return
+	}
+
+	s.mu.Lock()
+	s.audit.SendMessageCalls++
+	recordCallbackDataMax(&s.audit.MaxCallbackDataBytes, params.ReplyMarkup)
+	var fault *Fault
+	if len(s.sendMessageFaults) > 0 {
+		f := s.sendMessageFaults[0]
+		s.sendMessageFaults = s.sendMessageFaults[1:]
+		fault = &f
+	}
+
+	s.nextMessageID++
+	msgID := s.nextMessageID
+	meCopy := s.me
+	msg := telegram.Message{
+		MessageID:       msgID,
+		MessageThreadID: params.MessageThreadID,
+		From:            &meCopy,
+		Date:            now.Unix(),
+		Chat:            telegram.Chat{ID: params.ChatID},
+		IsTopicMessage:  params.MessageThreadID > 0,
+		Text:            params.Text,
+		ReplyMarkup:     cloneMarkup(params.ReplyMarkup),
+		ProtectContent:  params.ProtectContent,
+	}
+
+	status := http.StatusOK
+	if fault != nil {
+		status = faultStatus(*fault)
+	} else {
+		s.messages[messageKey{chatID: params.ChatID, messageID: msgID}] = storedMessage{
+			msg:        msg,
+			markupJSON: marshalMarkupStable(params.ReplyMarkup),
+		}
+	}
+
+	s.audit.SentMessages = append(s.audit.SentMessages, RecordedSendMessage{
+		Timestamp: now,
+		Params:    cloneSendMessageParams(params),
+		MessageID: msgID,
+	})
+	s.audit.Calls = append(s.audit.Calls, CallRecord{
+		Timestamp:  now,
+		Method:     "sendMessage",
+		HTTPStatus: status,
+		Payload:    cloneBytes(rawBody),
+	})
+	s.broadcastAuditLocked()
+	s.mu.Unlock()
+
+	if fault != nil {
+		writeFault(w, *fault)
+		return
+	}
+	writeEnvelope(w, http.StatusOK, true, msg, 0, "", nil)
+}
+
+func (s *Server) handleEditMessageText(w http.ResponseWriter, now time.Time, rawBody []byte) {
+	var params telegram.EditMessageTextParams
+	if err := telegram.DecodeJSONLossless(rawBody, &params); err != nil {
+		writeEnvelope(w, http.StatusBadRequest, false, nil, http.StatusBadRequest, "Bad Request: invalid editMessageText JSON", nil)
+		return
+	}
+
+	s.mu.Lock()
+	s.audit.EditMessageTextCalls++
+	recordCallbackDataMax(&s.audit.MaxCallbackDataBytes, params.ReplyMarkup)
+	var fault *Fault
+	if len(s.editMessageFaults) > 0 {
+		f := s.editMessageFaults[0]
+		s.editMessageFaults = s.editMessageFaults[1:]
+		fault = &f
+	}
+
+	key := messageKey{chatID: params.ChatID, messageID: params.MessageID}
+	newMarkupJSON := marshalMarkupStable(params.ReplyMarkup)
+	if fault == nil && s.autoDetectNotModified {
+		if existing, ok := s.messages[key]; ok {
+			if existing.msg.Text == params.Text && existing.markupJSON == newMarkupJSON {
+				f := FaultMessageNotModified()
+				fault = &f
+			}
+		}
+	}
+
+	meCopy := s.me
+	var msg telegram.Message
+	if existing, ok := s.messages[key]; ok {
+		msg = existing.msg
+		msg.Text = params.Text
+		msg.EditDate = now.Unix()
+		msg.ReplyMarkup = cloneMarkup(params.ReplyMarkup)
+	} else {
+		msg = telegram.Message{
+			MessageID:   params.MessageID,
+			From:        &meCopy,
+			Date:        now.Unix(),
+			EditDate:    now.Unix(),
+			Chat:        telegram.Chat{ID: params.ChatID},
+			Text:        params.Text,
+			ReplyMarkup: cloneMarkup(params.ReplyMarkup),
+		}
+	}
+
+	status := http.StatusOK
+	if fault != nil {
+		status = faultStatus(*fault)
+	} else {
+		s.messages[key] = storedMessage{
+			msg:        msg,
+			markupJSON: newMarkupJSON,
+		}
+	}
+
+	s.audit.EditedMessages = append(s.audit.EditedMessages, RecordedEditMessage{
+		Timestamp: now,
+		Params:    cloneEditMessageParams(params),
+	})
+	s.audit.Calls = append(s.audit.Calls, CallRecord{
+		Timestamp:  now,
+		Method:     "editMessageText",
+		HTTPStatus: status,
+		Payload:    cloneBytes(rawBody),
+	})
+	s.broadcastAuditLocked()
+	s.mu.Unlock()
+
+	if fault != nil {
+		writeFault(w, *fault)
+		return
+	}
+	writeEnvelope(w, http.StatusOK, true, msg, 0, "", nil)
+}
+
+func (s *Server) handleAnswerCallbackQuery(w http.ResponseWriter, now time.Time, rawBody []byte) {
+	var params telegram.AnswerCallbackQueryParams
+	if err := telegram.DecodeJSONLossless(rawBody, &params); err != nil {
+		writeEnvelope(w, http.StatusBadRequest, false, nil, http.StatusBadRequest, "Bad Request: invalid answerCallbackQuery JSON", nil)
+		return
+	}
+
+	s.mu.Lock()
+	s.audit.AnswerCallbackCalls++
+	var fault *Fault
+	if len(s.answerFaults) > 0 {
+		f := s.answerFaults[0]
+		s.answerFaults = s.answerFaults[1:]
+		fault = &f
+	}
+
+	status := http.StatusOK
+	if fault != nil {
+		status = faultStatus(*fault)
+	}
+
+	s.audit.AnsweredCallbacks = append(s.audit.AnsweredCallbacks, RecordedAnswerCallback{
+		Timestamp: now,
+		Params:    params,
+	})
+	s.audit.Calls = append(s.audit.Calls, CallRecord{
+		Timestamp:  now,
+		Method:     "answerCallbackQuery",
+		HTTPStatus: status,
+		Payload:    cloneBytes(rawBody),
+	})
+	s.broadcastAuditLocked()
+	s.mu.Unlock()
+
+	if fault != nil {
+		writeFault(w, *fault)
+		return
+	}
+	writeEnvelope(w, http.StatusOK, true, true, 0, "", nil)
+}
+
+func faultStatus(f Fault) int {
+	if f.DropResponse {
+		return 0
+	}
+	if f.HTTPStatus != 0 {
+		return f.HTTPStatus
+	}
+	if f.ErrorCode != 0 {
+		return f.ErrorCode
+	}
+	return http.StatusInternalServerError
+}
+
+func writeFault(w http.ResponseWriter, f Fault) {
+	if f.DropResponse {
+		if hj, ok := w.(http.Hijacker); ok {
+			if conn, _, err := hj.Hijack(); err == nil {
+				_ = conn.Close()
+				return
+			}
+		}
+		panic(http.ErrAbortHandler)
+	}
+	status := faultStatus(f)
+	if f.RawBody != "" {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(status)
+		_, _ = io.WriteString(w, f.RawBody)
+		return
+	}
+	writeEnvelope(w, status, f.OK, nil, f.ErrorCode, f.Description, f.Parameters)
+}
+
+type okResponseEnvelope struct {
+	OK     bool `json:"ok"`
+	Result any  `json:"result"`
+}
+
+type errResponseEnvelope struct {
+	OK          bool                         `json:"ok"`
+	ErrorCode   int                          `json:"error_code,omitempty"`
+	Description string                       `json:"description,omitempty"`
+	Parameters  *telegram.ResponseParameters `json:"parameters,omitempty"`
+}
+
+func writeEnvelope(w http.ResponseWriter, httpStatus int, ok bool, result any, errCode int, desc string, params *telegram.ResponseParameters) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(httpStatus)
+	if ok {
+		_ = json.NewEncoder(w).Encode(okResponseEnvelope{
+			OK:     true,
+			Result: result,
+		})
+		return
+	}
+	_ = json.NewEncoder(w).Encode(errResponseEnvelope{
+		OK:          false,
+		ErrorCode:   errCode,
+		Description: desc,
+		Parameters:  params,
+	})
+}
+
+func (s *Server) snapshotLocked() AuditSnapshot {
+	snap := AuditSnapshot{
+		GetMeCalls:           s.audit.GetMeCalls,
+		GetWebhookInfoCalls:  s.audit.GetWebhookInfoCalls,
+		GetUpdatesCalls:      s.audit.GetUpdatesCalls,
+		SendMessageCalls:     s.audit.SendMessageCalls,
+		EditMessageTextCalls: s.audit.EditMessageTextCalls,
+		AnswerCallbackCalls:  s.audit.AnswerCallbackCalls,
+		ForbiddenCalls:       s.audit.ForbiddenCalls,
+		UnauthorizedCalls:    s.audit.UnauthorizedCalls,
+		NegativeOffsetCalls:  s.audit.NegativeOffsetCalls,
+		MaxCallbackDataBytes: s.audit.MaxCallbackDataBytes,
+	}
+	if len(s.audit.ForbiddenMethods) > 0 {
+		snap.ForbiddenMethods = append([]string(nil), s.audit.ForbiddenMethods...)
+	}
+	if len(s.audit.GetUpdatesPayloads) > 0 {
+		snap.GetUpdatesPayloads = make([]telegram.GetUpdatesParams, len(s.audit.GetUpdatesPayloads))
+		for i, p := range s.audit.GetUpdatesPayloads {
+			cp := p
+			cp.AllowedUpdates = append([]string(nil), p.AllowedUpdates...)
+			snap.GetUpdatesPayloads[i] = cp
+		}
+	}
+	if len(s.audit.SentMessages) > 0 {
+		snap.SentMessages = make([]RecordedSendMessage, len(s.audit.SentMessages))
+		for i, m := range s.audit.SentMessages {
+			snap.SentMessages[i] = RecordedSendMessage{
+				Timestamp: m.Timestamp,
+				Params:    cloneSendMessageParams(m.Params),
+				MessageID: m.MessageID,
+			}
+		}
+	}
+	if len(s.audit.EditedMessages) > 0 {
+		snap.EditedMessages = make([]RecordedEditMessage, len(s.audit.EditedMessages))
+		for i, m := range s.audit.EditedMessages {
+			snap.EditedMessages[i] = RecordedEditMessage{
+				Timestamp: m.Timestamp,
+				Params:    cloneEditMessageParams(m.Params),
+			}
+		}
+	}
+	if len(s.audit.AnsweredCallbacks) > 0 {
+		snap.AnsweredCallbacks = append([]RecordedAnswerCallback(nil), s.audit.AnsweredCallbacks...)
+	}
+	if len(s.audit.Calls) > 0 {
+		snap.Calls = make([]CallRecord, len(s.audit.Calls))
+		for i, c := range s.audit.Calls {
+			snap.Calls[i] = CallRecord{
+				Timestamp:  c.Timestamp,
+				Method:     c.Method,
+				HTTPStatus: c.HTTPStatus,
+				Payload:    cloneBytes(c.Payload),
+			}
+		}
+	}
+	return snap
+}
+
+func recordCallbackDataMax(maxBytes *int, markup *telegram.InlineKeyboardMarkup) {
+	if markup == nil {
+		return
+	}
+	for _, row := range markup.InlineKeyboard {
+		for _, btn := range row {
+			if n := len(btn.CallbackData); n > *maxBytes {
+				*maxBytes = n
+			}
+		}
+	}
+}
+
+func cloneBytes(b []byte) []byte {
+	if len(b) == 0 {
+		return nil
+	}
+	cp := make([]byte, len(b))
+	copy(cp, b)
+	return cp
+}
+
+func cloneFault(f Fault) Fault {
+	cp := f
+	if f.Parameters != nil {
+		p := *f.Parameters
+		cp.Parameters = &p
+	}
+	return cp
+}
+
+func cloneMarkup(m *telegram.InlineKeyboardMarkup) *telegram.InlineKeyboardMarkup {
+	if m == nil {
+		return nil
+	}
+	rows := make([][]telegram.InlineKeyboardButton, len(m.InlineKeyboard))
+	for i, row := range m.InlineKeyboard {
+		rows[i] = append([]telegram.InlineKeyboardButton(nil), row...)
+	}
+	return &telegram.InlineKeyboardMarkup{InlineKeyboard: rows}
+}
+
+func cloneSendMessageParams(p telegram.SendMessageParams) telegram.SendMessageParams {
+	cp := p
+	if p.LinkPreviewOptions != nil {
+		lp := *p.LinkPreviewOptions
+		cp.LinkPreviewOptions = &lp
+	}
+	if p.ReplyParameters != nil {
+		rp := *p.ReplyParameters
+		cp.ReplyParameters = &rp
+	}
+	cp.ReplyMarkup = cloneMarkup(p.ReplyMarkup)
+	return cp
+}
+
+func cloneEditMessageParams(p telegram.EditMessageTextParams) telegram.EditMessageTextParams {
+	cp := p
+	if p.LinkPreviewOptions != nil {
+		lp := *p.LinkPreviewOptions
+		cp.LinkPreviewOptions = &lp
+	}
+	cp.ReplyMarkup = cloneMarkup(p.ReplyMarkup)
+	return cp
+}
+
+func marshalMarkupStable(m *telegram.InlineKeyboardMarkup) string {
+	if m == nil {
+		return ""
+	}
+	b, _ := json.Marshal(m)
+	return string(b)
+}

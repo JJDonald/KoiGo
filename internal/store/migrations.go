@@ -8,7 +8,7 @@ import (
 )
 
 // CurrentSchemaVersion is the latest SQLite schema version supported by this binary.
-const CurrentSchemaVersion = 3
+const CurrentSchemaVersion = 4
 
 type migration struct {
 	version int
@@ -197,6 +197,50 @@ var schemaMigrations = []migration{
 				UNIQUE(caller_id, idem_hash)
 			);`,
 			`CREATE INDEX IF NOT EXISTS idx_grant_operations_identity_created ON grant_operations(identity_id, created_at DESC);`,
+		},
+	},
+	{
+		version: 4,
+		stmts: []string{
+			`CREATE TABLE telegram_bot_cursors (
+				bot_key_hash TEXT PRIMARY KEY,
+				next_offset INTEGER NOT NULL CHECK(next_offset >= 0),
+				last_update_id INTEGER NOT NULL DEFAULT 0 CHECK(last_update_id >= 0),
+				updated_at INTEGER NOT NULL
+			);`,
+			`CREATE TABLE telegram_update_receipts (
+				bot_key_hash TEXT NOT NULL,
+				update_id INTEGER NOT NULL CHECK(update_id >= 0),
+				update_kind TEXT NOT NULL,
+				outcome TEXT NOT NULL,
+				created_at INTEGER NOT NULL,
+				PRIMARY KEY(bot_key_hash, update_id)
+			);`,
+			`CREATE TABLE telegram_callback_receipts (
+				bot_key_hash TEXT NOT NULL,
+				callback_id_hash TEXT NOT NULL,
+				session_id TEXT NOT NULL DEFAULT '',
+				revision INTEGER NOT NULL DEFAULT 0 CHECK(revision >= 0),
+				outcome TEXT NOT NULL,
+				created_at INTEGER NOT NULL,
+				PRIMARY KEY(bot_key_hash, callback_id_hash)
+			);`,
+			`CREATE TABLE telegram_session_receipts (
+				bot_key_hash TEXT NOT NULL,
+				session_id TEXT NOT NULL,
+				owner_id TEXT NOT NULL,
+				scope_hash TEXT NOT NULL,
+				revision INTEGER NOT NULL CHECK(revision >= 1),
+				state TEXT NOT NULL,
+				logical_key_hash TEXT NOT NULL DEFAULT '',
+				delivery_status TEXT NOT NULL DEFAULT 'pending',
+				expires_at INTEGER NOT NULL,
+				created_at INTEGER NOT NULL,
+				updated_at INTEGER NOT NULL,
+				PRIMARY KEY(bot_key_hash, session_id)
+			);`,
+			`CREATE INDEX IF NOT EXISTS idx_telegram_session_receipts_owner_updated ON telegram_session_receipts(owner_id, updated_at DESC);`,
+			`CREATE INDEX IF NOT EXISTS idx_telegram_update_receipts_bot_created ON telegram_update_receipts(bot_key_hash, created_at);`,
 		},
 	},
 }

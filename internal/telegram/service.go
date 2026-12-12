@@ -1,0 +1,584 @@
+package telegram
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/JJDonald/KoiGo/internal/access"
+	"github.com/JJDonald/KoiGo/internal/command"
+	"github.com/JJDonald/KoiGo/internal/config"
+	"github.com/JJDonald/KoiGo/internal/miaospeed"
+	"github.com/JJDonald/KoiGo/internal/migrate"
+	"github.com/JJDonald/KoiGo/internal/store"
+)
+
+const (
+	defaultWorkerCount = 4
+)
+
+var (
+	// ErrInvalidServiceConfig indicates missing or invalid dependencies in ServiceOptions.
+	ErrInvalidServiceConfig = errors.New("telegram: invalid service configuration")
+	// ErrNotBot indicates getMe returned is_bot=false.
+	ErrNotBot = errors.New("telegram: getMe returned is_bot=false")
+	// ErrBotIDMismatch indicates getMe.id did not match configured expected_bot_id.
+	ErrBotIDMismatch = errors.New("telegram: getMe id does not match expected_bot_id")
+	// ErrWebhookActive indicates an active webhook is configured on the bot; polling refuses without calling deleteWebhook.
+	ErrWebhookActive = errors.New("telegram: active webhook detected; polling refused without calling deleteWebhook")
+	// ErrAlreadyStarted indicates Start was called more than once on the same Service instance.
+	ErrAlreadyStarted = errors.New("telegram: service already started")
+	// ErrServiceClosed indicates the Service is shutting down or closed.
+	ErrServiceClosed = errors.New("telegram: service is shutting down or closed")
+)
+
+// ServiceOptions configures an M12 Telegram Bot core runtime Service.
+type ServiceOptions struct {
+	Config         config.ResolvedTelegramConfig
+	Store          *store.Store
+	Authorizer     *access.TelegramAuthorizer
+	Catalog        *migrate.StaticCatalog
+	Resolver       *command.Resolver
+	Client         BotAPI                // optional DI; nil builds NewHTTPClient targeting DefaultAPIBaseURL
+	Logger         io.Writer             // optional sanitized log writer (never logs tokens, raw UIDs, URLs, rule names, or raw updates)
+	Clock          func() time.Time      // optional test clock ONLY for session TTLs; NEVER passed to M07 auth or M09 Resolve!
+	PageSize       int                   // default 8
+	PreviewItems   []string              // optional sanitized fallback candidate aliases when backend catalog is empty
+	CompatOverride *BotCompatibilityInfo // optional explicit Koipy bot compat flags (overrides auto-detection)
+	WorkerCount    int                   // bounded async handler concurrency (default 4)
+	RetryBaseDelay time.Duration         // optional transient poll retry base delay (default 50ms)
+	RetryMaxDelay  time.Duration         // optional transient poll retry max delay (default 2s)
+}
+
+// ServiceStats holds thread-safe, strictly sanitized operational counters.
+type ServiceStats struct {
+	UpdatesReceived   int64
+	UpdatesProcessed  int64
+	UpdatesDeduped    int64
+	UpdatesIgnored    int64
+	CallbacksAnswered int64
+	CallbacksDeduped  int64
+	CallbacksRejected int64
+	SessionsCreated   int64
+	SessionsConfirmed int64
+	SessionsCancelled int64
+	SessionsExpired   int64
+	MessagesSent      int64
+	MessagesEdited    int64
+}
+
+type atomicStats struct {
+	updatesReceived   atomic.Int64
+	updatesProcessed  atomic.Int64
+	updatesDeduped    atomic.Int64
+	updatesIgnored    atomic.Int64
+	callbacksAnswered atomic.Int64
+	callbacksDeduped  atomic.Int64
+	callbacksRejected atomic.Int64
+	sessionsCreated   atomic.Int64
+	sessionsConfirmed atomic.Int64
+	sessionsCancelled atomic.Int64
+	sessionsExpired   atomic.Int64
+	messagesSent      atomic.Int64
+	messagesEdited    atomic.Int64
+}
+
+func (a *atomicStats) snapshot() ServiceStats {
+	return ServiceStats{
+		UpdatesReceived:   a.updatesReceived.Load(),
+		UpdatesProcessed:  a.updatesProcessed.Load(),
+		UpdatesDeduped:    a.updatesDeduped.Load(),
+		UpdatesIgnored:    a.updatesIgnored.Load(),
+		CallbacksAnswered: a.callbacksAnswered.Load(),
+		CallbacksDeduped:  a.callbacksDeduped.Load(),
+		CallbacksRejected: a.callbacksRejected.Load(),
+		SessionsCreated:   a.sessionsCreated.Load(),
+		SessionsConfirmed: a.sessionsConfirmed.Load(),
+		SessionsCancelled: a.sessionsCancelled.Load(),
+		SessionsExpired:   a.sessionsExpired.Load(),
+		MessagesSent:      a.messagesSent.Load(),
+		MessagesEdited:    a.messagesEdited.Load(),
+	}
+}
+
+// Service implements the M12 Telegram Bot core runtime: startup preflight,
+// single-poller safe offset management, trusted identity routing, built-in
+// basic commands, M09 candidate preview routing, and strict button sessions.
+type Service struct {
+	cfg        config.ResolvedTelegramConfig
+	botID      int64
+	store      *store.Store
+	authorizer *access.TelegramAuthorizer
+	catalog    *migrate.StaticCatalog
+	resolver   *command.Resolver
+	client     BotAPI
+
+	botKeyHash     string
+	callbackSecret []byte
+	sessionSecret  []byte
+	idemSecret     []byte
+
+	clock          func() time.Time
+	pageSize       int
+	previewItems   []string
+	compatInfo     BotCompatibilityInfo
+	retryBaseDelay time.Duration
+	retryMaxDelay  time.Duration
+
+	loggerMu         sync.Mutex
+	logger           io.Writer
+	tokenRedactor    *miaospeed.Redactor
+	endpointRedactor *miaospeed.Redactor
+
+	sessions *sessionManager
+	stats    atomicStats
+
+	lifecycleMu    sync.Mutex
+	started        bool
+	botUser        User
+	pollCancel     context.CancelFunc
+	pollDone       chan struct{}
+	outboundCtx    context.Context
+	outboundCancel context.CancelFunc
+
+	ready          atomic.Bool
+	shuttingDown   atomic.Bool
+	errCh          chan error
+	workerSem      chan struct{}
+	dispatchMu     sync.Mutex
+	dispatchClosed bool
+	handlerWG      sync.WaitGroup
+}
+
+// NewService constructs a validated M12 Telegram Bot Service without performing network I/O.
+func NewService(opts ServiceOptions) (*Service, error) {
+	if !opts.Config.Enabled {
+		return nil, fmt.Errorf("%w: telegram is disabled in config", ErrInvalidServiceConfig)
+	}
+	if opts.Config.ExpectedBotID <= 0 {
+		return nil, fmt.Errorf("%w: expected_bot_id must be a positive 64-bit integer", ErrInvalidServiceConfig)
+	}
+	if len(opts.Config.HMACRoot) == 0 {
+		return nil, fmt.Errorf("%w: hmac root secret is required", ErrInvalidServiceConfig)
+	}
+	if opts.Store == nil {
+		return nil, fmt.Errorf("%w: store is required", ErrInvalidServiceConfig)
+	}
+	if opts.Authorizer == nil {
+		return nil, fmt.Errorf("%w: M07 TelegramAuthorizer is required", ErrInvalidServiceConfig)
+	}
+	if opts.Catalog == nil {
+		return nil, fmt.Errorf("%w: static catalog is required", ErrInvalidServiceConfig)
+	}
+	if opts.Resolver == nil {
+		return nil, fmt.Errorf("%w: M09 command Resolver is required", ErrInvalidServiceConfig)
+	}
+
+	cfg := opts.Config
+	if cfg.SessionTTL <= 0 {
+		cfg.SessionTTL = config.DefaultTelegramSessionTTL
+	}
+	if cfg.ConfirmTTL <= 0 {
+		cfg.ConfirmTTL = config.DefaultTelegramConfirmTTL
+	}
+	if cfg.DraftMaxTTL <= 0 {
+		cfg.DraftMaxTTL = config.DefaultTelegramDraftMaxTTL
+	}
+	if cfg.DraftMaxTTL < cfg.SessionTTL {
+		cfg.DraftMaxTTL = cfg.SessionTTL
+	}
+	if cfg.PollTimeout <= 0 {
+		cfg.PollTimeout = config.DefaultTelegramPollTimeout
+	}
+
+	client := opts.Client
+	if client == nil {
+		httpClient, err := NewHTTPClient(ClientOptions{
+			Token:     cfg.Token,
+			BaseURL:   DefaultAPIBaseURL,
+			HTTPProxy: cfg.HTTPProxy,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("%w: build Bot API client: %v", ErrInvalidServiceConfig, err)
+		}
+		client = httpClient
+	}
+
+	pageSize := opts.PageSize
+	if pageSize <= 0 {
+		pageSize = defaultPanelPageSize
+	}
+	workerCount := opts.WorkerCount
+	if workerCount <= 0 {
+		workerCount = defaultWorkerCount
+	}
+	retryBase := opts.RetryBaseDelay
+	if retryBase <= 0 {
+		retryBase = defaultRetryBaseDelay
+	}
+	retryMax := opts.RetryMaxDelay
+	if retryMax < retryBase {
+		retryMax = defaultRetryMaxDelay
+		if retryMax < retryBase {
+			retryMax = retryBase
+		}
+	}
+
+	compat := ExtractBotCompatibility(cfg.CatalogPath, opts.Catalog)
+	if opts.CompatOverride != nil {
+		compat = *opts.CompatOverride
+	}
+
+	previewItems := make([]string, 0, len(opts.PreviewItems))
+	for _, it := range opts.PreviewItems {
+		if trimmed := strings.TrimSpace(it); trimmed != "" {
+			previewItems = append(previewItems, trimmed)
+		}
+	}
+
+	tokenRedactor, endpointRedactor := buildTelegramRedactors(cfg.Token, cfg.HTTPProxy)
+	outboundCtx, outboundCancel := context.WithCancel(context.Background())
+
+	return &Service{
+		cfg:              cfg,
+		botID:            cfg.ExpectedBotID,
+		store:            opts.Store,
+		authorizer:       opts.Authorizer,
+		catalog:          opts.Catalog,
+		resolver:         opts.Resolver,
+		client:           client,
+		botKeyHash:       ComputeBotKeyHash(cfg.HMACRoot, cfg.ExpectedBotID),
+		callbackSecret:   config.DeriveTelegramDomainSecret(cfg.HMACRoot, config.TelegramHMACDomainCallback),
+		sessionSecret:    config.DeriveTelegramDomainSecret(cfg.HMACRoot, config.TelegramHMACDomainSession),
+		idemSecret:       config.DeriveTelegramDomainSecret(cfg.HMACRoot, config.TelegramHMACDomainIdempotency),
+		clock:            opts.Clock,
+		pageSize:         pageSize,
+		previewItems:     previewItems,
+		compatInfo:       compat,
+		retryBaseDelay:   retryBase,
+		retryMaxDelay:    retryMax,
+		logger:           opts.Logger,
+		tokenRedactor:    tokenRedactor,
+		endpointRedactor: endpointRedactor,
+		sessions:         newSessionManager(),
+		outboundCtx:      outboundCtx,
+		outboundCancel:   outboundCancel,
+		errCh:            make(chan error, 1),
+		workerSem:        make(chan struct{}, workerCount),
+	}, nil
+}
+
+// Start runs strict fail-closed preflight checks and, only if all checks pass,
+// launches strictly ONE long-polling goroutine for this Bot.
+// On any preflight failure, Ready() remains false, zero retries occur, and zero
+// forbidden methods (such as deleteWebhook or setMyCommands) are called.
+func (s *Service) Start(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	s.lifecycleMu.Lock()
+	if s.shuttingDown.Load() {
+		s.lifecycleMu.Unlock()
+		return ErrServiceClosed
+	}
+	if s.started {
+		s.lifecycleMu.Unlock()
+		return ErrAlreadyStarted
+	}
+	s.lifecycleMu.Unlock()
+
+	// 1. Verify store and encryption keyring under active store (read-only).
+	if s.cfg.Keys == nil {
+		return fmt.Errorf("telegram preflight: %w", store.ErrWrongKey)
+	}
+	if err := s.store.VerifyCryptoKeyRing(ctx, s.cfg.Keys); err != nil {
+		return fmt.Errorf("telegram preflight: database key verification failed: %w", err)
+	}
+
+	// 2. Verify Bot identity via getMe (zero retries on auth failure, zero SQLite writes before verification!).
+	me, err := s.client.GetMe(ctx)
+	if err != nil {
+		return fmt.Errorf("telegram preflight: getMe failed: %w", s.sanitizeError(err))
+	}
+	if !me.IsBot {
+		return fmt.Errorf("telegram preflight: %w", ErrNotBot)
+	}
+	if me.ID != s.botID {
+		return fmt.Errorf("telegram preflight: %w", ErrBotIDMismatch)
+	}
+
+	// 3. Verify no active webhook exists via getWebhookInfo (NEVER call deleteWebhook!).
+	wh, err := s.client.GetWebhookInfo(ctx)
+	if err != nil {
+		return fmt.Errorf("telegram preflight: getWebhookInfo failed: %w", s.sanitizeError(err))
+	}
+	if strings.TrimSpace(wh.URL) != "" {
+		return fmt.Errorf("telegram preflight: %w", ErrWebhookActive)
+	}
+
+	// 4. Load persisted polling cursor (defaults to offset=0; NEVER negative, NEVER drops backlog).
+	cur, hasCursor, err := s.store.GetTelegramBotCursor(ctx, s.botKeyHash)
+	if err != nil {
+		return fmt.Errorf("telegram preflight: load polling cursor failed: %w", err)
+	}
+	initialOffset := int64(0)
+	if hasCursor && cur.NextOffset > 0 {
+		initialOffset = cur.NextOffset
+	}
+
+	// 5. All read-only preflight checks passed: now mark any pre-restart uncommitted draft sessions
+	// as restart_invalidated (failed preflight performs zero SQLite writes).
+	if _, err := s.store.InvalidateActiveTelegramSessionsOnStartup(ctx, s.botKeyHash, time.Now().UTC()); err != nil {
+		return fmt.Errorf("telegram preflight: invalidate prior sessions failed: %w", err)
+	}
+
+	s.lifecycleMu.Lock()
+	if s.shuttingDown.Load() {
+		s.lifecycleMu.Unlock()
+		return ErrServiceClosed
+	}
+	if s.started {
+		s.lifecycleMu.Unlock()
+		return ErrAlreadyStarted
+	}
+	pollCtx, pollCancel := context.WithCancel(ctx)
+	s.botUser = me
+	s.pollCancel = pollCancel
+	s.pollDone = make(chan struct{})
+	s.started = true
+	s.ready.Store(true)
+	s.lifecycleMu.Unlock()
+
+	s.logf("startup preflight passed; polling started (offset=%d)", initialOffset)
+	go s.runPoller(pollCtx, initialOffset, hasCursor)
+	return nil
+}
+
+// BeginShutdown immediately stops accepting new updates, blocks new confirmations,
+// marks Ready() false, seals handler dispatch, and cancels the polling context.
+func (s *Service) BeginShutdown() {
+	s.shuttingDown.Store(true)
+	s.ready.Store(false)
+
+	s.dispatchMu.Lock()
+	s.dispatchClosed = true
+	s.dispatchMu.Unlock()
+
+	s.lifecycleMu.Lock()
+	cancel := s.pollCancel
+	s.lifecycleMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+// Shutdown performs ordered graceful shutdown within ctx's deadline:
+//  1. Immediately stop accepting new updates and block new confirmations.
+//  2. Cancel polling context and wait for the polling goroutine to exit.
+//  3. Clear all in-memory sessions.
+//  4. Bounded drain of in-flight handlers and outbound sends within ctx.
+//  5. Release outbound context and return cleanly.
+func (s *Service) Shutdown(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	s.BeginShutdown()
+
+	s.lifecycleMu.Lock()
+	started := s.started
+	pollDone := s.pollDone
+	s.lifecycleMu.Unlock()
+
+	var shutdownErr error
+	if started && pollDone != nil {
+		select {
+		case <-pollDone:
+		case <-ctx.Done():
+			shutdownErr = ctx.Err()
+		}
+	}
+
+	// Ensure dispatch barrier is closed before handlerWG.Wait() (belt-and-suspenders with BeginShutdown).
+	s.dispatchMu.Lock()
+	s.dispatchClosed = true
+	s.dispatchMu.Unlock()
+
+	// Clear all in-memory interactive sessions before draining or returning.
+	s.sessions.clearAll()
+
+	drainDone := make(chan struct{})
+	go func() {
+		s.handlerWG.Wait()
+		close(drainDone)
+	}()
+
+	select {
+	case <-drainDone:
+	case <-ctx.Done():
+		s.outboundCancel()
+		if shutdownErr == nil {
+			shutdownErr = ctx.Err()
+		}
+		<-drainDone
+	}
+
+	s.outboundCancel()
+	s.logf("shutdown complete")
+	return shutdownErr
+}
+
+// Ready reports whether startup preflight passed and polling is currently active.
+func (s *Service) Ready() bool {
+	return s.ready.Load()
+}
+
+// BotUser returns the verified Bot User returned by getMe during preflight.
+func (s *Service) BotUser() User {
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+	return s.botUser
+}
+
+// Err returns a channel that receives a fatal runtime polling error (such as 401 or 409).
+func (s *Service) Err() <-chan error {
+	return s.errCh
+}
+
+// Stats returns a thread-safe snapshot of sanitized operational counters.
+func (s *Service) Stats() ServiceStats {
+	return s.stats.snapshot()
+}
+
+// CompatInfo returns the detected non-secret Koipy compatibility flags.
+func (s *Service) CompatInfo() BotCompatibilityInfo {
+	return s.compatInfo
+}
+
+// CompatNotes returns the deterministic sanitized Simplified Chinese compatibility notes.
+func (s *Service) CompatNotes() []string {
+	return s.compatInfo.Notes()
+}
+
+// ActiveSessionCount returns the number of currently active in-memory interactive sessions.
+func (s *Service) ActiveSessionCount() int {
+	return s.sessions.activeCount()
+}
+
+// BotKeyHash returns the restart-stable, domain-separated keyed hash for this Bot identity.
+func (s *Service) BotKeyHash() string {
+	return s.botKeyHash
+}
+
+func (s *Service) isShuttingDown() bool {
+	return s.shuttingDown.Load()
+}
+
+// now returns current UTC time strictly for session TTL checks (NEVER passed to M07 auth!).
+func (s *Service) now() time.Time {
+	if s.clock != nil {
+		return s.clock().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func (s *Service) reportFatalErr(err error) {
+	if err == nil {
+		return
+	}
+	sanitized := s.sanitizeError(err)
+	select {
+	case s.errCh <- sanitized:
+	default:
+	}
+}
+
+func (s *Service) sendTextMessage(
+	ctx context.Context,
+	scope ChatScope,
+	text string,
+	markup *InlineKeyboardMarkup,
+	replyToOrigin bool,
+) (Message, error) {
+	params := SendMessageParams{
+		ChatID:             scope.ChatID,
+		MessageThreadID:    scope.EffectiveThreadID(),
+		Text:               truncateRunes(text, MaxMessageTextRunes),
+		LinkPreviewOptions: &LinkPreviewOptions{IsDisabled: true},
+		ProtectContent:     s.cfg.ProtectContent,
+		ReplyMarkup:        markup,
+	}
+	if replyToOrigin && scope.MessageID > 0 {
+		params.ReplyParameters = &ReplyParameters{
+			MessageID:                scope.MessageID,
+			AllowSendingWithoutReply: true,
+		}
+	}
+	msg, err := s.client.SendMessage(ctx, params)
+	if err != nil {
+		s.logf("sendMessage failed: %s", s.redactErr(err))
+		return Message{}, err
+	}
+	s.stats.messagesSent.Add(1)
+	return msg, nil
+}
+
+func (s *Service) logf(format string, args ...any) {
+	if s.logger == nil {
+		return
+	}
+	line := fmt.Sprintf("[telegram] "+format+"\n", args...)
+	line = s.redactString(line)
+	s.loggerMu.Lock()
+	_, _ = io.WriteString(s.logger, line)
+	s.loggerMu.Unlock()
+}
+
+func (s *Service) redactErr(err error) string {
+	if err == nil {
+		return ""
+	}
+	return s.redactString(err.Error())
+}
+
+func (s *Service) sanitizeError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var safeCause error
+	switch {
+	case errors.Is(err, ErrUnauthorized):
+		safeCause = ErrUnauthorized
+	case errors.Is(err, ErrForbidden):
+		safeCause = ErrForbidden
+	case errors.Is(err, ErrPollingConflict):
+		safeCause = ErrPollingConflict
+	case errors.Is(err, ErrRateLimited):
+		safeCause = ErrRateLimited
+	case errors.Is(err, context.Canceled):
+		safeCause = context.Canceled
+	case errors.Is(err, context.DeadlineExceeded):
+		safeCause = context.DeadlineExceeded
+	}
+	return &redactedError{
+		msg:   s.redactString(err.Error()),
+		cause: safeCause,
+	}
+}
+
+func (s *Service) redactString(raw string) string {
+	out := botTokenPathPattern.ReplaceAllString(raw, `${1}[REDACTED]`)
+	if s.endpointRedactor != nil {
+		out = s.endpointRedactor.RedactString(out)
+	}
+	if s.tokenRedactor != nil {
+		out = s.tokenRedactor.RedactString(out)
+	}
+	return out
+}
