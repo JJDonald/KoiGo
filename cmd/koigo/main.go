@@ -47,6 +47,8 @@ func runMain(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return runCommand(ctx, args[1:], stdout, stderr)
 	case "validate":
 		return validateCommand(args[1:], stdout, stderr)
+	case "serve":
+		return serveCommand(ctx, args[1:], stdout, stderr)
 	case "version", "-v", "--version":
 		return versionCommand(stdout)
 	case "help", "-h", "--help":
@@ -60,11 +62,12 @@ func runMain(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 }
 
 func printUsage(w io.Writer) {
-	fmt.Fprintln(w, `KoiGo v0.1 - Forward Miaospeed CLI control tool
+	fmt.Fprintln(w, `KoiGo v0.2 - Miaospeed control CLI and multi-backend task service
 
 Usage:
   koigo run       --config <file> [--nodes <file>] [flags]   Run a single-backend test (JSON -> stdout, progress -> stderr)
   koigo validate  --config <file> [--nodes <file>] [flags]   Offline config, node, and signing projection preflight
+  koigo serve     --config <file>                            Start single-instance HTTP/SSE multi-backend task service
   koigo version                                              Print build and supported protocol version info
 
 Run 'koigo <command> --help' for command-specific flags.`)
