@@ -18,6 +18,37 @@ const (
 	MatrixStatusUnknownMatrix MatrixDecodeStatus = "unknown_matrix"
 )
 
+// MatrixQuality classifies measurement usability independently from wire decode status (T10).
+type MatrixQuality string
+
+const (
+	MatrixQualityValid       MatrixQuality = "valid"
+	MatrixQualityNoData      MatrixQuality = "no_data"
+	MatrixQualityUnsupported MatrixQuality = "unsupported"
+	MatrixQualityDecodeError MatrixQuality = "decode_error"
+	MatrixQualityMissing     MatrixQuality = "missing"
+	MatrixQualityFailed      MatrixQuality = "failed"
+)
+
+// Enumerable quality/usability reason codes (T10) — describe observed data without guessing remote causes.
+const (
+	ReasonZeroLatency       = "zero_latency"
+	ReasonZeroDownload      = "zero_download"
+	ReasonZeroUpload        = "zero_upload"
+	ReasonEmptyValues       = "empty_values"
+	ReasonEmptyResult       = "empty_result"
+	ReasonPacketLossFull    = "packet_loss_100"
+	ReasonInvalidMatrix     = "invalid_matrix"
+	ReasonUnknownMatrix     = "unknown_matrix"
+	ReasonEmptyPayload      = "empty_payload"
+	ReasonDecodeError       = "decode_error"
+	ReasonScriptMissing     = "script_missing"
+	ReasonMissingMatrix     = "missing_matrix"
+	ReasonBackendInitFailed = "backend_init_failed"
+	ReasonConflict          = "conflict"
+	ReasonMissing           = "missing"
+)
+
 // PerSecondSpeed matches Miaospeed PerSecondSpeedDS (unit: B/s).
 // All samples in Speeds are retained without truncating to 20 entries.
 type PerSecondSpeed struct {
@@ -113,11 +144,13 @@ type ScriptResult struct {
 // DecodedMatrix is the typed, unit-annotated result of decoding one MatrixResponse entry.
 // Each matrix is decoded independently so per-column decode errors never discard sibling matrices.
 type DecodedMatrix struct {
-	Type        MatrixType         `json:"type"`
-	Status      MatrixDecodeStatus `json:"status"`
-	Unit        string             `json:"unit,omitempty"`
-	Capability  string             `json:"capability,omitempty"`
-	DecodeError string             `json:"decode_error,omitempty"`
+	Type          MatrixType         `json:"type"`
+	Status        MatrixDecodeStatus `json:"status"`
+	Quality       MatrixQuality      `json:"quality"`
+	QualityReason string             `json:"quality_reason,omitempty"`
+	Unit          string             `json:"unit,omitempty"`
+	Capability    string             `json:"capability,omitempty"`
+	DecodeError   string             `json:"decode_error,omitempty"`
 
 	// Typed values — exactly one matching field is populated when Status == MatrixStatusOK.
 	Uint16Value    *uint16         `json:"uint16_value,omitempty"`
@@ -141,12 +174,16 @@ func DecodeMatrix(raw MatrixResponse) DecodedMatrix {
 
 	if raw.Type == MatrixInvalid {
 		out.Status = MatrixStatusInvalid
+		out.Quality = MatrixQualityUnsupported
+		out.QualityReason = ReasonInvalidMatrix
 		return out
 	}
 
 	payload := strings.TrimSpace(raw.Payload)
 	if payload == "" {
 		out.Status = MatrixStatusEmptyPayload
+		out.Quality = MatrixQualityDecodeError
+		out.QualityReason = ReasonEmptyPayload
 		out.DecodeError = "empty matrix payload"
 		return out
 	}
@@ -165,6 +202,12 @@ func DecodeMatrix(raw MatrixResponse) DecodedMatrix {
 		}
 		out.Uint16Value = ds.Value
 		out.Status = MatrixStatusOK
+		if *ds.Value == 0 {
+			out.Quality = MatrixQualityNoData
+			out.QualityReason = ReasonZeroLatency
+		} else {
+			out.Quality = MatrixQualityValid
+		}
 		return out
 
 	case MatrixTotalRTTPing, MatrixTotalHTTPPing:
@@ -183,6 +226,24 @@ func DecodeMatrix(raw MatrixResponse) DecodedMatrix {
 		}
 		out.Uint16Values = ds.Values
 		out.Status = MatrixStatusOK
+		if len(ds.Values) == 0 {
+			out.Quality = MatrixQualityNoData
+			out.QualityReason = ReasonEmptyValues
+		} else {
+			hasPos := false
+			for _, v := range ds.Values {
+				if v > 0 {
+					hasPos = true
+					break
+				}
+			}
+			if hasPos {
+				out.Quality = MatrixQualityValid
+			} else {
+				out.Quality = MatrixQualityNoData
+				out.QualityReason = ReasonZeroLatency
+			}
+		}
 		return out
 
 	case MatrixSDRTT, MatrixSDHTTP:
@@ -198,6 +259,8 @@ func DecodeMatrix(raw MatrixResponse) DecodedMatrix {
 		}
 		out.FloatValue = ds.Value
 		out.Status = MatrixStatusOK
+		// 0.0 standard deviation is legally valid (e.g. single sample or identical samples).
+		out.Quality = MatrixQualityValid
 		return out
 
 	case MatrixPacketLoss:
@@ -213,6 +276,13 @@ func DecodeMatrix(raw MatrixResponse) DecodedMatrix {
 		}
 		out.FloatValue = ds.Value
 		out.Status = MatrixStatusOK
+		// 0% packet loss is legally valid; only 100% loss indicates complete probe failure.
+		if *ds.Value >= 100 {
+			out.Quality = MatrixQualityFailed
+			out.QualityReason = ReasonPacketLossFull
+		} else {
+			out.Quality = MatrixQualityValid
+		}
 		return out
 
 	case MatrixHTTPCode:
@@ -230,6 +300,19 @@ func DecodeMatrix(raw MatrixResponse) DecodedMatrix {
 		}
 		out.IntValues = ds.Values
 		out.Status = MatrixStatusOK
+		hasCode := false
+		for _, v := range ds.Values {
+			if v > 0 {
+				hasCode = true
+				break
+			}
+		}
+		if hasCode {
+			out.Quality = MatrixQualityValid
+		} else {
+			out.Quality = MatrixQualityNoData
+			out.QualityReason = ReasonEmptyValues
+		}
 		return out
 
 	case MatrixAverageSpeed, MatrixMaxSpeed, MatrixAverageUploadSpeed, MatrixMaxUploadSpeed:
@@ -250,6 +333,16 @@ func DecodeMatrix(raw MatrixResponse) DecodedMatrix {
 		}
 		out.Uint64Value = ds.Value
 		out.Status = MatrixStatusOK
+		if *ds.Value == 0 {
+			out.Quality = MatrixQualityNoData
+			if raw.Type.IsUpload() {
+				out.QualityReason = ReasonZeroUpload
+			} else {
+				out.QualityReason = ReasonZeroDownload
+			}
+		} else {
+			out.Quality = MatrixQualityValid
+		}
 		return out
 
 	case MatrixPerSecondSpeed, MatrixPerSecondUploadSpeed:
@@ -276,6 +369,25 @@ func DecodeMatrix(raw MatrixResponse) DecodedMatrix {
 			Speeds:  ds.Speeds,
 		}
 		out.Status = MatrixStatusOK
+		hasPos := ds.Average > 0 || ds.Max > 0
+		if !hasPos {
+			for _, sp := range ds.Speeds {
+				if sp > 0 {
+					hasPos = true
+					break
+				}
+			}
+		}
+		if hasPos {
+			out.Quality = MatrixQualityValid
+		} else {
+			out.Quality = MatrixQualityNoData
+			if raw.Type.IsUpload() {
+				out.QualityReason = ReasonZeroUpload
+			} else {
+				out.QualityReason = ReasonZeroDownload
+			}
+		}
 		return out
 
 	case MatrixUDPType:
@@ -290,6 +402,12 @@ func DecodeMatrix(raw MatrixResponse) DecodedMatrix {
 		}
 		out.StringValue = ds.Value
 		out.Status = MatrixStatusOK
+		if strings.TrimSpace(*ds.Value) == "" {
+			out.Quality = MatrixQualityNoData
+			out.QualityReason = ReasonEmptyResult
+		} else {
+			out.Quality = MatrixQualityValid
+		}
 		return out
 
 	case MatrixInboundGeoIP, MatrixOutboundGeoIP:
@@ -299,6 +417,12 @@ func DecodeMatrix(raw MatrixResponse) DecodedMatrix {
 		}
 		out.GeoIP = &ds
 		out.Status = MatrixStatusOK
+		if ds.MainStack == nil && len(ds.IPv4Stack) == 0 && len(ds.IPv6Stack) == 0 {
+			out.Quality = MatrixQualityNoData
+			out.QualityReason = ReasonEmptyResult
+		} else {
+			out.Quality = MatrixQualityValid
+		}
 		return out
 
 	case MatrixHijack:
@@ -308,6 +432,12 @@ func DecodeMatrix(raw MatrixResponse) DecodedMatrix {
 		}
 		out.Hijack = &ds
 		out.Status = MatrixStatusOK
+		if strings.TrimSpace(ds.SpeedIP) == "" && strings.TrimSpace(ds.RealIP) == "" {
+			out.Quality = MatrixQualityNoData
+			out.QualityReason = ReasonEmptyResult
+		} else {
+			out.Quality = MatrixQualityValid
+		}
 		return out
 
 	case MatrixScriptTest:
@@ -317,12 +447,16 @@ func DecodeMatrix(raw MatrixResponse) DecodedMatrix {
 		}
 		if ds.Key == "" && ds.Text == "" && ds.TimeElapsed == 0 {
 			out.Status = MatrixStatusDecodeError
+			out.Quality = MatrixQualityDecodeError
+			out.QualityReason = ReasonScriptMissing
 			out.DecodeError = "script payload has empty Key and Text (script ID may not exist on backend)"
 			out.Script = &ds
 			return out
 		}
 		out.Script = &ds
 		out.Status = MatrixStatusOK
+		// Non-empty script outcomes (including "不解锁") are valid measurements.
+		out.Quality = MatrixQualityValid
 		return out
 
 	case MatrixSleep:
@@ -331,10 +465,13 @@ func DecodeMatrix(raw MatrixResponse) DecodedMatrix {
 			return decodeErr(out, err)
 		}
 		out.Status = MatrixStatusOK
+		out.Quality = MatrixQualityValid
 		return out
 
 	default:
 		out.Status = MatrixStatusUnknownMatrix
+		out.Quality = MatrixQualityUnsupported
+		out.QualityReason = ReasonUnknownMatrix
 		out.DecodeError = fmt.Sprintf("unknown matrix type %q", raw.Type)
 		return out
 	}
@@ -342,6 +479,8 @@ func DecodeMatrix(raw MatrixResponse) DecodedMatrix {
 
 func decodeErr(out DecodedMatrix, err error) DecodedMatrix {
 	out.Status = MatrixStatusDecodeError
+	out.Quality = MatrixQualityDecodeError
+	out.QualityReason = ReasonDecodeError
 	out.DecodeError = err.Error()
 	return out
 }

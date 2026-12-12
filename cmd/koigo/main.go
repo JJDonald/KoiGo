@@ -513,9 +513,15 @@ func runCommand(ctx context.Context, args []string, stdout, stderr io.Writer) in
 		})
 	}
 
+	mode := strings.ToLower(strings.TrimSpace(f.mode))
+	if mode == "" {
+		mode = strings.ToLower(strings.TrimSpace(cfg.Raw.Defaults.Mode))
+	}
+
 	exec := task.NewExecutor(task.MiaospeedClientAdapter{Client: client})
 	report := exec.Execute(ctx, task.ExecuteInput{
 		TaskID:              req.Basics.ID,
+		Mode:                mode,
 		BackendID:           cfg.Raw.Backend.ID,
 		BackendName:         cfg.Raw.Backend.Name,
 		Token:               cfg.Endpoint.Token,

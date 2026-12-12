@@ -752,4 +752,69 @@ backend:
 			t.Fatalf("accepted %d connections (unexpected retry), want 1", gotAccepts)
 		}
 	})
+
+	t.Run("T10 CLI preserves exit 0 while reporting completed=3 usable=2 for normal/dual-zero/normal", func(t *testing.T) {
+		upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			conn, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			_, _, _ = conn.ReadMessage()
+			s0 := miaospeed.SlaveEntrySlot{
+				ProxyInfo:      miaospeed.ProxyInfo{Name: "N0", Type: "Trojan"},
+				InvokeDuration: 50,
+				Matrices: []miaospeed.MatrixResponse{
+					{Type: miaospeed.MatrixRTTPing, Payload: `{"Value":20}`},
+					{Type: miaospeed.MatrixHTTPPing, Payload: `{"Value":60}`},
+				},
+			}
+			s1 := miaospeed.SlaveEntrySlot{
+				ProxyInfo:      miaospeed.ProxyInfo{},
+				InvokeDuration: 0,
+				Matrices: []miaospeed.MatrixResponse{
+					{Type: miaospeed.MatrixRTTPing, Payload: `{"Value":0}`},
+					{Type: miaospeed.MatrixHTTPPing, Payload: `{"Value":0}`},
+				},
+			}
+			s2 := miaospeed.SlaveEntrySlot{
+				ProxyInfo:      miaospeed.ProxyInfo{Name: "N2", Type: "Trojan"},
+				InvokeDuration: 60,
+				Matrices: []miaospeed.MatrixResponse{
+					{Type: miaospeed.MatrixRTTPing, Payload: `{"Value":40}`},
+					{Type: miaospeed.MatrixHTTPPing, Payload: `{"Value":100}`},
+				},
+			}
+			_ = conn.WriteJSON(map[string]any{"ID": "t10-cli", "Progress": map[string]any{"Index": 0, "Record": s0}})
+			_ = conn.WriteJSON(map[string]any{"ID": "t10-cli", "Progress": map[string]any{"Index": 1, "Record": s1}})
+			_ = conn.WriteJSON(map[string]any{"ID": "t10-cli", "Progress": map[string]any{"Index": 2, "Record": s2}})
+			_ = conn.WriteJSON(map[string]any{"ID": "t10-cli", "Result": map[string]any{"Results": []miaospeed.SlaveEntrySlot{s0, s1, s2}}})
+		}))
+		defer srv.Close()
+
+		nodes3 := filepath.Join(dir, "nodes3.yaml")
+		if err := os.WriteFile(nodes3, []byte("proxies:\n  - name: N0\n    type: trojan\n    server: 192.0.2.1\n    port: 443\n  - name: N1\n    type: trojan\n    server: 192.0.2.2\n    port: 443\n  - name: N2\n    type: trojan\n    server: 192.0.2.3\n    port: 443\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg3 := filepath.Join(dir, "cfg-t10.yaml")
+		if err := os.WriteFile(cfg3, []byte(fmt.Sprintf("backend:\n  address: %s\n  api_version: 1\n  invoker: '1'\n  token: tok\n", "ws"+strings.TrimPrefix(srv.URL, "http"))), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var stdout, stderr bytes.Buffer
+		code := runMain(context.Background(), []string{"run", "--config", cfg3, "--nodes", nodes3, "--mode", "ping"}, &stdout, &stderr)
+		if code != exitOK {
+			t.Fatalf("expected v0.1 compatible exitOK (0), got %d; stderr=%s", code, stderr.String())
+		}
+		var rep task.Report
+		if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil {
+			t.Fatalf("decode report: %v", err)
+		}
+		if rep.Stats.CompletedSlots != 3 || rep.Stats.UsableSlots != 2 || rep.EffectiveMetrics.RTT.ValidCount != 2 || *rep.EffectiveMetrics.RTT.MeanMs != 30 {
+			t.Fatalf("unexpected T10 CLI report: stats=%+v eff=%+v", rep.Stats, rep.EffectiveMetrics)
+		}
+		if rep.Slots[1].Status != task.SlotCompleted || rep.Slots[1].Usable || rep.Slots[1].ReasonCode != miaospeed.ReasonZeroLatency {
+			t.Fatalf("slot 1 mismatch: %+v", rep.Slots[1])
+		}
+	})
 }

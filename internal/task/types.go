@@ -55,6 +55,8 @@ type SlotResult struct {
 	InputIndex        int                       `json:"input_index"`
 	InputName         string                    `json:"input_name"`
 	Status            SlotStatus                `json:"status"`
+	Usable            bool                      `json:"usable"`
+	ReasonCode        string                    `json:"reason_code,omitempty"`
 	Source            SlotSource                `json:"source,omitempty"`
 	Grouping          string                    `json:"grouping,omitempty"`
 	ObservedProxy     miaospeed.ProxyInfo       `json:"observed_proxy"`
@@ -65,6 +67,92 @@ type SlotResult struct {
 	DuplicateCount    int                       `json:"duplicate_count,omitempty"`
 	ConflictRecords   []ConflictRecord          `json:"conflict_records,omitempty"`
 	ReceivedAt        *time.Time                `json:"received_at,omitempty"`
+}
+
+// Clone returns a deep copy of SlotResult safe for immutable callbacks and persistence.
+func (s SlotResult) Clone() SlotResult {
+	cp := s
+	if s.ReceivedAt != nil {
+		ts := *s.ReceivedAt
+		cp.ReceivedAt = &ts
+	}
+	if len(s.DecodeErrors) > 0 {
+		cp.DecodeErrors = append([]string(nil), s.DecodeErrors...)
+	}
+	if len(s.Matrices) > 0 {
+		cp.Matrices = make([]miaospeed.DecodedMatrix, len(s.Matrices))
+		for i, m := range s.Matrices {
+			dm := m
+			if m.Uint16Value != nil {
+				v := *m.Uint16Value
+				dm.Uint16Value = &v
+			}
+			if m.Uint64Value != nil {
+				v := *m.Uint64Value
+				dm.Uint64Value = &v
+			}
+			if m.FloatValue != nil {
+				v := *m.FloatValue
+				dm.FloatValue = &v
+			}
+			if m.StringValue != nil {
+				v := *m.StringValue
+				dm.StringValue = &v
+			}
+			if len(m.Uint16Values) > 0 {
+				dm.Uint16Values = append([]uint16(nil), m.Uint16Values...)
+			}
+			if len(m.IntValues) > 0 {
+				dm.IntValues = append([]int(nil), m.IntValues...)
+			}
+			if m.PerSecondSpeed != nil {
+				ps := *m.PerSecondSpeed
+				if len(ps.Speeds) > 0 {
+					ps.Speeds = append([]uint64(nil), ps.Speeds...)
+				}
+				dm.PerSecondSpeed = &ps
+			}
+			if m.GeoIP != nil {
+				g := *m.GeoIP
+				if g.MainStack != nil {
+					ms := *g.MainStack
+					g.MainStack = &ms
+				}
+				if len(g.IPv4Stack) > 0 {
+					g.IPv4Stack = make([]*miaospeed.GeoInfo, len(m.GeoIP.IPv4Stack))
+					for j, gi := range m.GeoIP.IPv4Stack {
+						if gi != nil {
+							gc := *gi
+							g.IPv4Stack[j] = &gc
+						}
+					}
+				}
+				if len(g.IPv6Stack) > 0 {
+					g.IPv6Stack = make([]*miaospeed.GeoInfo, len(m.GeoIP.IPv6Stack))
+					for j, gi := range m.GeoIP.IPv6Stack {
+						if gi != nil {
+							gc := *gi
+							g.IPv6Stack[j] = &gc
+						}
+					}
+				}
+				dm.GeoIP = &g
+			}
+			if m.Hijack != nil {
+				h := *m.Hijack
+				dm.Hijack = &h
+			}
+			if m.Script != nil {
+				sc := *m.Script
+				dm.Script = &sc
+			}
+			cp.Matrices[i] = dm
+		}
+	}
+	if len(s.ConflictRecords) > 0 {
+		cp.ConflictRecords = append([]ConflictRecord(nil), s.ConflictRecords...)
+	}
+	return cp
 }
 
 // EventType identifies incremental lifecycle and progress events emitted during execution.
@@ -110,20 +198,22 @@ type EventHandler func(Event)
 
 // Stats aggregates counters across the task execution unit.
 type Stats struct {
-	TotalNodes            int `json:"total_nodes"`
-	CompletedSlots        int `json:"completed_slots"`
-	NodeFailedSlots       int `json:"node_failed_slots"`
-	ConflictSlots         int `json:"conflict_slots"`
-	MissingSlots          int `json:"missing_slots"`
-	DuplicateFrames       int `json:"duplicate_frames"`
-	OutOfBoundsFrames     int `json:"out_of_bounds_frames"`
-	QueuingFrames         int `json:"queuing_frames"`
-	LastQueuingCount      int `json:"last_queuing_count"`
-	FinalResultRecords    int `json:"final_result_records"`
-	MissingFinalRecords   int `json:"missing_final_records"`
-	UnmatchedFinalRecords int `json:"unmatched_final_records"`
-	FinalReconciledSlots  int `json:"final_reconciled_slots"`
-	MatrixDecodeErrors    int `json:"matrix_decode_errors"`
+	TotalNodes             int `json:"total_nodes"`
+	CompletedSlots         int `json:"completed_slots"`
+	UsableSlots            int `json:"usable_slots"`
+	UnusableCompletedSlots int `json:"unusable_completed_slots"`
+	NodeFailedSlots        int `json:"node_failed_slots"`
+	ConflictSlots          int `json:"conflict_slots"`
+	MissingSlots           int `json:"missing_slots"`
+	DuplicateFrames        int `json:"duplicate_frames"`
+	OutOfBoundsFrames      int `json:"out_of_bounds_frames"`
+	QueuingFrames          int `json:"queuing_frames"`
+	LastQueuingCount       int `json:"last_queuing_count"`
+	FinalResultRecords     int `json:"final_result_records"`
+	MissingFinalRecords    int `json:"missing_final_records"`
+	UnmatchedFinalRecords  int `json:"unmatched_final_records"`
+	FinalReconciledSlots   int `json:"final_reconciled_slots"`
+	MatrixDecodeErrors     int `json:"matrix_decode_errors"`
 }
 
 // ConfigAudit captures requested parameters alongside preflight warnings (without secrets).
@@ -145,6 +235,7 @@ type ConfigAudit struct {
 type Report struct {
 	TaskID                string                    `json:"task_id"`
 	UnitID                string                    `json:"unit_id"`
+	Mode                  string                    `json:"mode,omitempty"`
 	BackendID             string                    `json:"backend_id,omitempty"`
 	BackendName           string                    `json:"backend_name,omitempty"`
 	Endpoint              string                    `json:"endpoint,omitempty"`
@@ -163,6 +254,7 @@ type Report struct {
 	ConfigAudit           ConfigAudit               `json:"config_audit"`
 	ResultSummary         *miaospeed.RequestSummary `json:"result_summary,omitempty"`
 	Stats                 Stats                     `json:"stats"`
+	EffectiveMetrics      EffectiveMetricsSummary   `json:"effective_metrics"`
 	Slots                 []SlotResult              `json:"slots"`
 	StartedAt             time.Time                 `json:"started_at"`
 	FinishedAt            time.Time                 `json:"finished_at"`

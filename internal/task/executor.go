@@ -44,6 +44,7 @@ func (a MiaospeedClientAdapter) Redactor() *miaospeed.Redactor {
 type ExecuteInput struct {
 	TaskID              string
 	UnitID              string
+	Mode                string
 	BackendID           string
 	BackendName         string
 	Token               string
@@ -52,7 +53,13 @@ type ExecuteInput struct {
 	ExtraPreflightWarns []miaospeed.PreflightWarning
 	MergerOptions       *MergerOptions
 	OnEvent             EventHandler
-	RedactIPs           bool
+	// OnSlotMerged is invoked synchronously with an immutable deep copy of a newly merged or
+	// conflicted slot (never invoked for ignored duplicates) so v0.2 storage can commit progress
+	// incrementally. Returning a non-nil error aborts execution immediately without retrying.
+	OnSlotMerged func(slot SlotResult, snap MergerSnapshot) error
+	// OnQueueUpdated is invoked synchronously on API v2+ queuing notifications.
+	OnQueueUpdated func(queuing int, snap MergerSnapshot) error
+	RedactIPs      bool
 }
 
 // Executor executes single-backend tasks with strict event merging and zero auto-resubmission.
@@ -93,7 +100,18 @@ func (e *Executor) Execute(ctx context.Context, in ExecuteInput) Report {
 		req.Basics.ID = taskID
 	}
 
-	merger := NewMerger(taskID, unitID, req.Nodes, in.MergerOptions)
+	mode := InferMode(in.Mode, req.Options.Matrices)
+	mergerOpts := MergerOptions{
+		AllowSingleResidualBackfill: true,
+		Mode:                        mode,
+	}
+	if in.MergerOptions != nil {
+		mergerOpts = *in.MergerOptions
+		if mergerOpts.Mode == "" {
+			mergerOpts.Mode = mode
+		}
+	}
+	merger := NewMerger(taskID, unitID, req.Nodes, &mergerOpts)
 	emit := func(ev Event) {
 		if in.OnEvent != nil {
 			in.OnEvent(ev)
@@ -253,12 +271,51 @@ func (e *Executor) Execute(ctx context.Context, in ExecuteInput) Report {
 		events := merger.ApplyFrame(frame, time.Now().UTC())
 		for _, ev := range events {
 			emit(ev)
+			switch ev.Type {
+			case EventSlotCompleted, EventSlotFailed, EventSlotConflict:
+				if in.OnSlotMerged != nil && ev.SlotIndex != nil {
+					if slotCopy, ok := merger.SlotCopy(*ev.SlotIndex); ok {
+						if in.RedactIPs {
+							slotCopy = redactSlot(slotCopy)
+						}
+						if cbErr := in.OnSlotMerged(slotCopy, merger.Snapshot()); cbErr != nil {
+							_ = sess.Close()
+							merger.SetTransportError("storage callback failed: " + redactIfPossible(e.client, cbErr.Error()))
+							return finalizeWithMeta(dialDur)
+						}
+					}
+				}
+			case EventQueueUpdate:
+				if in.OnQueueUpdated != nil {
+					if cbErr := in.OnQueueUpdated(ev.Queuing, merger.Snapshot()); cbErr != nil {
+						_ = sess.Close()
+						merger.SetTransportError("storage callback failed: " + redactIfPossible(e.client, cbErr.Error()))
+						return finalizeWithMeta(dialDur)
+					}
+				}
+			}
 		}
 
 		if frame.Kind == miaospeed.FrameError || frame.Kind == miaospeed.FrameResult {
 			return finalizeWithMeta(dialDur)
 		}
 	}
+}
+
+func redactSlot(s SlotResult) SlotResult {
+	cp := s.Clone()
+	if cp.ObservedProxy.Address != "" {
+		cp.ObservedProxy.Address = miaospeed.MaskIP(cp.ObservedProxy.Address)
+	}
+	for j := range cp.Matrices {
+		if cp.Matrices[j].GeoIP != nil {
+			cp.Matrices[j].GeoIP = cp.Matrices[j].GeoIP.RedactedCopy()
+		}
+		if cp.Matrices[j].Hijack != nil {
+			cp.Matrices[j].Hijack = cp.Matrices[j].Hijack.RedactedCopy()
+		}
+	}
+	return cp
 }
 
 func redactIfPossible(c Client, s string) string {

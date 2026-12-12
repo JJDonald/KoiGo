@@ -15,6 +15,16 @@ type MergerOptions struct {
 	// there are zero conflicts/out-of-bounds frames, and exactly 1 pending slot and 1 unmatched
 	// final record remain. Default is true via NewMerger.
 	AllowSingleResidualBackfill bool
+
+	// Mode selects mode-specific T10 usability rules ("ping", "speed", or "custom").
+	Mode string
+}
+
+// MergerSnapshot captures an immutable point-in-time view of unit statistics for persistence callbacks.
+type MergerSnapshot struct {
+	RemoteTaskID     string
+	MiaoSpeedVersion string
+	Stats            Stats
 }
 
 // Merger maintains per-slot state and implements the strict Miaospeed event merge algorithm
@@ -47,9 +57,13 @@ type Merger struct {
 func NewMerger(taskID, unitID string, nodes []miaospeed.RequestNode, opts *MergerOptions) *Merger {
 	effectiveOpts := MergerOptions{
 		AllowSingleResidualBackfill: true,
+		Mode:                        ModeCustom,
 	}
 	if opts != nil {
 		effectiveOpts = *opts
+		if effectiveOpts.Mode == "" {
+			effectiveOpts.Mode = ModeCustom
+		}
 	}
 
 	slots := make([]SlotResult, len(nodes))
@@ -184,7 +198,9 @@ func (m *Merger) applySlotRecord(idx int, rec miaospeed.SlaveEntrySlot, source S
 
 		if rec.IsBackendInitFailure() {
 			slot.Status = SlotNodeFailed
-			slot.NodeFailureReason = "backend_init_failed"
+			slot.NodeFailureReason = miaospeed.ReasonBackendInitFailed
+			slot.Usable = false
+			slot.ReasonCode = miaospeed.ReasonBackendInitFailed
 			m.stats.NodeFailedSlots++
 			return []Event{{
 				Type:           EventSlotFailed,
@@ -202,7 +218,13 @@ func (m *Merger) applySlotRecord(idx int, rec miaospeed.SlaveEntrySlot, source S
 		}
 
 		slot.Status = SlotCompleted
+		slot.Usable, slot.ReasonCode = EvaluateSlotUsability(m.opts.Mode, *slot)
 		m.stats.CompletedSlots++
+		if slot.Usable {
+			m.stats.UsableSlots++
+		} else {
+			m.stats.UnusableCompletedSlots++
+		}
 		return []Event{{
 			Type:           EventSlotCompleted,
 			Timestamp:      now,
@@ -237,15 +259,23 @@ func (m *Merger) applySlotRecord(idx int, rec miaospeed.SlaveEntrySlot, source S
 	}
 
 	// Conflicting record for the same slot index: preserve original record and flag conflict.
+	// Per T10, conflict slots never count as usable.
 	prevStatus := slot.Status
 	if prevStatus != SlotConflict {
 		switch prevStatus {
 		case SlotCompleted:
 			m.stats.CompletedSlots--
+			if slot.Usable {
+				m.stats.UsableSlots--
+			} else {
+				m.stats.UnusableCompletedSlots--
+			}
 		case SlotNodeFailed:
 			m.stats.NodeFailedSlots--
 		}
 		slot.Status = SlotConflict
+		slot.Usable = false
+		slot.ReasonCode = miaospeed.ReasonConflict
 		m.stats.ConflictSlots++
 	}
 	slot.ConflictRecords = append(slot.ConflictRecords, ConflictRecord{
@@ -365,6 +395,23 @@ func (m *Merger) SetTransportError(errMsg string) {
 	}
 }
 
+// SlotCopy returns an immutable deep copy of slot idx, or false if idx is out of range.
+func (m *Merger) SlotCopy(idx int) (SlotResult, bool) {
+	if idx < 0 || idx >= len(m.slots) {
+		return SlotResult{}, false
+	}
+	return m.slots[idx].Clone(), true
+}
+
+// Snapshot returns an immutable point-in-time summary of the merger state.
+func (m *Merger) Snapshot() MergerSnapshot {
+	return MergerSnapshot{
+		RemoteTaskID:     m.remoteTaskID,
+		MiaoSpeedVersion: m.miaospeedVersion,
+		Stats:            m.stats,
+	}
+}
+
 // Finalize computes missing slots, determines the terminal task Status, and returns a Report snapshot.
 func (m *Merger) Finalize(finishedAt time.Time) Report {
 	if finishedAt.IsZero() {
@@ -374,9 +421,11 @@ func (m *Merger) Finalize(finishedAt time.Time) Report {
 	slots := make([]SlotResult, len(m.slots))
 	missing := 0
 	for i, s := range m.slots {
-		cp := s
+		cp := s.Clone()
 		if cp.Status == SlotPending {
 			cp.Status = SlotMissing
+			cp.Usable = false
+			cp.ReasonCode = miaospeed.ReasonMissing
 			missing++
 		}
 		slots[i] = cp
@@ -433,6 +482,7 @@ func (m *Merger) Finalize(finishedAt time.Time) Report {
 	return Report{
 		TaskID:                m.taskID,
 		UnitID:                m.unitID,
+		Mode:                  m.opts.Mode,
 		RemoteTaskID:          m.remoteTaskID,
 		MiaoSpeedVersion:      m.miaospeedVersion,
 		Status:                status,
@@ -446,6 +496,7 @@ func (m *Merger) Finalize(finishedAt time.Time) Report {
 		Warnings:              warnings,
 		ResultSummary:         m.resultSummary,
 		Stats:                 stats,
+		EffectiveMetrics:      ComputeEffectiveMetrics(slots),
 		Slots:                 slots,
 		StartedAt:             m.startedAt,
 		FinishedAt:            finishedAt,
