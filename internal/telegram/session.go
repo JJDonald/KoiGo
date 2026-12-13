@@ -332,7 +332,9 @@ type panelSession struct {
 	hardExpiresAt       time.Time
 
 	// M13 execution session state (strictly nil/zero in M12 preview-only mode;
-	// sensitive fields are wiped on clearSensitiveLocked without racing active Prepare/Admit).
+	// draft sensitive inputs are cleared separately via clearDraftSensitiveInputsLocked
+	// when no longer needed, while preserving task progress, cancel, explicit result view,
+	// and snapshot provenance until full session teardown).
 	m13Mode                   bool
 	m13RawCommand             string
 	m13ReplyCtx               command.ReplyContext
@@ -355,6 +357,7 @@ type panelSession struct {
 	m13LastErrorNote          string
 	m13TaskID                 string
 	m13TaskTerminal           bool
+	m13TaskTerminalDelivered  bool
 	m13TaskReplay             bool
 	m13TaskCancelRequested    bool
 	m13TaskSortMode           command.SortMode
@@ -369,6 +372,12 @@ type panelSession struct {
 	m13TaskLastSnapshot       *store.TaskSnapshot
 	m13TaskLastCostSummary    *store.TaskCostSummary
 	m13TaskDeliverySuppressed bool
+
+	// Unified per-panel rate-limit deadline and last-edit timestamp shared across initial
+	// task edit, automatic progress, manual refresh, generic retry, and terminal summary
+	// edits on panelMessageID (M13-R03).
+	panelRateLimitUntil time.Time
+	panelLastEditAt     time.Time
 
 	// Lock ordering across panelSession mutexes is strictly: editMu -> persistMu -> mu.
 	persistMu sync.Mutex
@@ -395,14 +404,12 @@ func (ps *panelSession) actorIdentity() access.VerifiedTelegramIdentity {
 	}
 }
 
-func (ps *panelSession) clearSensitiveLocked() {
-	ps.cleared = true
+// clearDraftSensitiveInputsLocked releases all draft-phase sensitive inputs (raw command,
+// reply context/candidates, document file handles, selection overrides, step candidate maps,
+// and prepared plan once active readers drop to 0) WITHOUT tearing down an active or terminal
+// task session's progress, cancel, explicit result view, or snapshot provenance state (M13-R02).
+func (ps *panelSession) clearDraftSensitiveInputsLocked() {
 	ps.awaitingInput = false
-	ps.currentActions = nil
-	ps.candidates = nil
-	ps.candidateByKey = nil
-	ps.selectedKeys = nil
-	ps.summary = previewSummary{}
 	if ps.m13PrepareCancel != nil {
 		ps.m13PrepareCancel()
 		ps.m13PrepareCancel = nil
@@ -411,11 +418,65 @@ func (ps *panelSession) clearSensitiveLocked() {
 	ps.m13ReplyCtx = command.ReplyContext{}
 	ps.m13ReplyDocs = nil
 	ps.m13Selection = command.SelectionOverrides{}
+	ps.m13Step = m13StepNone
+	ps.m13StepHistory = nil
 	ps.m13StepItems = nil
 	ps.m13StepItemByKey = nil
 	ps.m13SelectedKeys = nil
+	ps.m13LatestPreview = command.PlanPreview{}
 	ps.m13ConfirmLogicalKey = ""
 	ps.releasePreparedPlanLocked()
+}
+
+func (ps *panelSession) recordPanelRateLimitLocked(until time.Time) {
+	if until.After(ps.panelRateLimitUntil) {
+		ps.panelRateLimitUntil = until
+	}
+}
+
+func (ps *panelSession) panelRateLimitRemainingLocked(now time.Time) time.Duration {
+	if ps.panelRateLimitUntil.IsZero() || !now.Before(ps.panelRateLimitUntil) {
+		return 0
+	}
+	return ps.panelRateLimitUntil.Sub(now)
+}
+
+func (ps *panelSession) recordPanelEditSuccessLocked(now time.Time) {
+	if now.After(ps.panelLastEditAt) {
+		ps.panelLastEditAt = now
+	}
+	if now.After(ps.m13TaskLastProgressEditAt) {
+		ps.m13TaskLastProgressEditAt = now
+	}
+}
+
+func (ps *panelSession) isGenericEditRetryBlockedLocked() bool {
+	if ps.cleared || ps.editDeliveryUnknown || ps.deliveredRev >= ps.rev {
+		return true
+	}
+	if !ps.m13Mode {
+		return false
+	}
+	if ps.m13TaskDeliverySuppressed || ps.m13TaskTerminalDelivered {
+		return true
+	}
+	// Committed non-replay M13 task panels are owned exclusively by runTaskTracker /
+	// finalizeAndDeliverTask so generic M12 retry loops can NEVER wake up and race progress
+	// or auto-deliver suppressed terminal results (M13-R03, M13-R05).
+	if !ps.m13TaskReplay && (ps.m13TaskTerminal || ps.state == store.TelegramSessionStateTaskActive || ps.state == store.TelegramSessionStateTaskTerminal) {
+		return true
+	}
+	return false
+}
+
+func (ps *panelSession) clearSensitiveLocked() {
+	ps.cleared = true
+	ps.currentActions = nil
+	ps.candidates = nil
+	ps.candidateByKey = nil
+	ps.selectedKeys = nil
+	ps.summary = previewSummary{}
+	ps.clearDraftSensitiveInputsLocked()
 }
 
 func (ps *panelSession) releasePreparedPlanLocked() {
@@ -1704,6 +1765,9 @@ func (s *Service) expireSessionWithStatus(ctx context.Context, ps *panelSession,
 		ps.rev = rev + 1
 		ps.lastDeliveryStatus = deliveryStatus
 		ps.awaitingInput = false
+		if ps.m13Mode {
+			ps.clearDraftSensitiveInputsLocked()
+		}
 	}
 	ps.mu.Unlock()
 
@@ -2101,19 +2165,87 @@ func (s *Service) deliverPanelEdit(ps *panelSession, targetRev int64, text strin
 	}
 }
 
+// isM13TaskPanelDeliveryBlocked enforces M13-R05 defense-in-depth across BOTH in-memory
+// latches AND persisted SQLite telegram_result_deliveries: once a task panel's terminal
+// summary delivery is suppressed, sent, or unknown, NO generic retry, progress update, or
+// terminal refresh may automatically re-deliver it (even after re-grant).
+func (s *Service) isM13TaskPanelDeliveryBlocked(ps *panelSession) bool {
+	if ps == nil {
+		return false
+	}
+	ps.mu.Lock()
+	if !ps.m13Mode {
+		ps.mu.Unlock()
+		return false
+	}
+	if ps.m13TaskDeliverySuppressed || ps.m13TaskTerminalDelivered {
+		ps.mu.Unlock()
+		return true
+	}
+	isTerm := ps.m13TaskTerminal || ps.state == store.TelegramSessionStateTaskTerminal
+	taskID := ps.m13TaskID
+	panelMsgID := ps.panelMessageID
+	scope := ps.scope()
+	ps.mu.Unlock()
+
+	if !isTerm || taskID == "" || panelMsgID <= 0 || s.store == nil {
+		return false
+	}
+	destHash := s.computeResultDestHash(scope, panelMsgID, "panel")
+	rec, found, err := s.store.GetTelegramResultDelivery(
+		s.outboundCtx, s.botKeyHash, taskID, destHash, "", 0, m13TextRenderVersion,
+	)
+	if err != nil || !found {
+		return false
+	}
+	switch rec.DeliveryStatus {
+	case store.TelegramDeliverySuppressed:
+		ps.mu.Lock()
+		ps.m13TaskDeliverySuppressed = true
+		ps.m13TaskTerminalDelivered = true
+		ps.mu.Unlock()
+		return true
+	case store.TelegramDeliverySent, store.TelegramDeliveryUnknown:
+		ps.mu.Lock()
+		ps.m13TaskTerminalDelivered = true
+		ps.mu.Unlock()
+		return true
+	default:
+		return false
+	}
+}
+
 func (s *Service) tryEditPanelOnce(ps *panelSession, targetRev int64, text string, markup *InlineKeyboardMarkup) panelEditOutcome {
+	if s.isM13TaskPanelDeliveryBlocked(ps) {
+		return panelEditOutcome{status: store.TelegramDeliverySuppressed}
+	}
+
 	ps.editMu.Lock()
 	defer ps.editMu.Unlock()
 
 	ps.mu.Lock()
-	// Monotonic edit guard: never let a delayed edit overwrite a newer revision.
+	// Monotonic edit guard & M13-R05 suppression/terminal-delivered guard.
 	if ps.cleared || ps.editDeliveryUnknown || ps.rev != targetRev || ps.panelMessageID <= 0 {
+		ps.mu.Unlock()
+		return panelEditOutcome{status: store.TelegramDeliverySuppressed}
+	}
+	if ps.m13Mode && (ps.m13TaskDeliverySuppressed || ps.m13TaskTerminalDelivered) {
 		ps.mu.Unlock()
 		return panelEditOutcome{status: store.TelegramDeliverySuppressed}
 	}
 	if ps.deliveredRev >= targetRev {
 		ps.mu.Unlock()
 		return panelEditOutcome{status: store.TelegramDeliverySent}
+	}
+	// Unified per-panel 429 guard (M13-R03): never bypass an active panel rate-limit deadline.
+	if rem := ps.panelRateLimitRemainingLocked(time.Now()); rem > 0 {
+		ps.lastDeliveryStatus = store.TelegramDeliveryPending
+		ps.mu.Unlock()
+		return panelEditOutcome{
+			status:     store.TelegramDeliveryPending,
+			rateLimit:  true,
+			retryAfter: rem,
+		}
 	}
 	chatID := ps.chatID
 	panelMsgID := ps.panelMessageID
@@ -2136,20 +2268,24 @@ func (s *Service) tryEditPanelOnce(ps *panelSession, targetRev int64, text strin
 			return panelEditOutcome{status: store.TelegramDeliveryUnknown}
 		}
 		s.stats.messagesEdited.Add(1)
+		nowDone := time.Now()
 		ps.mu.Lock()
 		if targetRev > ps.deliveredRev {
 			ps.deliveredRev = targetRev
 		}
 		ps.lastDeliveryStatus = store.TelegramDeliverySent
+		ps.recordPanelEditSuccessLocked(nowDone)
 		ps.mu.Unlock()
 		return panelEditOutcome{status: store.TelegramDeliverySent}
 	}
 	if IsMessageNotModifiedError(err) {
+		nowDone := time.Now()
 		ps.mu.Lock()
 		if targetRev > ps.deliveredRev {
 			ps.deliveredRev = targetRev
 		}
 		ps.lastDeliveryStatus = store.TelegramDeliverySent
+		ps.recordPanelEditSuccessLocked(nowDone)
 		ps.mu.Unlock()
 		return panelEditOutcome{status: store.TelegramDeliverySent}
 	}
@@ -2158,8 +2294,10 @@ func (s *Service) tryEditPanelOnce(ps *panelSession, targetRev int64, text strin
 	}
 	if isExplicitRateLimit(err) {
 		wait := extractRetryAfter(err)
+		until := time.Now().Add(wait)
 		ps.mu.Lock()
 		ps.lastDeliveryStatus = store.TelegramDeliveryPending
+		ps.recordPanelRateLimitLocked(until)
 		ps.mu.Unlock()
 		s.logf("panel edit rate limited (retry_after=%s): %s", wait, s.redactErr(err))
 		return panelEditOutcome{
@@ -2181,10 +2319,16 @@ func (s *Service) tryEditPanelOnce(ps *panelSession, targetRev int64, text strin
 }
 
 func (s *Service) schedulePanelEditRetry(ps *panelSession, initialWait time.Duration) {
+	if s.isM13TaskPanelDeliveryBlocked(ps) {
+		return
+	}
 	ps.mu.Lock()
-	if ps.cleared || ps.editDeliveryUnknown || ps.deliveredRev >= ps.rev {
+	if ps.isGenericEditRetryBlockedLocked() {
 		ps.mu.Unlock()
 		return
+	}
+	if rem := ps.panelRateLimitRemainingLocked(time.Now()); rem > initialWait {
+		initialWait = rem
 	}
 	if initialWait > ps.editRetryWait {
 		ps.editRetryWait = initialWait
@@ -2238,8 +2382,11 @@ func (s *Service) runPanelEditRetryLoop(ps *panelSession, wait time.Duration) {
 	finishOrContinue := func(allowContinue bool) (time.Duration, bool) {
 		ps.mu.Lock()
 		defer ps.mu.Unlock()
-		if allowContinue && !s.isShuttingDown() && !ps.cleared && !ps.editDeliveryUnknown && ps.editRetryPending && ps.deliveredRev < ps.rev {
+		if allowContinue && !s.isShuttingDown() && !ps.isGenericEditRetryBlockedLocked() && ps.editRetryPending {
 			nextWait := ps.editRetryWait
+			if rem := ps.panelRateLimitRemainingLocked(time.Now()); rem > nextWait {
+				nextWait = rem
+			}
 			ps.editRetryPending = false
 			ps.editRetryWait = 0
 			return nextWait, true
@@ -2257,19 +2404,24 @@ func (s *Service) runPanelEditRetryLoop(ps *panelSession, wait time.Duration) {
 			finishOrContinue(false)
 			return
 		}
-		if s.isShuttingDown() {
+		if s.isShuttingDown() || s.isM13TaskPanelDeliveryBlocked(ps) {
 			finishOrContinue(false)
 			return
 		}
 
 		ps.mu.Lock()
-		if ps.cleared || ps.editDeliveryUnknown || ps.deliveredRev >= ps.rev {
+		if ps.isGenericEditRetryBlockedLocked() {
 			ps.editRetryActive = false
 			ps.editRetryPending = false
 			ps.editRetryWait = 0
 			finishedCleanly = true
 			ps.mu.Unlock()
 			return
+		}
+		if rem := ps.panelRateLimitRemainingLocked(time.Now()); rem > 0 {
+			ps.mu.Unlock()
+			wait = rem
+			continue
 		}
 		curState := ps.state
 		curRev := ps.rev
@@ -2296,9 +2448,15 @@ func (s *Service) runPanelEditRetryLoop(ps *panelSession, wait time.Duration) {
 			return
 		}
 
+		// Re-check persisted M13 suppression/terminal delivery AFTER auth check (M13-R05).
+		if s.isM13TaskPanelDeliveryBlocked(ps) {
+			finishOrContinue(false)
+			return
+		}
+
 		// Step d: Snapshot LATEST ps.rev + re-render latest text/markup (coalescing intermediate edits).
 		ps.mu.Lock()
-		if ps.cleared || ps.editDeliveryUnknown || ps.deliveredRev >= ps.rev {
+		if ps.isGenericEditRetryBlockedLocked() {
 			ps.editRetryActive = false
 			ps.editRetryPending = false
 			ps.editRetryWait = 0

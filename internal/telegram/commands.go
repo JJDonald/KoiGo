@@ -495,7 +495,7 @@ func (s *Service) handleM09Command(ctx context.Context, actor ExtractedActor, ms
 		return s.resolveAndRespondM09(ctx, actor, msg.Text, command.ReplyContext{}, nil)
 	}
 
-	replyCtx, replyDocs := ExtractReplyContextWithDocs(msg)
+	replyExt := ExtractReplyContextDetailed(msg)
 
 	// Group privacy & allowlist enforcement (§2.3):
 	// Group tests default OFF. Even in allowlisted test groups, require live personal M07 authorization
@@ -529,7 +529,7 @@ func (s *Service) handleM09Command(ctx context.Context, actor ExtractedActor, ms
 		}
 
 		// Never touch private rules, reply documents, URLs, or uncertain positional sources in group chats.
-		if len(replyCtx.Candidates) > 0 || len(ext.PositionalArgs) > 0 {
+		if len(replyExt.Context.Candidates) > 0 || replyExt.RejectReason != "" || len(ext.PositionalArgs) > 0 {
 			ownerID := subj.OwnerID
 			recheck := func(recheckCtx context.Context) bool {
 				if !s.cfg.IsGroupAllowed(actor.Scope.ChatID) {
@@ -545,7 +545,32 @@ func (s *Service) handleM09Command(ctx context.Context, actor ExtractedActor, ms
 		}
 	}
 
-	return s.resolveAndRespondM09(ctx, actor, msg.Text, replyCtx, replyDocs)
+	// M13-R01: Invalid reply source reference (cross-author, cross-chat, cross-topic including 0 vs non-0,
+	// inaccessible, invalid document, or empty reply) MUST be blocked cleanly and NEVER fall back to
+	// positional arguments, private rules, URLs, or other candidates (0 getFile/download/sub/cvt calls).
+	if replyExt.RejectReason != "" && !s.isEnabledUnboundTextOnlyCommand(ext.Head.NormName) {
+		subj, authErr := s.authorizer.ResolveSubject(ctx, actor.Identity, time.Time{})
+		if authErr != nil {
+			_, sendErr, retryAfter := s.sendTextMessageWithRateLimitRetry(ctx, actor.Scope,
+				"实时授权校验暂不可用，已按默认拒绝处理。", nil, true, nil)
+			return s.classifySendOutcome(sendErr, store.TelegramUpdateOutcomeRejected, retryAfter)
+		}
+		if !subj.Exists || !subj.EffectiveUse {
+			_, sendErr, retryAfter := s.sendTextMessageWithRateLimitRetry(ctx, actor.Scope,
+				"指令已阻断，未读取外部来源或创建测速任务：\n• 当前账号未获得有效使用授权（或授权已到期）。", nil, true, nil)
+			return s.classifySendOutcome(sendErr, store.TelegramUpdateOutcomeRejected, retryAfter)
+		}
+		ownerID := subj.OwnerID
+		recheck := func(recheckCtx context.Context) bool {
+			reSubj, rErr := s.authorizer.ResolveSubject(recheckCtx, actor.Identity, time.Time{})
+			return rErr == nil && reSubj.Exists && reSubj.EffectiveUse && reSubj.OwnerID == ownerID
+		}
+		_, sendErr, retryAfter := s.sendTextMessageWithRateLimitRetry(ctx, actor.Scope,
+			"指令已阻断，未读取外部来源或创建测速任务：\n• "+replyExt.RejectText, nil, true, recheck)
+		return s.classifySendOutcome(sendErr, store.TelegramUpdateOutcomeRejected, retryAfter)
+	}
+
+	return s.resolveAndRespondM09(ctx, actor, msg.Text, replyExt.Context, replyExt.Docs)
 }
 
 func (s *Service) resolveAndRespondM09(

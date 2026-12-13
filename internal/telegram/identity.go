@@ -392,33 +392,103 @@ func ExtractCallbackActor(botID int64, cq *CallbackQuery) (ExtractedActor, error
 	}, nil
 }
 
+// ReplyExtraction captures the strictly isolated result of inspecting msg.ReplyToMessage.
+// When RejectReason is non-empty, msg explicitly replied to a message that failed initiator,
+// chat, effective topic (0 vs non-0), accessibility, or usable-candidate checks; callers
+// MUST NOT silently fall back to positional arguments, private rules, URLs, or other candidates.
+type ReplyExtraction struct {
+	Context      command.ReplyContext
+	Docs         map[string]Document
+	RejectReason string
+	RejectText   string
+}
+
+func effectiveMessageThreadID(msg *Message) (int64, bool) {
+	if msg == nil {
+		return 0, false
+	}
+	if msg.MessageThreadID < 0 {
+		return 0, false
+	}
+	if msg.MessageThreadID > 0 {
+		return msg.MessageThreadID, true
+	}
+	return 0, true
+}
+
 // ExtractReplyContext extracts metadata-only M09 ReplyContext candidates from
 // msg.ReplyToMessage strictly in memory. It NEVER calls getFile, NEVER opens
 // host paths from filenames, and NEVER fetches URLs.
 func ExtractReplyContext(msg *Message) command.ReplyContext {
-	rc, _ := ExtractReplyContextWithDocs(msg)
-	return rc
+	return ExtractReplyContextDetailed(msg).Context
 }
 
 // ExtractReplyContextWithDocs extracts metadata-only M09 ReplyContext candidates alongside
 // an in-memory map from opaque candidate ID ("att#<n>") to Telegram Document metadata
 // (containing file_id/file_size/mime_type strictly in memory for M13 controlled getFile).
-// Cross-chat and cross-topic reply references are rejected defensively.
 func ExtractReplyContextWithDocs(msg *Message) (command.ReplyContext, map[string]Document) {
+	res := ExtractReplyContextDetailed(msg)
+	return res.Context, res.Docs
+}
+
+// ExtractReplyContextDetailed strictly validates initiator (From.ID), chat (Chat.ID/Type),
+// effective topic (0 vs non-0), accessibility, and candidate integrity for msg.ReplyToMessage.
+// Any invalid reply reference returns zero Docs, empty Candidates, UseAsSource=true (so M09
+// can never silently fall back to positional private rules or URLs), and an explicit RejectReason.
+func ExtractReplyContextDetailed(msg *Message) ReplyExtraction {
 	if msg == nil || msg.ReplyToMessage == nil {
-		return command.ReplyContext{}, nil
+		return ReplyExtraction{}
 	}
+	reject := func(reason, text string) ReplyExtraction {
+		return ReplyExtraction{
+			Context: command.ReplyContext{
+				Present:     true,
+				UseAsSource: true,
+				Candidates:  nil,
+			},
+			Docs:         nil,
+			RejectReason: reason,
+			RejectText:   text,
+		}
+	}
+
 	reply := msg.ReplyToMessage
 	if !reply.IsAccessible() {
-		return command.ReplyContext{}, nil
+		return reject("reply_inaccessible",
+			"所引用的回复消息已失效或不可访问，已阻断本次请求（不会回退读取同名私人规则或位置参数）；请重新发送有效文档/链接或明确选择来源。")
 	}
-	// Reject cross-chat reply references defensively.
-	if reply.Chat.ID != 0 && msg.Chat.ID != 0 && reply.Chat.ID != msg.Chat.ID {
-		return command.ReplyContext{}, nil
+
+	// Strictly bind chat identity (both chat IDs must be non-zero and identical, and chat types must not conflict).
+	if msg.Chat.ID == 0 || reply.Chat.ID == 0 || reply.Chat.ID != msg.Chat.ID {
+		return reject("reply_cross_chat",
+			"所引用的回复消息不属于当前聊天，已拒绝读取该回复来源（不会回退读取私人规则或位置参数）；请在同一聊天内重新操作。")
 	}
-	// Reject cross-topic reply references defensively when both messages carry topic thread IDs.
-	if msg.MessageThreadID > 0 && reply.MessageThreadID > 0 && reply.MessageThreadID != msg.MessageThreadID {
-		return command.ReplyContext{}, nil
+	if reply.Chat.Type != "" && msg.Chat.Type != "" && !strings.EqualFold(reply.Chat.Type, msg.Chat.Type) {
+		return reject("reply_cross_chat",
+			"所引用的回复消息会话类型与当前聊天不一致，已拒绝读取该回复来源（不会回退读取私人规则或位置参数）。")
+	}
+
+	// Strictly bind effective topic thread ID, explicitly distinguishing 0 (non-topic) vs non-0 (topic)!
+	msgThread, msgThreadOK := effectiveMessageThreadID(msg)
+	replyThread, replyThreadOK := effectiveMessageThreadID(reply)
+	if !msgThreadOK || !replyThreadOK || msgThread != replyThread {
+		return reject("reply_cross_topic",
+			"所引用的回复消息与当前有效话题不一致（普通私聊与各话题之间严格隔离），已拒绝读取该回复来源（不会回退读取私人规则或位置参数）；请在同一话题内重新发送或明确选择来源。")
+	}
+
+	// Strictly bind initiator identity: replied source MUST be authored by the exact same personal user!
+	if msg.From == nil || reply.From == nil ||
+		reply.From.IsBot || reply.SenderChat != nil ||
+		reply.From.ID <= 0 || reply.From.ID == GroupAnonymousBotID ||
+		reply.From.ID != msg.From.ID {
+		return reject("reply_author_mismatch",
+			"所引用的回复消息发送者与当前发起人不一致（或非本人个人消息），已拒绝读取该回复来源（不会回退读取私人规则或位置参数）；请仅回复本人发送的文档或链接，或明确重新选择来源。")
+	}
+
+	// Reject explicit document attachment carrying an empty/invalid file_id immediately.
+	if reply.Document != nil && strings.TrimSpace(reply.Document.FileID) == "" {
+		return reject("reply_invalid_document",
+			"所引用的回复文档句柄无效或已失效，已阻断本次请求（不会回退读取同名私人规则或位置参数）；请重新上传文档或明确选择来源。")
 	}
 
 	var (
@@ -492,14 +562,18 @@ func ExtractReplyContextWithDocs(msg *Message) (command.ReplyContext, map[string
 	}
 
 	if len(candidates) == 0 {
-		return command.ReplyContext{}, nil
+		return reject("reply_no_candidates",
+			"所引用的回复消息不含可用的文档或订阅链接，已阻断本次请求（不会静默回退读取同名私人规则或位置参数）；请回复有效文档/链接，或不引用消息直接发起指令。")
 	}
 
-	return command.ReplyContext{
-		Present:     true,
-		UseAsSource: false,
-		Candidates:  candidates,
-	}, docs
+	return ReplyExtraction{
+		Context: command.ReplyContext{
+			Present:     true,
+			UseAsSource: false,
+			Candidates:  candidates,
+		},
+		Docs: docs,
+	}
 }
 
 func parseChatType(raw string) (access.TelegramChatType, bool) {

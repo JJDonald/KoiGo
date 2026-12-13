@@ -503,8 +503,8 @@ func buildFormalDemoStack(
 	dbPath := filepath.Join(workDir, "private", "m13-trial.db")
 
 	koipyText := string(koipyRaw)
-	if dispatchMode != "" && dispatchMode != "sequential" {
-		koipyText = strings.Replace(koipyText, `dispatch_mode: "sequential"`, fmt.Sprintf(`dispatch_mode: "%s"`, dispatchMode), 1)
+	if dispatchMode != "" && dispatchMode != "pipeline" {
+		koipyText = strings.Replace(koipyText, "speedScheduling: pipeline", "speedScheduling: "+dispatchMode, 1)
 	}
 	if err := os.WriteFile(koipyPath, []byte(koipyText), 0o600); err != nil {
 		beA.close()

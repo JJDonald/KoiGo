@@ -1332,7 +1332,7 @@ func (s *Service) runM13Prepare(ps *panelSession, prepareRev int64) {
 		ps.state = nextState
 		ps.m13LastErrorNote = reason
 		if nextState == store.TelegramSessionStateExpired {
-			ps.releasePreparedPlanLocked()
+			ps.clearDraftSensitiveInputsLocked()
 		}
 		newText, newMarkup, rErr := ps.renderLocked(s.callbackSecret)
 		editRev := ps.rev
@@ -1740,11 +1740,7 @@ func (s *Service) handleM13PanelCallback(
 
 func (s *Service) expireM13DraftSession(ctx context.Context, ps *panelSession, expectedRev int64, now time.Time) {
 	ps.mu.Lock()
-	if ps.m13PrepareCancel != nil {
-		ps.m13PrepareCancel()
-		ps.m13PrepareCancel = nil
-	}
-	ps.releasePreparedPlanLocked()
+	ps.clearDraftSensitiveInputsLocked()
 	ps.mu.Unlock()
 	s.expireSession(ctx, ps, expectedRev, now)
 }
@@ -1800,14 +1796,13 @@ func (s *Service) executeM13CancelDraft(
 	ps.mu.Lock()
 	ps.state = store.TelegramSessionStateCancelled
 	ps.rev = expectedRev + 1
-	ps.awaitingInput = false
 	ps.casInFlight = false
 	if wasPreparing {
 		ps.m13LastErrorNote = "已中止来源读取与计划准备，未创建测速任务，未扣减额度。"
 	} else {
 		ps.m13LastErrorNote = "未提交测速任务，未扣减额度。"
 	}
-	ps.releasePreparedPlanLocked()
+	ps.clearDraftSensitiveInputsLocked()
 	newText, newMarkup, renderErr := ps.renderLocked(s.callbackSecret)
 	editRev := ps.rev
 	ps.mu.Unlock()
@@ -2674,7 +2669,7 @@ func (s *Service) executeM13ConfirmTransition(
 		ps.state = finalState
 		ps.casInFlight = false
 		ps.m13LastErrorNote = note
-		ps.m13PendingClearPrepared = true
+		ps.clearDraftSensitiveInputsLocked()
 		newText, newMarkup, rErr := ps.renderLocked(s.callbackSecret)
 		editRev := ps.rev
 		ps.mu.Unlock()
@@ -2787,7 +2782,10 @@ func (s *Service) executeM13ConfirmTransition(
 	ps.m13TaskPlannedNodes = admitRes.TotalNodeUnits
 	ps.m13TaskPlannedWork = admitRes.TotalWorkUnits
 	ps.m13TaskRemoteQueues = make(map[string]string)
-	ps.m13PendingClearPrepared = true
+	// M13-R02: Immediately release all draft-phase sensitive inputs (raw command, reply
+	// candidates, document file refs, selection overrides, candidate maps) now that the
+	// immutable task is committed; PreparedPlan finishes releasing on defer when active=0.
+	ps.clearDraftSensitiveInputsLocked()
 	cancelAfterCommit := ps.m13CancelDuringConfirm
 	if admitRes.Replayed {
 		ps.m13LastErrorNote = fmt.Sprintf("命中本人历史任务 %s（重放新增 0 节点单元 / 0 工作单元，不自动重发结果）。", taskID)
@@ -2817,7 +2815,19 @@ func (s *Service) executeM13ConfirmTransition(
 	if renderErr == nil {
 		// Note: even if this edit fails/is unknown, the task IS already committed in SQLite!
 		// Never re-submit or alter task status on Telegram delivery errors (§3.4).
-		s.deliverPanelEdit(ps, editRev, newText, newMarkup)
+		if admitRes.Replayed {
+			s.deliverPanelEdit(ps, editRev, newText, newMarkup)
+		} else {
+			// M13-R03 / M13-R05: For newly admitted tasks, perform one immediate panel edit attempt
+			// WITHOUT spawning the generic M12 retry loop. Success updates ps.panelLastEditAt
+			// (preventing back-to-back progress edits inside progress_min_interval), and explicit
+			// 429 updates ps.panelRateLimitUntil so runTaskTracker / finalizeAndDeliverTask serve
+			// as the SINGLE coordinated editor honoring the panel's rate-limit and suppression state.
+			res := s.tryEditPanelOnce(ps, editRev, newText, newMarkup)
+			if res.status == store.TelegramDeliverySent || res.status == store.TelegramDeliveryUnknown {
+				s.syncSessionDeliveryIfCurrent(ps, editRev, res.status)
+			}
+		}
 	}
 
 	// Only launch automatic progress + terminal result tracker for NEWLY admitted tasks (NOT historical replays!).
