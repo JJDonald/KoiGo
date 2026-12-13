@@ -1365,6 +1365,9 @@ func (s *Service) sendOrEditDeliveryWithRetry(
 				}
 				editRev := ps.rev
 				ps.mu.Unlock()
+				if !s.recheckResultReadAuth(ctx, scope, actor, ownerID) {
+					return errSendSuppressed
+				}
 
 				edited, err := s.client.EditMessageText(ctx, EditMessageTextParams{
 					ChatID:      scope.ChatID,
@@ -1428,6 +1431,9 @@ func (s *Service) sendOrEditDeliveryWithRetry(
 				return nil
 			}
 			return err
+		}
+		if !s.recheckResultReadAuth(ctx, scope, actor, ownerID) {
+			return errSendSuppressed
 		}
 		_, err := s.sendTextMessage(ctx, scope, text, markup, false)
 		return err
@@ -1931,12 +1937,10 @@ func (s *Service) handleM13TaskViewResultAction(
 		answer("请私聊本机器人发送 /status 查看详细文字结果", true)
 		return store.TelegramUpdateOutcomeRejected, true
 	}
-	snap, err := s.store.GetTaskSnapshot(ctx, ownerID, taskID)
-	if err != nil || snap == nil {
+	if _, err := s.store.GetTaskSnapshot(ctx, ownerID, taskID); err != nil {
 		answer("未找到可查看的任务记录", true)
 		return store.TelegramUpdateOutcomeRejected, true
 	}
-	costSum, _ := s.store.GetTaskCostSummary(ctx, ownerID, taskID)
 
 	ps.mu.Lock()
 	unitPlans := append([]command.UnitPlanSummary(nil), ps.m13TaskUnitPlans...)
@@ -1944,9 +1948,24 @@ func (s *Service) handleM13TaskViewResultAction(
 	snapshotRef := ps.m13TaskSnapshotRef
 	indexMap := append([]command.NodeIndexMapping(nil), ps.m13TaskIndexMap...)
 	scope := ps.scope()
+	ownerUID := ps.ownerUID
 	ps.mu.Unlock()
 
 	answer("正在读取已持久化结果（不会重新测速）…", false)
+
+	// M13-R08-A/B: Re-verify live zero-time M07 auth, scope, and ownership AFTER answerCallbackQuery
+	// returns, then read fresh snapshot & cost summary immediately before delivering.
+	if !actor.Identity.IsPrivateDM() || actor.Identity.UserID != ownerUID ||
+		actor.Scope.ChatID != scope.ChatID || actor.Scope.EffectiveThreadID() != scope.EffectiveThreadID() ||
+		!s.recheckResultReadAuth(s.outboundCtx, scope, actor.Identity, ownerID) {
+		return store.TelegramUpdateOutcomeCompleted, true
+	}
+	snap, err := s.store.GetTaskSnapshot(s.outboundCtx, ownerID, taskID)
+	if err != nil || snap == nil {
+		return store.TelegramUpdateOutcomeCompleted, true
+	}
+	costSum, _ := s.store.GetTaskCostSummary(s.outboundCtx, ownerID, taskID)
+
 	viewID, _ := generateRandomToken(6)
 	destHash := s.computeResultDestHash(scope, 0, "explicit-view-"+viewID)
 	s.deliverTaskTextResults(
@@ -2087,19 +2106,34 @@ func (s *Service) handleStatusCommand(ctx context.Context, actor ExtractedActor)
 		nextRev:         1,
 	}
 
-	text, markup, actions, rErr := s.buildStatusPanelView(sp.id, sp.botID, 1, tasks)
-	if rErr != nil {
-		return "", false, 0
-	}
-	sp.deliveredActions = actions
-
 	ownerID := subj.OwnerID
 	recheck := func(recheckCtx context.Context) bool {
+		if !actor.Identity.IsPrivateDM() {
+			return false
+		}
 		reSubj, rErr := s.authorizer.ResolveSubject(recheckCtx, actor.Identity, time.Time{})
 		return rErr == nil && reSubj.Exists && reSubj.EffectiveUse && reSubj.OwnerID == ownerID
 	}
-	sentMsg, sendErr, retryAfter := s.sendTextMessageWithRateLimitRetry(ctx, actor.Scope, text, markup, true, recheck)
+
+	var latestActions map[string]statusPanelAction
+	sentMsg, sendErr, retryAfter := s.sendDynamicTextMessageWithRateLimitRetry(ctx, actor.Scope, true, recheck, func(buildCtx context.Context, attempt int) (dynamicSendPayload, error) {
+		curTasks := tasks
+		if attempt > 0 {
+			refreshed, _, _, _, rErr := s.store.ListTasks(buildCtx, ownerID, m13StatusTasksLimit, false, 0, "")
+			if rErr != nil {
+				return dynamicSendPayload{}, rErr
+			}
+			curTasks = refreshed
+		}
+		txt, mk, acts, vErr := s.buildStatusPanelView(sp.id, sp.botID, 1, curTasks)
+		if vErr != nil {
+			return dynamicSendPayload{}, vErr
+		}
+		latestActions = acts
+		return dynamicSendPayload{Text: txt, Markup: mk}, nil
+	})
 	if sendErr == nil && sentMsg.MessageID > 0 {
+		sp.deliveredActions = latestActions
 		sp.panelMessageID = sentMsg.MessageID
 		s.statusPanels.put(sp)
 	}
@@ -2195,7 +2229,11 @@ func (s *Service) attemptRefreshStatusPanelOnce(sp *statusPanel, actor Extracted
 	if !now.Before(sp.expiresAt) {
 		return panelEditOutcome{status: store.TelegramDeliverySuppressed}
 	}
-	// Live zero-time M07 recheck BEFORE every refresh attempt (including post-429 retries).
+	if !actor.Identity.IsPrivateDM() || sp.ownerUID != actor.Identity.UserID ||
+		sp.chatID != actor.Scope.ChatID || sp.messageThreadID != actor.Scope.EffectiveThreadID() {
+		return panelEditOutcome{status: store.TelegramDeliverySuppressed}
+	}
+	// Live zero-time M07 recheck BEFORE acquiring editMu and again inside editMu right before EditMessageText.
 	if !s.recheckResultReadAuth(s.outboundCtx, actor.Scope, actor.Identity, sp.ownerID) {
 		return panelEditOutcome{status: store.TelegramDeliverySuppressed}
 	}
@@ -2227,6 +2265,12 @@ func (s *Service) attemptRefreshStatusPanelOnce(sp *statusPanel, actor Extracted
 	text, markup, actions, rErr := s.buildStatusPanelView(sp.id, sp.botID, candidateRev, tasks)
 	if rErr != nil {
 		return panelEditOutcome{status: store.TelegramDeliveryFailed}
+	}
+
+	// Re-verify expiry and live zero-time M07 authorization inside editMu immediately before EditMessageText!
+	if s.isShuttingDown() || !s.now().Before(sp.expiresAt) ||
+		!s.recheckResultReadAuth(s.outboundCtx, actor.Scope, actor.Identity, sp.ownerID) {
+		return panelEditOutcome{status: store.TelegramDeliverySuppressed}
 	}
 
 	edited, eErr := s.client.EditMessageText(s.outboundCtx, EditMessageTextParams{
@@ -2430,7 +2474,7 @@ func (s *Service) handleStatusPanelCallback(
 	editUnknown := sp.editDeliveryUnknown
 	curDeliveredRev := sp.deliveredRev
 	act, actOK := sp.deliveredActions[tok.Action]
-	remRL := sp.rateLimitRemainingLocked(now)
+	remRL := sp.rateLimitRemainingLocked(time.Now())
 	sp.mu.Unlock()
 
 	if editUnknown {
@@ -2446,10 +2490,24 @@ func (s *Service) handleStatusPanelCallback(
 		return store.TelegramUpdateOutcomeRejected, true
 	}
 
+	recheckStatusActionAuth := func(rc context.Context) bool {
+		if !actor.Identity.IsPrivateDM() {
+			return false
+		}
+		if sp.ownerUID != actor.Identity.UserID || sp.chatID != actor.Scope.ChatID ||
+			sp.messageThreadID != actor.Scope.EffectiveThreadID() {
+			return false
+		}
+		return s.recheckResultReadAuth(rc, actor.Scope, actor.Identity, sp.ownerID)
+	}
+
 	switch act.Kind {
 	case stActRefresh:
 		if remRL > 0 {
 			answer("列表刷新正处于限流退避期，退避结束后将自动更新…", false)
+			if !recheckStatusActionAuth(s.outboundCtx) {
+				return store.TelegramUpdateOutcomeCompleted, true
+			}
 			s.scheduleStatusPanelRetry(sp, actor, remRL)
 			return store.TelegramUpdateOutcomeCompleted, true
 		}
@@ -2466,36 +2524,58 @@ func (s *Service) handleStatusPanelCallback(
 		return store.TelegramUpdateOutcomeCompleted, true
 
 	case stActInspect:
-		snap, err := s.store.GetTaskSnapshot(ctx, sp.ownerID, act.TaskID)
-		if err != nil {
+		// Pre-answer check ONLY verifies ownership & existence; NEVER reuse this pre-answer
+		// snapshot or cost summary after answerCallbackQuery or across 429 retries (M13-R08)!
+		peekSnap, err := s.store.GetTaskSnapshot(ctx, sp.ownerID, act.TaskID)
+		if err != nil || peekSnap == nil {
 			answer("未找到该任务", true)
 			return store.TelegramUpdateOutcomeRejected, true
 		}
-		costSum, _ := s.store.GetTaskCostSummary(ctx, sp.ownerID, act.TaskID)
+		initialWasTerminal := peekSnap.Status.IsTerminal()
 		answer("正在读取实时任务进度…", false)
-		text := formatTaskTerminalSummary(snap.ID, snap, costSum, nil, false, "", true)
-		if !snap.Status.IsTerminal() {
-			var b strings.Builder
-			processed := snap.Summary.Completed + snap.Summary.Failed
-			fmt.Fprintf(&b, "【任务实时进度】%s\n状态：%s · 已处理 %d/%d · 可用 %d · 失败 %d · 序号 #%d\n",
-				snap.ID, formatTaskStatusCN(snap.Status), processed, snap.Summary.Total, snap.Summary.Usable, snap.Summary.Failed, snap.Seq)
-			ds := s.scheduler.UnitDispatchStates(snap.ID)
-			stateByUnit := make(map[string]scheduler.UnitDispatchState, len(ds))
-			for _, st := range ds {
-				stateByUnit[st.UnitID] = st
+
+		sendScope := actor.Scope
+		sendScope.MessageID = 0 // standalone reply (replyToOrigin=false), never collide with /status panel originKey
+		_, _, _ = s.sendDynamicTextMessageWithRateLimitRetry(s.outboundCtx, sendScope, false, recheckStatusActionAuth, func(rc context.Context, attempt int) (dynamicSendPayload, error) {
+			curSnap, gErr := s.store.GetTaskSnapshot(rc, sp.ownerID, act.TaskID)
+			if gErr != nil || curSnap == nil {
+				return dynamicSendPayload{Skip: true}, nil
 			}
-			for _, u := range snap.Units {
-				done := u.Stats.CompletedSlots + u.Stats.FailedSlots + u.Stats.ConflictSlots
-				total := u.Stats.TotalNodes
-				if total == 0 {
-					total = len(u.Slots)
+			if !curSnap.Status.IsTerminal() {
+				var b strings.Builder
+				processed := curSnap.Summary.Completed + curSnap.Summary.Failed
+				fmt.Fprintf(&b, "【任务实时进度】%s\n状态：%s · 已处理 %d/%d · 可用 %d · 失败 %d · 序号 #%d\n",
+					curSnap.ID, formatTaskStatusCN(curSnap.Status), processed, curSnap.Summary.Total, curSnap.Summary.Usable, curSnap.Summary.Failed, curSnap.Seq)
+				ds := s.scheduler.UnitDispatchStates(curSnap.ID)
+				stateByUnit := make(map[string]scheduler.UnitDispatchState, len(ds))
+				for _, st := range ds {
+					stateByUnit[st.UnitID] = st
 				}
-				fmt.Fprintf(&b, "• %s %d/%d %s\n", u.BackendID, done, total, formatUnitPhaseCN(u.Status, stateByUnit[u.ID], ""))
+				for _, u := range curSnap.Units {
+					done := u.Stats.CompletedSlots + u.Stats.FailedSlots + u.Stats.ConflictSlots
+					total := u.Stats.TotalNodes
+					if total == 0 {
+						total = len(u.Slots)
+					}
+					fmt.Fprintf(&b, "• %s %d/%d %s\n", u.BackendID, done, total, formatUnitPhaseCN(u.Status, stateByUnit[u.ID], ""))
+				}
+				return dynamicSendPayload{Text: strings.TrimSpace(b.String())}, nil
 			}
-			text = strings.TrimSpace(b.String())
-		}
-		_, _, _ = s.sendTextMessageWithRateLimitRetry(s.outboundCtx, actor.Scope, text, nil, false, func(rc context.Context) bool {
-			return s.recheckResultReadAuth(rc, actor.Scope, actor.Identity, sp.ownerID)
+			// Task transitioned from running -> terminal during answerCallbackQuery wait or 429 retry wait (M13-R08-B):
+			// NEVER send stale "运行中" progress and NEVER auto-resend full per-backend reports!
+			if !initialWasTerminal {
+				if attempt > 0 {
+					// Post-429 retry of an obsolete running-progress message after task finished: discard cleanly.
+					return dynamicSendPayload{Skip: true}, nil
+				}
+				processed := curSnap.Summary.Completed + curSnap.Summary.Failed
+				notice := fmt.Sprintf("【任务已结束】%s\n状态：%s · 已处理 %d/%d · 可用 %d · 失败 %d · 序号 #%d\n任务已结束，不再显示过程进度；如需再次查看完整文字结果，请刷新 /status 列表后主动点击查看（不会重新测速）。",
+					curSnap.ID, formatTaskStatusCN(curSnap.Status), processed, curSnap.Summary.Total, curSnap.Summary.Usable, curSnap.Summary.Failed, curSnap.Seq)
+				return dynamicSendPayload{Text: notice}, nil
+			}
+			// Task was already terminal when user clicked the visible old button: render fresh summary from DB.
+			curCost, _ := s.store.GetTaskCostSummary(rc, sp.ownerID, act.TaskID)
+			return dynamicSendPayload{Text: formatTaskTerminalSummary(curSnap.ID, curSnap, curCost, nil, false, "", true)}, nil
 		})
 		return store.TelegramUpdateOutcomeCompleted, true
 
@@ -2514,13 +2594,21 @@ func (s *Service) handleStatusPanelCallback(
 		return store.TelegramUpdateOutcomeCompleted, true
 
 	case stActViewResult:
-		snap, err := s.store.GetTaskSnapshot(ctx, sp.ownerID, act.TaskID)
-		if err != nil || snap == nil {
+		if _, err := s.store.GetTaskSnapshot(ctx, sp.ownerID, act.TaskID); err != nil {
 			answer("未找到可查看的任务记录", true)
 			return store.TelegramUpdateOutcomeRejected, true
 		}
-		costSum, _ := s.store.GetTaskCostSummary(ctx, sp.ownerID, act.TaskID)
 		answer("正在加载已持久化结果（不重新执行测速）…", false)
+		// M13-R08-A/B: Re-verify live zero-time M07 auth, scope, and ownership AFTER answerCallbackQuery
+		// returns, then read fresh snapshot & cost summary immediately before delivering.
+		if !recheckStatusActionAuth(s.outboundCtx) {
+			return store.TelegramUpdateOutcomeCompleted, true
+		}
+		snap, err := s.store.GetTaskSnapshot(s.outboundCtx, sp.ownerID, act.TaskID)
+		if err != nil || snap == nil {
+			return store.TelegramUpdateOutcomeCompleted, true
+		}
+		costSum, _ := s.store.GetTaskCostSummary(s.outboundCtx, sp.ownerID, act.TaskID)
 		viewID, _ := generateRandomToken(6)
 		destHash := s.computeResultDestHash(actor.Scope, 0, "status-view-"+viewID)
 		// Historical /status view has no in-memory indexMap/sort proof -> uses safe SortOrigin + "输入序" (§4.1)!

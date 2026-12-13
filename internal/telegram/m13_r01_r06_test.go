@@ -67,6 +67,7 @@ type m13LoopbackTelegramHTTP struct {
 	nextMsgID             int64
 	filesByID             map[string]TelegramFile
 	fileDataByPath        map[string][]byte
+	sendFaults            []m13HTTPFault
 	editFaults            []m13HTTPFault
 	answerHolds           map[string]*m13AnswerHold
 	autoDetectNotModified bool
@@ -187,6 +188,32 @@ func startM13LoopbackTelegramHTTP(t *testing.T, token string) *m13LoopbackTelegr
 			var p SendMessageParams
 			_ = json.NewDecoder(r.Body).Decode(&p)
 			h.mu.Lock()
+			var fault *m13HTTPFault
+			if len(h.sendFaults) > 0 {
+				f := h.sendFaults[0]
+				h.sendFaults = h.sendFaults[1:]
+				fault = &f
+			}
+			if fault != nil {
+				rec := m13HTTPBotAudit{
+					At: now, Method: "sendMessage", HTTPStatus: fault.HTTPStatus,
+					ChatID: p.ChatID, ThreadID: p.MessageThreadID, Text: p.Text, ReplyMarkup: p.ReplyMarkup,
+				}
+				h.calls = append(h.calls, rec)
+				h.broadcastLocked()
+				h.mu.Unlock()
+				w.WriteHeader(fault.HTTPStatus)
+				resp := map[string]any{
+					"ok":          false,
+					"error_code":  fault.ErrorCode,
+					"description": fault.Description,
+				}
+				if fault.RetryAfter > 0 {
+					resp["parameters"] = map[string]any{"retry_after": fault.RetryAfter}
+				}
+				_ = json.NewEncoder(w).Encode(resp)
+				return
+			}
 			h.nextMsgID++
 			mid := h.nextMsgID
 			rec := m13HTTPBotAudit{
@@ -332,6 +359,17 @@ func (h *m13LoopbackTelegramHTTP) registerFile(fileID, relPath string, data []by
 		FilePath:     relPath,
 	}
 	h.fileDataByPath[relPath] = append([]byte(nil), data...)
+	h.mu.Unlock()
+}
+
+func (h *m13LoopbackTelegramHTTP) enqueueSend429(retryAfterSec int) {
+	h.mu.Lock()
+	h.sendFaults = append(h.sendFaults, m13HTTPFault{
+		HTTPStatus:  http.StatusTooManyRequests,
+		ErrorCode:   http.StatusTooManyRequests,
+		Description: fmt.Sprintf("Too Many Requests: retry after %d", retryAfterSec),
+		RetryAfter:  retryAfterSec,
+	})
 	h.mu.Unlock()
 }
 

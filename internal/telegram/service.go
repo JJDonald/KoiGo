@@ -748,6 +748,12 @@ func (s *Service) sleepRetryWait(ctx context.Context, d time.Duration) bool {
 	}
 }
 
+type dynamicSendPayload struct {
+	Text   string
+	Markup *InlineKeyboardMarkup
+	Skip   bool // true => discard obsolete/superseded outbound message without sending
+}
+
 func (s *Service) sendTextMessageWithRateLimitRetry(
 	ctx context.Context,
 	scope ChatScope,
@@ -755,6 +761,24 @@ func (s *Service) sendTextMessageWithRateLimitRetry(
 	markup *InlineKeyboardMarkup,
 	replyToOrigin bool,
 	recheckAuth func(context.Context) bool,
+) (Message, error, time.Duration) {
+	return s.sendDynamicTextMessageWithRateLimitRetry(ctx, scope, replyToOrigin, recheckAuth, func(context.Context, int) (dynamicSendPayload, error) {
+		return dynamicSendPayload{Text: text, Markup: markup}, nil
+	})
+}
+
+// sendDynamicTextMessageWithRateLimitRetry executes outbound sendMessage with:
+//   - R06-A2/A3 cross-restart persisted retry_not_before backoff handling,
+//   - M13-R08-A unconditional live recheckAuth BEFORE the FIRST send attempt (even with no prior
+//     backoff row) AND BEFORE every post-429 retry attempt,
+//   - M13-R08-B fresh dynamic payload construction immediately before EVERY actual send attempt
+//     (supporting Skip=true to cleanly discard stale dynamic progress that entered terminal).
+func (s *Service) sendDynamicTextMessageWithRateLimitRetry(
+	ctx context.Context,
+	scope ChatScope,
+	replyToOrigin bool,
+	recheckAuth func(context.Context) bool,
+	buildPayload func(ctx context.Context, attempt int) (dynamicSendPayload, error),
 ) (Message, error, time.Duration) {
 	originKey := ""
 	if scope.MessageID > 0 {
@@ -770,6 +794,54 @@ func (s *Service) sendTextMessageWithRateLimitRetry(
 		if dErr := s.store.ClearTelegramOriginSendBackoff(s.outboundCtx, s.botKeyHash, originKey, s.now()); dErr != nil && !s.isShuttingDown() {
 			s.logf("clear sendMessage backoff failed: %s", s.redactErr(dErr))
 		}
+	}
+
+	checkReadyAndBuild := func(attempt int) (dynamicSendPayload, error) {
+		if s.isShuttingDown() {
+			return dynamicSendPayload{}, ErrServiceClosed
+		}
+		if ctx.Err() != nil {
+			return dynamicSendPayload{}, ctx.Err()
+		}
+		if recheckAuth != nil && !recheckAuth(ctx) {
+			if s.isShuttingDown() {
+				return dynamicSendPayload{}, ErrServiceClosed
+			}
+			if ctx.Err() != nil {
+				return dynamicSendPayload{}, ctx.Err()
+			}
+			clearBackoff()
+			return dynamicSendPayload{}, errSendSuppressed
+		}
+		if s.isShuttingDown() {
+			return dynamicSendPayload{}, ErrServiceClosed
+		}
+		if ctx.Err() != nil {
+			return dynamicSendPayload{}, ctx.Err()
+		}
+		payload, bErr := buildPayload(ctx, attempt)
+		if bErr != nil {
+			if !errors.Is(bErr, ErrServiceClosed) && !errors.Is(bErr, context.Canceled) && !s.isShuttingDown() {
+				clearBackoff()
+			}
+			return dynamicSendPayload{}, bErr
+		}
+		if payload.Skip {
+			clearBackoff()
+			return dynamicSendPayload{}, errSendSuppressed
+		}
+		// Final live auth gate right after dynamic DB reads (in case auth changed during DB read).
+		if recheckAuth != nil && !recheckAuth(ctx) {
+			if s.isShuttingDown() {
+				return dynamicSendPayload{}, ErrServiceClosed
+			}
+			if ctx.Err() != nil {
+				return dynamicSendPayload{}, ctx.Err()
+			}
+			clearBackoff()
+			return dynamicSendPayload{}, errSendSuppressed
+		}
+		return payload, nil
 	}
 
 	// R06-A2/A3: Honor any persisted cross-restart sendMessage 429 retry_not_before deadline
@@ -803,26 +875,16 @@ func (s *Service) sendTextMessageWithRateLimitRetry(
 					return Message{}, ErrServiceClosed, 0
 				}
 			}
-			if recheckAuth != nil && !recheckAuth(ctx) {
-				if s.isShuttingDown() {
-					return Message{}, ErrServiceClosed, 0
-				}
-				if ctx.Err() != nil {
-					return Message{}, ctx.Err(), 0
-				}
-				clearBackoff()
-				return Message{}, errSendSuppressed, 0
-			}
-			if s.isShuttingDown() {
-				return Message{}, ErrServiceClosed, 0
-			}
-			if ctx.Err() != nil {
-				return Message{}, ctx.Err(), 0
-			}
 		}
 	}
 
-	msg, err := s.sendTextMessage(ctx, scope, text, markup, replyToOrigin)
+	// M13-R08-A/B: Always run live auth check + fresh payload build BEFORE the first send attempt!
+	payload, prepErr := checkReadyAndBuild(0)
+	if prepErr != nil {
+		return Message{}, prepErr, 0
+	}
+
+	msg, err := s.sendTextMessage(ctx, scope, payload.Text, payload.Markup, replyToOrigin)
 	if err == nil {
 		clearBackoff()
 		return msg, nil, 0
@@ -861,23 +923,14 @@ func (s *Service) sendTextMessageWithRateLimitRetry(
 			}
 			return Message{}, ErrServiceClosed, 0
 		}
-		if recheckAuth != nil && !recheckAuth(ctx) {
-			if s.isShuttingDown() {
-				return Message{}, ErrServiceClosed, 0
-			}
-			if ctx.Err() != nil {
-				return Message{}, ctx.Err(), 0
-			}
-			clearBackoff()
-			return Message{}, errSendSuppressed, 0
+
+		// M13-R08-A/B: Re-verify live auth + rebuild fresh dynamic payload right before every retry!
+		retryPayload, retryPrepErr := checkReadyAndBuild(attempt + 1)
+		if retryPrepErr != nil {
+			return Message{}, retryPrepErr, 0
 		}
-		if s.isShuttingDown() {
-			return Message{}, ErrServiceClosed, 0
-		}
-		if ctx.Err() != nil {
-			return Message{}, ctx.Err(), 0
-		}
-		msg, err = s.sendTextMessage(ctx, scope, text, markup, replyToOrigin)
+
+		msg, err = s.sendTextMessage(ctx, scope, retryPayload.Text, retryPayload.Markup, replyToOrigin)
 		if err == nil {
 			clearBackoff()
 			return msg, nil, 0

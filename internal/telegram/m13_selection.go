@@ -1889,6 +1889,10 @@ func (s *Service) executeM13ConfirmPageTurn(
 	ps.mu.Unlock()
 
 	answer("正在切换确认页明细…", false)
+	if !s.recheckResultReadAuth(s.outboundCtx, ps.scope(), ps.actorIdentity(), ps.ownerID) {
+		s.suppressPanelEdit(ps, editRev)
+		return store.TelegramUpdateOutcomeCompleted, true
+	}
 	if rErr == nil {
 		s.deliverPanelEdit(ps, editRev, newText, newMarkup)
 	}
@@ -1989,6 +1993,10 @@ func (s *Service) executeM13BackTransition(
 	ps.mu.Unlock()
 
 	answer("已返回上一步（已清除旧下游选择与旧确认计划）", false)
+	if !s.recheckResultReadAuth(s.outboundCtx, ps.scope(), ps.actorIdentity(), ps.ownerID) {
+		s.suppressPanelEdit(ps, editRev)
+		return store.TelegramUpdateOutcomeCompleted, true
+	}
 	if renderErr == nil {
 		s.deliverPanelEdit(ps, editRev, newText, newMarkup)
 	}
@@ -2243,6 +2251,10 @@ func (s *Service) executeM13SelectionAction(
 		ps.mu.Unlock()
 
 		answer("正在更新选择面板…", false)
+		if !s.recheckResultReadAuth(s.outboundCtx, ps.scope(), ps.actorIdentity(), ps.ownerID) {
+			s.suppressPanelEdit(ps, editRev)
+			return store.TelegramUpdateOutcomeCompleted, true
+		}
 		if renderErr == nil {
 			s.deliverPanelEdit(ps, editRev, newText, newMarkup)
 		}
@@ -2344,6 +2356,14 @@ func (s *Service) executeM13SelectionAction(
 		answer("将读取一次来源（不会开始测速）…", false)
 	} else {
 		answer("正在进入下一步…", false)
+	}
+	if !s.recheckResultReadAuth(s.outboundCtx, ps.scope(), ps.actorIdentity(), ps.ownerID) {
+		if enterPrepare {
+			s.expireM13DraftSession(s.outboundCtx, ps, editRev, s.now())
+		} else {
+			s.suppressPanelEdit(ps, editRev)
+		}
+		return store.TelegramUpdateOutcomeCompleted, true
 	}
 
 	if renderErr == nil {
