@@ -335,43 +335,47 @@ type panelSession struct {
 	// draft sensitive inputs are cleared separately via clearDraftSensitiveInputsLocked
 	// when no longer needed, while preserving task progress, cancel, explicit result view,
 	// and snapshot provenance until full session teardown).
-	m13Mode                   bool
-	m13RawCommand             string
-	m13ReplyCtx               command.ReplyContext
-	m13ReplyDocs              map[string]Document
-	m13Selection              command.SelectionOverrides
-	m13Step                   m13StepKind
-	m13StepHistory            []m13StepKind
-	m13StepItems              []m13StepItem
-	m13StepItemByKey          map[string]int
-	m13SelectedKeys           []string
-	m13LatestPreview          command.PlanPreview
-	m13OutputPrefAck          bool
-	m13PreparedPlan           *command.PreparedPlan
-	m13PreparedActive         int
-	m13PendingClearPrepared   bool
-	m13ConfirmLogicalKey      string
-	m13ConfirmPage            int
-	m13PrepareCancel          context.CancelFunc
-	m13CancelDuringConfirm    bool
-	m13LastErrorNote          string
-	m13TaskID                 string
-	m13TaskTerminal           bool
-	m13TaskTerminalDelivered  bool
-	m13TaskReplay             bool
-	m13TaskCancelRequested    bool
-	m13TaskSortMode           command.SortMode
-	m13TaskSnapshotRef        string
-	m13TaskIndexMap           []command.NodeIndexMapping
-	m13TaskUnitPlans          []command.UnitPlanSummary
-	m13TaskPlannedNodes       int
-	m13TaskPlannedWork        int
-	m13TaskLastSeq            int64
-	m13TaskLastProgressEditAt time.Time
-	m13TaskRemoteQueues       map[string]string // unitID -> sanitized remote queue text
-	m13TaskLastSnapshot       *store.TaskSnapshot
-	m13TaskLastCostSummary    *store.TaskCostSummary
-	m13TaskDeliverySuppressed bool
+	m13Mode                      bool
+	m13RawCommand                string
+	m13ReplyCtx                  command.ReplyContext
+	m13ReplyDocs                 map[string]Document
+	m13Selection                 command.SelectionOverrides
+	m13Step                      m13StepKind
+	m13StepHistory               []m13StepKind
+	m13StepItems                 []m13StepItem
+	m13StepItemByKey             map[string]int
+	m13SelectedKeys              []string
+	m13LatestPreview             command.PlanPreview
+	m13OutputPrefAck             bool
+	m13PreparedPlan              *command.PreparedPlan
+	m13PreparedActive            int
+	m13PendingClearPrepared      bool
+	m13ConfirmLogicalKey         string
+	m13ConfirmPage               int
+	m13PrepareCancel             context.CancelFunc
+	m13CancelDuringConfirm       bool
+	m13LastErrorNote             string
+	m13TaskID                    string
+	m13TaskTerminal              bool
+	m13TaskTerminalDelivered     bool
+	m13TaskReplay                bool
+	m13TaskCancelRequested       bool
+	m13TaskSortMode              command.SortMode
+	m13TaskSnapshotRef           string
+	m13TaskIndexMap              []command.NodeIndexMapping
+	m13TaskUnitPlans             []command.UnitPlanSummary
+	m13TaskPlannedNodes          int
+	m13TaskPlannedWork           int
+	m13TaskLastSeq               int64
+	m13TaskLastProgressEditAt    time.Time
+	m13TaskRemoteQueues          map[string]string // unitID -> sanitized remote queue text
+	m13TaskLastSnapshot          *store.TaskSnapshot
+	m13TaskLastCostSummary       *store.TaskCostSummary
+	m13TaskDeliverySuppressed    bool
+	m13TaskTrackerActive         bool
+	m13TaskRefreshWakeCh         chan struct{}
+	m13TaskManualRefreshWanted   bool
+	m13TaskManualRefresh429Tries int
 
 	// Unified per-panel rate-limit deadline and last-edit timestamp shared across initial
 	// task edit, automatic progress, manual refresh, generic retry, and terminal summary
@@ -450,6 +454,38 @@ func (ps *panelSession) recordPanelEditSuccessLocked(now time.Time) {
 	}
 }
 
+// requestTaskManualRefreshLocked records an explicit manual [刷新] intent and signals
+// runTaskTracker via a non-blocking buffered(1) channel so automatic progress, manual
+// refresh, 429 backoff recovery, and terminal delivery share ONE serialized editor (M13-R07).
+func (ps *panelSession) requestTaskManualRefreshLocked() {
+	ps.m13TaskManualRefreshWanted = true
+	ps.m13TaskManualRefresh429Tries = 0
+	if ps.m13TaskRefreshWakeCh == nil {
+		ps.m13TaskRefreshWakeCh = make(chan struct{}, 1)
+	}
+	select {
+	case ps.m13TaskRefreshWakeCh <- struct{}{}:
+	default:
+	}
+}
+
+// updateTaskSnapshotMonotonicLocked updates ps.m13TaskLastSnapshot and ps.m13TaskLastSeq
+// strictly monotonically by snap.Seq so an older snapshot can never overwrite a newer one (M13-R07-B).
+func (ps *panelSession) updateTaskSnapshotMonotonicLocked(snap *store.TaskSnapshot) bool {
+	if snap == nil {
+		return false
+	}
+	if ps.m13TaskLastSnapshot != nil && snap.Seq < ps.m13TaskLastSnapshot.Seq {
+		return false
+	}
+	if snap.Seq < ps.m13TaskLastSeq {
+		return false
+	}
+	ps.m13TaskLastSnapshot = snap
+	ps.m13TaskLastSeq = snap.Seq
+	return true
+}
+
 func (ps *panelSession) isGenericEditRetryBlockedLocked() bool {
 	if ps.cleared || ps.editDeliveryUnknown || ps.deliveredRev >= ps.rev {
 		return true
@@ -476,6 +512,8 @@ func (ps *panelSession) clearSensitiveLocked() {
 	ps.candidateByKey = nil
 	ps.selectedKeys = nil
 	ps.summary = previewSummary{}
+	ps.m13TaskManualRefreshWanted = false
+	ps.m13TaskManualRefresh429Tries = 0
 	ps.clearDraftSensitiveInputsLocked()
 }
 

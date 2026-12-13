@@ -404,6 +404,7 @@ type m13CountableSourceReader struct {
 	imp          *importer.Service
 	subBodyByURL map[string][]byte
 	fetchDelay   time.Duration
+	onFetchHTTPS func(rawURL string)
 	subFetches   atomic.Int64
 	cvtFetches   atomic.Int64
 	subStoreCnt  atomic.Int64
@@ -417,6 +418,9 @@ func (r *m13CountableSourceReader) FetchHTTPS(ctx context.Context, p *access.Pri
 
 func (r *m13CountableSourceReader) FetchHTTPSSnapshot(ctx context.Context, _ *access.Principal, rawURL string, hardMax int) (importer.ImportedSnapshot, error) {
 	r.subFetches.Add(1)
+	if r.onFetchHTTPS != nil {
+		r.onFetchHTTPS(rawURL)
+	}
 	if r.fetchDelay > 0 {
 		select {
 		case <-time.After(r.fetchDelay):

@@ -310,7 +310,272 @@ func (s *Service) launchTaskTracker(ps *panelSession, ownerID, taskID string) {
 	}()
 }
 
+func pruneStaleQueuesFromSnapshotLocked(ps *panelSession, snap *store.TaskSnapshot) {
+	if ps == nil || snap == nil || len(ps.m13TaskRemoteQueues) == 0 {
+		return
+	}
+	for _, u := range snap.Units {
+		done := u.Stats.CompletedSlots + u.Stats.FailedSlots + u.Stats.ConflictSlots
+		if done > 0 || u.Status.IsTerminal() {
+			delete(ps.m13TaskRemoteQueues, u.ID)
+		}
+	}
+}
+
+// executeM13TaskPanelProgressEdit is the SINGLE authoritative progress-edit path for a running
+// task panel, used by runTaskTracker (for both automatic progress and manual [刷新] intents)
+// and as the strict fallback for historical replayed active task panels without a tracker (M13-R07).
+//
+// Invariants enforced strictly inside ps.editMu right before EditMessageText:
+//   - M13-R03: respects unified per-panel 429 deadline (and progress_min_interval for auto progress).
+//   - M13-R05: refuses to edit if terminal/delivered/suppressed (memory + SQLite).
+//   - M13-R07-A: re-verifies live zero-time M07 authorization AFTER lock waits / callback answers.
+//   - M13-R07-B: fetches fresh SQLite snapshot inside editMu and enforces monotonic snap.Seq updates.
+//   - M13-R07-C: preserves m13TaskManualRefreshWanted on explicit 429 and returns retryAfter so
+//     runTaskTracker arms a recovery timer independent of backend events; NotModified counts as clean success.
+func (s *Service) executeM13TaskPanelProgressEdit(
+	ctx context.Context,
+	ps *panelSession,
+	ownerID, taskID string,
+	isManual bool,
+) (requeueWait time.Duration, becameTerminal bool) {
+	if s.isShuttingDown() || ctx.Err() != nil {
+		return 0, false
+	}
+	if s.isM13TaskPanelDeliveryBlocked(ps) {
+		ps.mu.Lock()
+		ps.m13TaskManualRefreshWanted = false
+		ps.m13TaskManualRefresh429Tries = 0
+		ps.mu.Unlock()
+		return 0, false
+	}
+
+	ps.mu.Lock()
+	if ps.m13TaskManualRefreshWanted {
+		isManual = true
+	}
+	if ps.cleared || ps.editDeliveryUnknown || ps.m13TaskTerminal || ps.m13TaskTerminalDelivered ||
+		ps.m13TaskDeliverySuppressed || ps.state != store.TelegramSessionStateTaskActive || ps.panelMessageID <= 0 {
+		ps.m13TaskManualRefreshWanted = false
+		ps.m13TaskManualRefresh429Tries = 0
+		ps.mu.Unlock()
+		return 0, false
+	}
+	nowCheck := time.Now()
+	var wait time.Duration
+	if remRL := ps.panelRateLimitRemainingLocked(nowCheck); remRL > wait {
+		wait = remRL
+	}
+	if !isManual && !ps.panelLastEditAt.IsZero() {
+		elapsed := nowCheck.Sub(ps.panelLastEditAt)
+		if elapsed < s.progressMinInterval {
+			if remTh := s.progressMinInterval - elapsed; remTh > wait {
+				wait = remTh
+			}
+		}
+	}
+	if wait > 0 {
+		ps.mu.Unlock()
+		return wait, false
+	}
+	ps.mu.Unlock()
+
+	ps.editMu.Lock()
+	defer ps.editMu.Unlock()
+
+	if s.isShuttingDown() || ctx.Err() != nil {
+		return 0, false
+	}
+	if s.isM13TaskPanelDeliveryBlocked(ps) {
+		ps.mu.Lock()
+		ps.m13TaskManualRefreshWanted = false
+		ps.m13TaskManualRefresh429Tries = 0
+		ps.mu.Unlock()
+		return 0, false
+	}
+
+	ps.mu.Lock()
+	if ps.m13TaskManualRefreshWanted {
+		isManual = true
+	}
+	if ps.cleared || ps.editDeliveryUnknown || ps.m13TaskTerminal || ps.m13TaskTerminalDelivered ||
+		ps.m13TaskDeliverySuppressed || ps.state != store.TelegramSessionStateTaskActive || ps.panelMessageID <= 0 {
+		ps.m13TaskManualRefreshWanted = false
+		ps.m13TaskManualRefresh429Tries = 0
+		ps.mu.Unlock()
+		return 0, false
+	}
+	nowInner := time.Now()
+	var innerWait time.Duration
+	if remRL := ps.panelRateLimitRemainingLocked(nowInner); remRL > innerWait {
+		innerWait = remRL
+	}
+	if !isManual && !ps.panelLastEditAt.IsZero() {
+		elapsed := nowInner.Sub(ps.panelLastEditAt)
+		if elapsed < s.progressMinInterval {
+			if remTh := s.progressMinInterval - elapsed; remTh > innerWait {
+				innerWait = remTh
+			}
+		}
+	}
+	if innerWait > 0 {
+		ps.mu.Unlock()
+		return innerWait, false
+	}
+	actor := ps.actorIdentity()
+	scope := ps.scope()
+	chatID := ps.chatID
+	panelMsgID := ps.panelMessageID
+	ps.mu.Unlock()
+
+	// Fresh authoritative SQLite snapshot read INSIDE editMu so no older snapshot can ever race ahead!
+	snap, sErr := s.store.GetTaskSnapshot(ctx, ownerID, taskID)
+	if sErr != nil || snap == nil {
+		return 0, false
+	}
+	if snap.Status.IsTerminal() {
+		ps.mu.Lock()
+		ps.m13TaskManualRefreshWanted = false
+		ps.m13TaskManualRefresh429Tries = 0
+		ps.mu.Unlock()
+		return 0, true // Terminal delivery handles final edit strictly; never edit progress on terminal!
+	}
+	dispatchStates := s.scheduler.UnitDispatchStates(taskID)
+
+	// M13-R07-A: Mandatory live zero-time M07 authorization recheck AFTER callback answer,
+	// AFTER editMu acquisition, AFTER backoff wait, and IMMEDIATELY BEFORE EditMessageText!
+	if !s.recheckResultReadAuth(ctx, scope, actor, ownerID) {
+		ps.mu.Lock()
+		ps.m13TaskManualRefreshWanted = false
+		ps.m13TaskManualRefresh429Tries = 0
+		ps.mu.Unlock()
+		return 0, false
+	}
+	if s.isM13TaskPanelDeliveryBlocked(ps) {
+		ps.mu.Lock()
+		ps.m13TaskManualRefreshWanted = false
+		ps.m13TaskManualRefresh429Tries = 0
+		ps.mu.Unlock()
+		return 0, false
+	}
+
+	ps.mu.Lock()
+	if ps.cleared || ps.editDeliveryUnknown || ps.m13TaskTerminal || ps.m13TaskTerminalDelivered ||
+		ps.m13TaskDeliverySuppressed || ps.state != store.TelegramSessionStateTaskActive || ps.panelMessageID <= 0 {
+		ps.m13TaskManualRefreshWanted = false
+		ps.m13TaskManualRefresh429Tries = 0
+		ps.mu.Unlock()
+		return 0, false
+	}
+	if remRL := ps.panelRateLimitRemainingLocked(time.Now()); remRL > 0 {
+		ps.mu.Unlock()
+		return remRL, false
+	}
+	// M13-R07-B: Strict monotonic snapshot guard — never let an older snapshot overwrite a newer one!
+	if !ps.updateTaskSnapshotMonotonicLocked(snap) {
+		ps.mu.Unlock()
+		return 0, false
+	}
+	pruneStaleQueuesFromSnapshotLocked(ps, snap)
+	editRev := ps.rev
+	text, markup, rErr := ps.renderM13ProgressWithDispatchLocked(s.callbackSecret, dispatchStates)
+	ps.mu.Unlock()
+	if rErr != nil {
+		return 0, false
+	}
+
+	edited, err := s.client.EditMessageText(s.outboundCtx, EditMessageTextParams{
+		ChatID:      chatID,
+		MessageID:   panelMsgID,
+		Text:        text,
+		ReplyMarkup: markup,
+	})
+	if err == nil {
+		if edited.MessageID != panelMsgID || edited.Chat.ID != chatID {
+			ps.mu.Lock()
+			ps.editDeliveryUnknown = true
+			ps.lastDeliveryStatus = store.TelegramDeliveryUnknown
+			ps.m13TaskManualRefreshWanted = false
+			ps.m13TaskManualRefresh429Tries = 0
+			ps.mu.Unlock()
+			return 0, false
+		}
+		s.stats.messagesEdited.Add(1)
+		nowDone := time.Now()
+		ps.mu.Lock()
+		if editRev > ps.deliveredRev {
+			ps.deliveredRev = editRev
+		}
+		ps.lastDeliveryStatus = store.TelegramDeliverySent
+		ps.recordPanelEditSuccessLocked(nowDone)
+		ps.m13TaskManualRefreshWanted = false
+		ps.m13TaskManualRefresh429Tries = 0
+		ps.mu.Unlock()
+		return 0, false
+	}
+	if IsMessageNotModifiedError(err) {
+		// M13-R07-C: Unchanged content on recovery refresh counts as clean idempotent completion.
+		nowDone := time.Now()
+		ps.mu.Lock()
+		if editRev > ps.deliveredRev {
+			ps.deliveredRev = editRev
+		}
+		ps.lastDeliveryStatus = store.TelegramDeliverySent
+		ps.recordPanelEditSuccessLocked(nowDone)
+		ps.m13TaskManualRefreshWanted = false
+		ps.m13TaskManualRefresh429Tries = 0
+		ps.mu.Unlock()
+		return 0, false
+	}
+	if isExplicitRateLimit(err) {
+		rlWait := extractRetryAfter(err)
+		until := time.Now().Add(rlWait)
+		ps.mu.Lock()
+		ps.recordPanelRateLimitLocked(until)
+		if isManual {
+			ps.m13TaskManualRefresh429Tries++
+			if ps.m13TaskManualRefresh429Tries > m13MaxResultRetries {
+				ps.m13TaskManualRefreshWanted = false
+				ps.mu.Unlock()
+				return 0, false
+			}
+			ps.m13TaskManualRefreshWanted = true
+		}
+		ps.mu.Unlock()
+		return rlWait, false
+	}
+	if classifySendErrorDeliveryStatus(err) == store.TelegramDeliveryUnknown {
+		ps.mu.Lock()
+		ps.editDeliveryUnknown = true
+		ps.lastDeliveryStatus = store.TelegramDeliveryUnknown
+		ps.m13TaskManualRefreshWanted = false
+		ps.m13TaskManualRefresh429Tries = 0
+		ps.mu.Unlock()
+		return 0, false
+	}
+	ps.mu.Lock()
+	ps.m13TaskManualRefreshWanted = false
+	ps.m13TaskManualRefresh429Tries = 0
+	ps.mu.Unlock()
+	return 0, false
+}
+
 func (s *Service) runTaskTracker(ps *panelSession, ownerID, taskID string) {
+	ps.mu.Lock()
+	if ps.m13TaskRefreshWakeCh == nil {
+		ps.m13TaskRefreshWakeCh = make(chan struct{}, 1)
+	}
+	refreshWakeCh := ps.m13TaskRefreshWakeCh
+	ps.m13TaskTrackerActive = true
+	ps.mu.Unlock()
+	defer func() {
+		ps.mu.Lock()
+		ps.m13TaskTrackerActive = false
+		ps.m13TaskManualRefreshWanted = false
+		ps.m13TaskManualRefresh429Tries = 0
+		ps.mu.Unlock()
+	}()
+
 	// Step 1: Subscribe to shared events.Broker BEFORE any SQLite read (§3.3)!
 	sub, unsub := s.broker.Subscribe(taskID)
 	defer func() {
@@ -322,6 +587,7 @@ func (s *Service) runTaskTracker(ps *panelSession, ownerID, taskID string) {
 	var lastSeq int64
 	var pendingEditTimer *time.Timer
 	var pendingEditCh <-chan time.Time
+	var pendingEditDeadline time.Time
 
 	stopPendingTimer := func() {
 		if pendingEditTimer != nil {
@@ -333,6 +599,7 @@ func (s *Service) runTaskTracker(ps *panelSession, ownerID, taskID string) {
 			}
 			pendingEditTimer = nil
 			pendingEditCh = nil
+			pendingEditDeadline = time.Time{}
 		}
 	}
 	defer stopPendingTimer()
@@ -342,6 +609,7 @@ func (s *Service) runTaskTracker(ps *panelSession, ownerID, taskID string) {
 			delay = 10 * time.Millisecond
 		}
 		stopPendingTimer()
+		pendingEditDeadline = time.Now().Add(delay)
 		pendingEditTimer = time.NewTimer(delay)
 		pendingEditCh = pendingEditTimer.C
 	}
@@ -387,18 +655,6 @@ func (s *Service) runTaskTracker(ps *panelSession, ownerID, taskID string) {
 		}
 	}
 
-	pruneStaleQueuesFromSnapshotLocked := func(snap *store.TaskSnapshot) {
-		if snap == nil || len(ps.m13TaskRemoteQueues) == 0 {
-			return
-		}
-		for _, u := range snap.Units {
-			done := u.Stats.CompletedSlots + u.Stats.FailedSlots + u.Stats.ConflictSlots
-			if done > 0 || u.Status.IsTerminal() {
-				delete(ps.m13TaskRemoteQueues, u.ID)
-			}
-		}
-	}
-
 	catchUpFromDB := func(ctx context.Context) (terminal bool, changed bool, err error) {
 		for extraCatchup := 0; ; {
 			evs, earliestSeq, status, curSeq, lErr := s.store.ListEventsAfter(ctx, ownerID, taskID, lastSeq, 200)
@@ -417,11 +673,10 @@ func (s *Service) runTaskTracker(ps *panelSession, ownerID, taskID string) {
 					changed = true
 				}
 				ps.mu.Lock()
-				if !ps.m13TaskTerminal && snap.Seq >= ps.m13TaskLastSeq {
-					ps.m13TaskLastSnapshot = snap
-					ps.m13TaskLastSeq = snap.Seq
+				if !ps.m13TaskTerminal {
+					ps.updateTaskSnapshotMonotonicLocked(snap)
 				}
-				pruneStaleQueuesFromSnapshotLocked(snap)
+				pruneStaleQueuesFromSnapshotLocked(ps, snap)
 				ps.mu.Unlock()
 				if snap.Status.IsTerminal() {
 					return true, true, nil
@@ -446,11 +701,10 @@ func (s *Service) runTaskTracker(ps *panelSession, ownerID, taskID string) {
 				snap, sErr := s.store.GetTaskSnapshot(ctx, ownerID, taskID)
 				if sErr == nil && snap != nil {
 					ps.mu.Lock()
-					if !ps.m13TaskTerminal && snap.Seq >= ps.m13TaskLastSeq {
-						ps.m13TaskLastSnapshot = snap
-						ps.m13TaskLastSeq = snap.Seq
+					if !ps.m13TaskTerminal {
+						ps.updateTaskSnapshotMonotonicLocked(snap)
 					}
-					pruneStaleQueuesFromSnapshotLocked(snap)
+					pruneStaleQueuesFromSnapshotLocked(ps, snap)
 					ps.mu.Unlock()
 					if snap.Status.IsTerminal() {
 						return true, true, nil
@@ -471,14 +725,17 @@ func (s *Service) runTaskTracker(ps *panelSession, ownerID, taskID string) {
 		}
 	}
 
-	computeNextProgressWait := func(now time.Time) time.Duration {
+	computeNextProgressWait := func(now time.Time, isManual bool) time.Duration {
 		ps.mu.Lock()
 		defer ps.mu.Unlock()
+		if ps.m13TaskManualRefreshWanted {
+			isManual = true
+		}
 		var wait time.Duration
 		if remRL := ps.panelRateLimitRemainingLocked(now); remRL > wait {
 			wait = remRL
 		}
-		if !ps.panelLastEditAt.IsZero() {
+		if !isManual && !ps.panelLastEditAt.IsZero() {
 			elapsed := now.Sub(ps.panelLastEditAt)
 			if elapsed < s.progressMinInterval {
 				if remTh := s.progressMinInterval - elapsed; remTh > wait {
@@ -489,158 +746,33 @@ func (s *Service) runTaskTracker(ps *panelSession, ownerID, taskID string) {
 		return wait
 	}
 
-	renderAndSendProgress := func() (requeueWait time.Duration) {
-		if s.isShuttingDown() || s.subCtx.Err() != nil {
-			return 0
-		}
-		if s.isM13TaskPanelDeliveryBlocked(ps) {
-			return 0
-		}
+	// scheduleProgressEdit returns true if the task transitioned to terminal and was finalized.
+	scheduleProgressEdit := func(isManual bool) bool {
 		ps.mu.Lock()
-		if ps.cleared || ps.editDeliveryUnknown || ps.m13TaskTerminal || ps.m13TaskTerminalDelivered ||
-			ps.m13TaskDeliverySuppressed || ps.state != store.TelegramSessionStateTaskActive || ps.panelMessageID <= 0 {
-			ps.mu.Unlock()
-			return 0
+		if ps.m13TaskManualRefreshWanted {
+			isManual = true
 		}
-		nowCheck := time.Now()
-		var wait time.Duration
-		if remRL := ps.panelRateLimitRemainingLocked(nowCheck); remRL > wait {
-			wait = remRL
-		}
-		if !ps.panelLastEditAt.IsZero() {
-			elapsed := nowCheck.Sub(ps.panelLastEditAt)
-			if elapsed < s.progressMinInterval {
-				if remTh := s.progressMinInterval - elapsed; remTh > wait {
-					wait = remTh
-				}
-			}
-		}
-		if wait > 0 {
-			ps.mu.Unlock()
-			return wait
-		}
-		actor := ps.actorIdentity()
-		scope := ps.scope()
-		chatID := ps.chatID
-		panelMsgID := ps.panelMessageID
 		ps.mu.Unlock()
 
-		// Live zero-time M07 recheck BEFORE every progress edit!
-		if !s.recheckResultReadAuth(s.subCtx, scope, actor, ownerID) {
-			return 0
-		}
-
-		// Snapshot authoritative SQLite + live Scheduler dispatch states without holding ps.mu.
-		snap, sErr := s.store.GetTaskSnapshot(s.subCtx, ownerID, taskID)
-		if sErr != nil || snap == nil {
-			return 0
-		}
-		if snap.Status.IsTerminal() {
-			return 0 // Terminal delivery handles final edit strictly (never let progress edit race terminal!)
-		}
-		dispatchStates := s.scheduler.UnitDispatchStates(taskID)
-
-		ps.editMu.Lock()
-		defer ps.editMu.Unlock()
-
-		ps.mu.Lock()
-		if ps.cleared || ps.editDeliveryUnknown || ps.m13TaskTerminal || ps.m13TaskTerminalDelivered ||
-			ps.m13TaskDeliverySuppressed || ps.state != store.TelegramSessionStateTaskActive || snap.Seq < ps.m13TaskLastSeq {
-			ps.mu.Unlock()
-			return 0
-		}
-		nowInner := time.Now()
-		var innerWait time.Duration
-		if remRL := ps.panelRateLimitRemainingLocked(nowInner); remRL > innerWait {
-			innerWait = remRL
-		}
-		if !ps.panelLastEditAt.IsZero() {
-			elapsed := nowInner.Sub(ps.panelLastEditAt)
-			if elapsed < s.progressMinInterval {
-				if remTh := s.progressMinInterval - elapsed; remTh > innerWait {
-					innerWait = remTh
-				}
-			}
-		}
-		if innerWait > 0 {
-			ps.mu.Unlock()
-			return innerWait
-		}
-		ps.m13TaskLastSnapshot = snap
-		ps.m13TaskLastSeq = snap.Seq
-		pruneStaleQueuesFromSnapshotLocked(snap)
-		editRev := ps.rev
-		text, markup, rErr := ps.renderM13ProgressWithDispatchLocked(s.callbackSecret, dispatchStates)
-		ps.mu.Unlock()
-		if rErr != nil {
-			return 0
-		}
-
-		edited, err := s.client.EditMessageText(s.outboundCtx, EditMessageTextParams{
-			ChatID:      chatID,
-			MessageID:   panelMsgID,
-			Text:        text,
-			ReplyMarkup: markup,
-		})
-		if err == nil {
-			if edited.MessageID != panelMsgID || edited.Chat.ID != chatID {
-				ps.mu.Lock()
-				ps.editDeliveryUnknown = true
-				ps.lastDeliveryStatus = store.TelegramDeliveryUnknown
-				ps.mu.Unlock()
-				return 0
-			}
-			s.stats.messagesEdited.Add(1)
-			nowDone := time.Now()
-			ps.mu.Lock()
-			if editRev > ps.deliveredRev {
-				ps.deliveredRev = editRev
-			}
-			ps.lastDeliveryStatus = store.TelegramDeliverySent
-			ps.recordPanelEditSuccessLocked(nowDone)
-			ps.mu.Unlock()
-			return 0
-		}
-		if IsMessageNotModifiedError(err) {
-			nowDone := time.Now()
-			ps.mu.Lock()
-			if editRev > ps.deliveredRev {
-				ps.deliveredRev = editRev
-			}
-			ps.lastDeliveryStatus = store.TelegramDeliverySent
-			ps.recordPanelEditSuccessLocked(nowDone)
-			ps.mu.Unlock()
-			return 0
-		}
-		if isExplicitRateLimit(err) {
-			rlWait := extractRetryAfter(err)
-			until := time.Now().Add(rlWait)
-			ps.mu.Lock()
-			ps.recordPanelRateLimitLocked(until)
-			ps.mu.Unlock()
-			return rlWait
-		}
-		if classifySendErrorDeliveryStatus(err) == store.TelegramDeliveryUnknown {
-			ps.mu.Lock()
-			ps.editDeliveryUnknown = true
-			ps.lastDeliveryStatus = store.TelegramDeliveryUnknown
-			ps.mu.Unlock()
-		}
-		return 0
-	}
-
-	scheduleProgressEdit := func() {
-		wait := computeNextProgressWait(time.Now())
+		wait := computeNextProgressWait(time.Now(), isManual)
 		if wait <= 0 {
 			stopPendingTimer()
-			if nextWait := renderAndSendProgress(); nextWait > 0 {
+			nextWait, becameTerminal := s.executeM13TaskPanelProgressEdit(s.subCtx, ps, ownerID, taskID, isManual)
+			if becameTerminal {
+				stopPendingTimer()
+				s.finalizeAndDeliverTask(ps, ownerID, taskID)
+				return true
+			}
+			if nextWait > 0 {
 				armPendingTimer(nextWait)
 			}
-			return
+			return false
 		}
-		if pendingEditTimer == nil {
+		desired := time.Now().Add(wait)
+		if pendingEditTimer == nil || desired.Before(pendingEditDeadline) {
 			armPendingTimer(wait)
 		}
+		return false
 	}
 
 	// Step 2: Initial catch-up right after Subscribe (handles tasks that finished BEFORE Subscribe!).
@@ -653,12 +785,17 @@ func (s *Service) runTaskTracker(ps *panelSession, ownerID, taskID string) {
 		s.finalizeAndDeliverTask(ps, ownerID, taskID)
 		return
 	}
-	if changed {
-		scheduleProgressEdit()
+	ps.mu.Lock()
+	initialManual := ps.m13TaskManualRefreshWanted
+	ps.mu.Unlock()
+	if changed || initialManual {
+		if scheduleProgressEdit(initialManual) {
+			return
+		}
 	}
 
-	// Step 3: Event loop woken by Broker Notify, Overflow (re-subscribe + catchup), pending throttle timer,
-	// or a conservative safety poll ticker so even silent unit phase changes stay fresh.
+	// Step 3: Event loop woken by Broker Notify, Overflow (re-subscribe + catchup), manual [刷新]
+	// wakeups (M13-R07), pending throttle/429 timer, or conservative safety poll ticker.
 	pollTicker := time.NewTicker(max(s.progressMinInterval, 500*time.Millisecond))
 	defer pollTicker.Stop()
 
@@ -666,6 +803,33 @@ func (s *Service) runTaskTracker(ps *panelSession, ownerID, taskID string) {
 		select {
 		case <-s.subCtx.Done():
 			return
+
+		case <-refreshWakeCh:
+			// Drain any coalesced manual refresh signal.
+			select {
+			case <-refreshWakeCh:
+			default:
+			}
+			term, _, cErr := catchUpFromDB(s.subCtx)
+			if cErr != nil {
+				if s.subCtx.Err() != nil {
+					return
+				}
+				continue
+			}
+			if term {
+				stopPendingTimer()
+				s.finalizeAndDeliverTask(ps, ownerID, taskID)
+				return
+			}
+			ps.mu.Lock()
+			manualWanted := ps.m13TaskManualRefreshWanted
+			ps.mu.Unlock()
+			if manualWanted {
+				if scheduleProgressEdit(true) {
+					return
+				}
+			}
 
 		case <-sub.Overflow:
 			// Broker buffer overflowed -> unsubscribe, re-subscribe FIRST, then catch up from SQLite!
@@ -684,7 +848,9 @@ func (s *Service) runTaskTracker(ps *panelSession, ownerID, taskID string) {
 				return
 			}
 			if changed {
-				scheduleProgressEdit()
+				if scheduleProgressEdit(false) {
+					return
+				}
 			}
 
 		case seq := <-sub.Notify:
@@ -717,13 +883,35 @@ func (s *Service) runTaskTracker(ps *panelSession, ownerID, taskID string) {
 				return
 			}
 			if changed {
-				scheduleProgressEdit()
+				if scheduleProgressEdit(false) {
+					return
+				}
 			}
 
 		case <-pendingEditCh:
 			pendingEditTimer = nil
 			pendingEditCh = nil
-			if nextWait := renderAndSendProgress(); nextWait > 0 {
+			pendingEditDeadline = time.Time{}
+			term, _, cErr := catchUpFromDB(s.subCtx)
+			if cErr != nil {
+				if s.subCtx.Err() != nil {
+					return
+				}
+			} else if term {
+				stopPendingTimer()
+				s.finalizeAndDeliverTask(ps, ownerID, taskID)
+				return
+			}
+			ps.mu.Lock()
+			isManual := ps.m13TaskManualRefreshWanted
+			ps.mu.Unlock()
+			nextWait, becameTerminal := s.executeM13TaskPanelProgressEdit(s.subCtx, ps, ownerID, taskID, isManual)
+			if becameTerminal {
+				stopPendingTimer()
+				s.finalizeAndDeliverTask(ps, ownerID, taskID)
+				return
+			}
+			if nextWait > 0 {
 				armPendingTimer(nextWait)
 			}
 
@@ -740,8 +928,13 @@ func (s *Service) runTaskTracker(ps *panelSession, ownerID, taskID string) {
 				s.finalizeAndDeliverTask(ps, ownerID, taskID)
 				return
 			}
-			if changed {
-				scheduleProgressEdit()
+			ps.mu.Lock()
+			manualWanted := ps.m13TaskManualRefreshWanted
+			ps.mu.Unlock()
+			if changed || manualWanted {
+				if scheduleProgressEdit(manualWanted) {
+					return
+				}
 			}
 		}
 	}
@@ -1610,6 +1803,23 @@ func (s *Service) handleM13TaskRefreshAction(
 		answer("任务已结束，原自动投递已结束或因权限变更被抑制；请私聊发送 /status 主动查看结果", false)
 		return store.TelegramUpdateOutcomeCompleted, true
 	}
+
+	ps.mu.Lock()
+	editUnknown := ps.editDeliveryUnknown
+	remRL := ps.panelRateLimitRemainingLocked(time.Now())
+	isReplay := ps.m13TaskReplay
+	trackerActive := ps.m13TaskTrackerActive
+	actor := ps.actorIdentity()
+	scope := ps.scope()
+	ps.mu.Unlock()
+
+	if editUnknown {
+		answer("上次面板更新结果未确认，请私聊发送 /status 查看实时进度", true)
+		return store.TelegramUpdateOutcomeRejected, true
+	}
+
+	// Quick status peek ONLY to select honest callback acknowledgement text.
+	// This pre-answer snapshot is NEVER written to ps.m13TaskLastSnapshot or rendered for EditMessageText (M13-R07-B)!
 	snap, err := s.store.GetTaskSnapshot(ctx, ownerID, taskID)
 	if err != nil {
 		answer("读取任务状态失败", true)
@@ -1625,97 +1835,51 @@ func (s *Service) handleM13TaskRefreshAction(
 		return store.TelegramUpdateOutcomeCompleted, true
 	}
 
-	// M13-R03: Respect unified per-panel 429 deadline on manual refresh!
-	ps.mu.Lock()
-	remRL := ps.panelRateLimitRemainingLocked(time.Now())
-	editUnknown := ps.editDeliveryUnknown
-	ps.mu.Unlock()
-	if editUnknown {
-		answer("上次面板更新结果未确认，请私聊发送 /status 查看实时进度", true)
-		return store.TelegramUpdateOutcomeRejected, true
-	}
 	if remRL > 0 {
 		answer("面板正处于限流退避期，退避结束后将自动刷新最新进度", false)
+		// M13-R07-A & R07-C: Recheck live zero-time M07 auth AFTER answerCallbackQuery returns,
+		// then ensure runTaskTracker wakes and recovers once retry_after expires (even if backend is silent).
+		if !s.recheckResultReadAuth(ctx, scope, actor, ownerID) || s.isM13TaskPanelDeliveryBlocked(ps) {
+			return store.TelegramUpdateOutcomeCompleted, true
+		}
+		if !isReplay {
+			ps.mu.Lock()
+			if !ps.cleared && !ps.m13TaskTerminal && !ps.m13TaskDeliverySuppressed && ps.state == store.TelegramSessionStateTaskActive {
+				ps.requestTaskManualRefreshLocked()
+			}
+			ps.mu.Unlock()
+		}
 		return store.TelegramUpdateOutcomeCompleted, true
 	}
 
-	// Answer honestly BEFORE attempting EditMessageText (never claim success before edit succeeds).
+	// Answer honestly BEFORE scheduling/performing EditMessageText.
 	answer("正在刷新最新进度…", false)
 
-	dispatchStates := s.scheduler.UnitDispatchStates(taskID)
-	ps.editMu.Lock()
-	ps.mu.Lock()
-	if ps.cleared || ps.editDeliveryUnknown || ps.m13TaskTerminal || ps.m13TaskTerminalDelivered || ps.m13TaskDeliverySuppressed {
-		ps.mu.Unlock()
-		ps.editMu.Unlock()
+	// M13-R07-A: Re-verify live zero-time M07 authorization AFTER answerCallbackQuery completes
+	// (covers revocation or expiry during the callback HTTP response wait).
+	if !s.recheckResultReadAuth(ctx, scope, actor, ownerID) || s.isM13TaskPanelDeliveryBlocked(ps) {
 		return store.TelegramUpdateOutcomeCompleted, true
 	}
-	if ps.panelRateLimitRemainingLocked(time.Now()) > 0 {
+
+	// Primary unified path (M13-R07): Hand off manual refresh intent to runTaskTracker so
+	// auto progress, manual refresh, 429 backoff recovery, monotonic seq, and terminal delivery
+	// share ONE serialized owner with zero stale snapshot overwrites or competing retries.
+	if !isReplay {
+		ps.mu.Lock()
+		if !ps.cleared && !ps.m13TaskTerminal && !ps.m13TaskDeliverySuppressed && ps.state == store.TelegramSessionStateTaskActive {
+			ps.requestTaskManualRefreshLocked()
+		}
 		ps.mu.Unlock()
-		ps.editMu.Unlock()
 		return store.TelegramUpdateOutcomeCompleted, true
 	}
-	ps.m13TaskLastSnapshot = snap
-	if snap.Seq > ps.m13TaskLastSeq {
-		ps.m13TaskLastSeq = snap.Seq
-	}
-	for _, u := range snap.Units {
-		done := u.Stats.CompletedSlots + u.Stats.FailedSlots + u.Stats.ConflictSlots
-		if done > 0 || u.Status.IsTerminal() {
-			delete(ps.m13TaskRemoteQueues, u.ID)
+
+	// Fallback ONLY for historical replayed active task panels where no tracker is running:
+	// reuses the exact same strict helper (fresh snapshot inside editMu, live M07 auth, monotonic seq).
+	if !trackerActive {
+		if _, becameTerm := s.executeM13TaskPanelProgressEdit(ctx, ps, ownerID, taskID, true); becameTerm {
+			s.finalizeAndDeliverTask(ps, ownerID, taskID)
 		}
 	}
-	editRev := ps.rev
-	text, markup, rErr := ps.renderM13ProgressWithDispatchLocked(s.callbackSecret, dispatchStates)
-	chatID := ps.chatID
-	panelMsgID := ps.panelMessageID
-	ps.mu.Unlock()
-	if rErr == nil && panelMsgID > 0 {
-		edited, eErr := s.client.EditMessageText(s.outboundCtx, EditMessageTextParams{
-			ChatID:      chatID,
-			MessageID:   panelMsgID,
-			Text:        text,
-			ReplyMarkup: markup,
-		})
-		if eErr == nil {
-			if edited.MessageID != panelMsgID || edited.Chat.ID != chatID {
-				ps.mu.Lock()
-				ps.editDeliveryUnknown = true
-				ps.lastDeliveryStatus = store.TelegramDeliveryUnknown
-				ps.mu.Unlock()
-			} else {
-				s.stats.messagesEdited.Add(1)
-				nowDone := time.Now()
-				ps.mu.Lock()
-				if editRev > ps.deliveredRev {
-					ps.deliveredRev = editRev
-				}
-				ps.lastDeliveryStatus = store.TelegramDeliverySent
-				ps.recordPanelEditSuccessLocked(nowDone)
-				ps.mu.Unlock()
-			}
-		} else if IsMessageNotModifiedError(eErr) {
-			nowDone := time.Now()
-			ps.mu.Lock()
-			if editRev > ps.deliveredRev {
-				ps.deliveredRev = editRev
-			}
-			ps.lastDeliveryStatus = store.TelegramDeliverySent
-			ps.recordPanelEditSuccessLocked(nowDone)
-			ps.mu.Unlock()
-		} else if isExplicitRateLimit(eErr) {
-			rlWait := extractRetryAfter(eErr)
-			ps.mu.Lock()
-			ps.recordPanelRateLimitLocked(time.Now().Add(rlWait))
-			ps.mu.Unlock()
-		} else if classifySendErrorDeliveryStatus(eErr) == store.TelegramDeliveryUnknown {
-			ps.mu.Lock()
-			ps.editDeliveryUnknown = true
-			ps.lastDeliveryStatus = store.TelegramDeliveryUnknown
-			ps.mu.Unlock()
-		}
-	}
-	ps.editMu.Unlock()
 	return store.TelegramUpdateOutcomeCompleted, true
 }
 

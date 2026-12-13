@@ -49,26 +49,34 @@ type m13HTTPFault struct {
 	RetryAfter  int
 }
 
+type m13AnswerHold struct {
+	entered     chan struct{}
+	release     chan struct{}
+	enteredOnce sync.Once
+}
+
 // m13LoopbackTelegramHTTP is a real 127.0.0.1 HTTP Telegram Bot API server exercised via real
-// NewHTTPClient so M13-R01..R06 tests observe authentic HTTP timestamps, 429 retry_after envelopes,
-// getFile/download HTTP calls, and zero-bypass invariants.
+// NewHTTPClient so M13-R01..R07 tests observe authentic HTTP timestamps, 429 retry_after envelopes,
+// getFile/download HTTP calls, held callback responses, and zero-bypass invariants.
 type m13LoopbackTelegramHTTP struct {
-	srv            *httptest.Server
-	token          string
-	me             User
-	mu             sync.Mutex
-	pendingUpdates []Update
-	nextMsgID      int64
-	filesByID      map[string]TelegramFile
-	fileDataByPath map[string][]byte
-	editFaults     []m13HTTPFault
-	calls          []m13HTTPBotAudit
-	sent           []m13HTTPBotAudit
-	edits          []m13HTTPBotAudit
-	answers        []m13HTTPBotAudit
-	getFileCalls   atomic.Int64
-	downloadCalls  atomic.Int64
-	notifyCh       chan struct{}
+	srv                   *httptest.Server
+	token                 string
+	me                    User
+	mu                    sync.Mutex
+	pendingUpdates        []Update
+	nextMsgID             int64
+	filesByID             map[string]TelegramFile
+	fileDataByPath        map[string][]byte
+	editFaults            []m13HTTPFault
+	answerHolds           map[string]*m13AnswerHold
+	autoDetectNotModified bool
+	calls                 []m13HTTPBotAudit
+	sent                  []m13HTTPBotAudit
+	edits                 []m13HTTPBotAudit
+	answers               []m13HTTPBotAudit
+	getFileCalls          atomic.Int64
+	downloadCalls         atomic.Int64
+	notifyCh              chan struct{}
 }
 
 func startM13LoopbackTelegramHTTP(t *testing.T, token string) *m13LoopbackTelegramHTTP {
@@ -79,6 +87,7 @@ func startM13LoopbackTelegramHTTP(t *testing.T, token string) *m13LoopbackTelegr
 		nextMsgID:      4000,
 		filesByID:      make(map[string]TelegramFile),
 		fileDataByPath: make(map[string][]byte),
+		answerHolds:    make(map[string]*m13AnswerHold),
 		notifyCh:       make(chan struct{}),
 	}
 	botPrefix := "/bot" + token + "/"
@@ -231,6 +240,27 @@ func startM13LoopbackTelegramHTTP(t *testing.T, token string) *m13LoopbackTelegr
 				_ = json.NewEncoder(w).Encode(resp)
 				return
 			}
+			if h.autoDetectNotModified {
+				prevTxt, prevMk := h.lastPanelLocked(p.MessageID)
+				prevMkJSON, _ := json.Marshal(prevMk)
+				curMkJSON, _ := json.Marshal(p.ReplyMarkup)
+				if prevTxt == p.Text && bytes.Equal(prevMkJSON, curMkJSON) {
+					rec := m13HTTPBotAudit{
+						At: now, Method: "editMessageText", HTTPStatus: http.StatusBadRequest,
+						ChatID: p.ChatID, MessageID: p.MessageID, Text: p.Text, ReplyMarkup: p.ReplyMarkup,
+					}
+					h.calls = append(h.calls, rec)
+					h.broadcastLocked()
+					h.mu.Unlock()
+					w.WriteHeader(http.StatusBadRequest)
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"ok":          false,
+						"error_code":  400,
+						"description": "Bad Request: message is not modified",
+					})
+					return
+				}
+			}
 			rec := m13HTTPBotAudit{
 				At: now, Method: "editMessageText", HTTPStatus: http.StatusOK,
 				ChatID: p.ChatID, MessageID: p.MessageID, Text: p.Text, ReplyMarkup: p.ReplyMarkup,
@@ -260,8 +290,17 @@ func startM13LoopbackTelegramHTTP(t *testing.T, token string) *m13LoopbackTelegr
 			}
 			h.calls = append(h.calls, rec)
 			h.answers = append(h.answers, rec)
+			hold := h.answerHolds[p.CallbackQueryID]
 			h.broadcastLocked()
 			h.mu.Unlock()
+			if hold != nil {
+				hold.enteredOnce.Do(func() { close(hold.entered) })
+				select {
+				case <-hold.release:
+				case <-r.Context().Done():
+					return
+				}
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": true})
 		default:
 			w.WriteHeader(http.StatusForbidden)
@@ -305,6 +344,17 @@ func (h *m13LoopbackTelegramHTTP) enqueueEdit429(retryAfterSec int) {
 		RetryAfter:  retryAfterSec,
 	})
 	h.mu.Unlock()
+}
+
+func (h *m13LoopbackTelegramHTTP) holdAnswer(callbackID string) (entered chan struct{}, release chan struct{}) {
+	hold := &m13AnswerHold{
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	h.mu.Lock()
+	h.answerHolds[callbackID] = hold
+	h.mu.Unlock()
+	return hold.entered, hold.release
 }
 
 func (h *m13LoopbackTelegramHTTP) waitFor(t *testing.T, desc string, timeout time.Duration, pred func() bool) {

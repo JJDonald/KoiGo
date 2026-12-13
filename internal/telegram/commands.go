@@ -664,12 +664,23 @@ func (s *Service) resolveAndRespondM09(
 }
 
 func formatSanitizedPlanRejection(preview command.PlanPreview) string {
+	return formatSanitizedRejectionWithHeader(preview, "指令已阻断，未读取外部来源或创建测速任务：\n")
+}
+
+// formatSanitizedPrepareRejection is used AFTER s.admitter.Prepare has begun/attempted source
+// reading (e.g. revocation during subscription fetch), so it accurately reports stopping without
+// claiming no external source was read.
+func formatSanitizedPrepareRejection(preview command.PlanPreview) string {
+	return formatSanitizedRejectionWithHeader(preview, "已停止处理，未创建任务：\n")
+}
+
+func formatSanitizedRejectionWithHeader(preview command.PlanPreview, defaultHeader string) string {
 	var b strings.Builder
 	switch preview.Status {
 	case command.StatusUnsupported:
 		b.WriteString("当前阶段暂不支持执行该指令或选项：\n")
 	default:
-		b.WriteString("指令已阻断，未读取外部来源或创建测速任务：\n")
+		b.WriteString(defaultHeader)
 	}
 
 	wrote := 0

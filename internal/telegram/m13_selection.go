@@ -1484,7 +1484,7 @@ func (s *Service) runM13Prepare(ps *panelSession, prepareRev int64) {
 	}
 
 	if prepared.Status() != command.StatusReady {
-		reason := formatSanitizedPlanRejection(prepared.Preview())
+		reason := formatSanitizedPrepareRejection(prepared.Preview())
 		prepared.ClearSensitive()
 		failPrepare(reason, false)
 		return
