@@ -245,11 +245,18 @@ const (
 	actToggle panelActionKind = iota + 1
 	actPrevPage
 	actNextPage
+	actSelectAll
 	actClear
 	actReview
 	actBack
 	actConfirm
 	actCancel
+	actAckOutput
+	actConfirmPrev
+	actConfirmNext
+	actTaskRefresh
+	actTaskCancel
+	actTaskViewResult
 )
 
 type panelAction struct {
@@ -324,6 +331,45 @@ type panelSession struct {
 	expiresAt           time.Time
 	hardExpiresAt       time.Time
 
+	// M13 execution session state (strictly nil/zero in M12 preview-only mode;
+	// sensitive fields are wiped on clearSensitiveLocked without racing active Prepare/Admit).
+	m13Mode                   bool
+	m13RawCommand             string
+	m13ReplyCtx               command.ReplyContext
+	m13ReplyDocs              map[string]Document
+	m13Selection              command.SelectionOverrides
+	m13Step                   m13StepKind
+	m13StepHistory            []m13StepKind
+	m13StepItems              []m13StepItem
+	m13StepItemByKey          map[string]int
+	m13SelectedKeys           []string
+	m13LatestPreview          command.PlanPreview
+	m13OutputPrefAck          bool
+	m13PreparedPlan           *command.PreparedPlan
+	m13PreparedActive         int
+	m13PendingClearPrepared   bool
+	m13ConfirmLogicalKey      string
+	m13ConfirmPage            int
+	m13PrepareCancel          context.CancelFunc
+	m13CancelDuringConfirm    bool
+	m13LastErrorNote          string
+	m13TaskID                 string
+	m13TaskTerminal           bool
+	m13TaskReplay             bool
+	m13TaskCancelRequested    bool
+	m13TaskSortMode           command.SortMode
+	m13TaskSnapshotRef        string
+	m13TaskIndexMap           []command.NodeIndexMapping
+	m13TaskUnitPlans          []command.UnitPlanSummary
+	m13TaskPlannedNodes       int
+	m13TaskPlannedWork        int
+	m13TaskLastSeq            int64
+	m13TaskLastProgressEditAt time.Time
+	m13TaskRemoteQueues       map[string]string // unitID -> sanitized remote queue text
+	m13TaskLastSnapshot       *store.TaskSnapshot
+	m13TaskLastCostSummary    *store.TaskCostSummary
+	m13TaskDeliverySuppressed bool
+
 	// Lock ordering across panelSession mutexes is strictly: editMu -> persistMu -> mu.
 	persistMu sync.Mutex
 	editMu    sync.Mutex
@@ -357,6 +403,32 @@ func (ps *panelSession) clearSensitiveLocked() {
 	ps.candidateByKey = nil
 	ps.selectedKeys = nil
 	ps.summary = previewSummary{}
+	if ps.m13PrepareCancel != nil {
+		ps.m13PrepareCancel()
+		ps.m13PrepareCancel = nil
+	}
+	ps.m13RawCommand = ""
+	ps.m13ReplyCtx = command.ReplyContext{}
+	ps.m13ReplyDocs = nil
+	ps.m13Selection = command.SelectionOverrides{}
+	ps.m13StepItems = nil
+	ps.m13StepItemByKey = nil
+	ps.m13SelectedKeys = nil
+	ps.m13ConfirmLogicalKey = ""
+	ps.releasePreparedPlanLocked()
+}
+
+func (ps *panelSession) releasePreparedPlanLocked() {
+	if ps.m13PreparedPlan == nil {
+		return
+	}
+	if ps.m13PreparedActive > 0 {
+		ps.m13PendingClearPrepared = true
+		return
+	}
+	ps.m13PreparedPlan.ClearSensitive()
+	ps.m13PreparedPlan = nil
+	ps.m13PendingClearPrepared = false
 }
 
 func (ps *panelSession) isSelectedLocked(key string) bool {
@@ -390,6 +462,9 @@ func (ps *panelSession) totalPagesLocked() int {
 }
 
 func (ps *panelSession) renderLocked(callbackSecret []byte) (string, *InlineKeyboardMarkup, error) {
+	if ps.m13Mode {
+		return ps.renderM13Locked(callbackSecret)
+	}
 	ps.currentActions = make(map[string]panelAction)
 
 	signBtn := func(label, actCode string, act panelAction) (InlineKeyboardButton, error) {
@@ -706,7 +781,8 @@ func (m *sessionManager) pruneExpired(now time.Time) {
 	var evicted []*panelSession
 	for sid, ps := range m.sessions {
 		ps.mu.Lock()
-		expired := ps.cleared || (!ps.hardExpiresAt.IsZero() && !now.Before(ps.hardExpiresAt))
+		isActiveTask := ps.state == store.TelegramSessionStateTaskActive
+		expired := ps.cleared || (!isActiveTask && !ps.hardExpiresAt.IsZero() && !now.Before(ps.hardExpiresAt))
 		ps.mu.Unlock()
 		if expired {
 			delete(m.sessions, sid)
@@ -808,6 +884,8 @@ func classifyDedupOriginOutcome(prior store.TelegramOriginReceipt) string {
 		return store.TelegramUpdateOutcomeDeliveryUnknown
 	}
 	if prior.State == store.TelegramSessionStateConfirmedPreview ||
+		prior.State == store.TelegramSessionStateTaskActive ||
+		prior.State == store.TelegramSessionStateTaskTerminal ||
 		prior.DeliveryStatus == store.TelegramDeliverySent {
 		return store.TelegramUpdateOutcomeCompleted
 	}
@@ -1394,6 +1472,13 @@ func (s *Service) handleCallbackQuery(ctx context.Context, cq *CallbackQuery) (s
 		return store.TelegramUpdateOutcomeRejected, true
 	}
 
+	// Step 2b: Route /status panel callbacks independently of draft sessions.
+	if s.statusPanels != nil {
+		if sp := s.statusPanels.get(tok.SessionID); sp != nil {
+			return s.handleStatusPanelCallback(ctx, actor, sp, tok, answer)
+		}
+	}
+
 	// Step 3: Look up active in-memory session; fall back to persisted SQLite receipt for restart/terminal messages.
 	ps := s.sessions.get(tok.SessionID)
 	if ps == nil {
@@ -1425,6 +1510,12 @@ func (s *Service) handleCallbackQuery(ctx context.Context, cq *CallbackQuery) (s
 			answer("该会话已取消，请重新发送指令", true)
 		case store.TelegramSessionStateConfirmedPreview:
 			answer("该预览已确认（暂未提交），请重新发送指令", true)
+		case store.TelegramSessionStateTaskActive, store.TelegramSessionStateTaskTerminal:
+			if rec.TaskID != "" {
+				answer("服务已重启，关联任务 "+rec.TaskID+" 请私聊发送 /status 查看进度或结果（不会重复测速）", true)
+			} else {
+				answer("服务已重启，请私聊发送 /status 查看本人近期任务", true)
+			}
 		default:
 			answer("会话已过期或服务已重启，请重新发送指令", true)
 		}
@@ -1480,8 +1571,13 @@ func (s *Service) handleCallbackQuery(ctx context.Context, cq *CallbackQuery) (s
 	hardExpiresAt := ps.hardExpiresAt
 	casInFlight := ps.casInFlight
 	ownerID := ps.ownerID
+	isM13 := ps.m13Mode
 	action, actionOK := ps.currentActions[tok.Action]
 	ps.mu.Unlock()
+
+	if isM13 {
+		return s.handleM13PanelCallback(ctx, actor, ps, tok, curState, curRev, deliveredRev, editDeliveryUnknown, expiresAt, hardExpiresAt, casInFlight, ownerID, action, actionOK, answer)
+	}
 
 	// Step 5a: Terminal state, live real-clock expiry, revision, and action checks.
 	switch curState {
@@ -2445,6 +2541,7 @@ func (s *Service) syncSessionDeliveryIfCurrent(ps *panelSession, targetRev int64
 		return
 	}
 	isActive := ps.state == store.TelegramSessionStateSelecting ||
+		ps.state == store.TelegramSessionStatePreparing ||
 		ps.state == store.TelegramSessionStateAwaitingConfirm ||
 		ps.state == store.TelegramSessionStateConfirming
 	if deliveryStatus == store.TelegramDeliveryFailed && isActive {
@@ -2459,6 +2556,7 @@ func (s *Service) syncSessionDeliveryIfCurrent(ps *panelSession, targetRev int64
 		Revision:       ps.rev,
 		State:          ps.state,
 		LogicalKeyHash: ps.logicalKeyHash,
+		TaskID:         ps.m13TaskID,
 		DeliveryStatus: deliveryStatus,
 		ExpiresAt:      ps.expiresAt,
 		CreatedAt:      ps.createdAt,
@@ -2486,7 +2584,7 @@ func (s *Service) handlePendingTextInput(ctx context.Context, actor ExtractedAct
 	if !actor.Personal || !actor.Identity.IsPrivateDM() {
 		return store.TelegramUpdateOutcomeIgnored, true, 0
 	}
-	if strings.TrimSpace(msg.Text) == "" {
+	if strings.TrimSpace(msg.Text) == "" && !(s.isExecutionEnabled() && msg.Document != nil) {
 		return store.TelegramUpdateOutcomeIgnored, true, 0
 	}
 
@@ -2534,6 +2632,14 @@ func (s *Service) handlePendingTextInput(ctx context.Context, actor ExtractedAct
 			return s.classifySendOutcome(sendErr, store.TelegramUpdateOutcomeRejected, retryAfter)
 		}
 		target = all[0]
+	}
+
+	// Route M13 awaiting-source DM input (URL or YAML document) directly into the M13 selection state machine.
+	target.mu.Lock()
+	isM13Target := target.m13Mode
+	target.mu.Unlock()
+	if isM13Target {
+		return s.handleM13PendingSourceInput(ctx, actor, msg, target)
 	}
 
 	// Safely acknowledge in M12 preview mode WITHOUT storing raw user text/URL in SQLite or logs,

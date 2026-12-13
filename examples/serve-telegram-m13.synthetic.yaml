@@ -1,0 +1,200 @@
+# KoiGo v0.3.4 M13 纯合成 `koigo serve` 正式执行配置示例（文字闭环）
+# 警告：
+# 1. 所有域名均使用 RFC 2606 `.example.invalid`，DNS 地址使用 RFC 5737 TEST-NET 网段，
+#    所有密钥仅填写环境变量名（严禁写入真实 Bot Token、真实私人订阅、真实 UID 或生产库路径）。
+# 2. `telegram.enabled` 默认关闭（false）；启用后自动由正式配置装配注册表、M07 策略、
+#    AdmitPolicy、受控 Subconverter 策略及共享 Scheduler/Broker/Store，不手工拼装后端参数。
+# 3. `management.enabled` 保持默认关闭（false），启用 Telegram 不会顺带开启 M08 管理入口。
+# 4. 本样例对应 M13 文字结果闭环，不包含 M14 PNG 图片绘制与图片发送。
+
+listen: "127.0.0.1:8787"
+db_path: "./private/m13-trial.db"
+hmac_secret_env: "KOIGO_SERVE_HMAC_SECRET"
+
+global_concurrency: 4
+max_request_body_bytes: 1048576
+sse_heartbeat_interval: "15s"
+sse_write_timeout: "10s"
+sse_buffer_size: 32
+
+health_check:
+  enabled: false
+  interval: "30s"
+  timeout: "5s"
+  failure_threshold: 3
+  success_threshold: 2
+
+principals:
+  - id: "api-demo"
+    name: "Synthetic HTTP Task API Caller"
+    role: "user"
+    token_env: "KOIGO_API_DEMO_TOKEN"
+    allowed_backends: ["beA", "beB"]
+    allowed_modes: ["ping"]
+    max_concurrency: 1
+    max_queue_depth: 4
+    max_nodes_per_task: 50
+    daily_node_unit_limit: 200
+    daily_work_limit: 500
+
+# 按精确 ID 对齐 koipy-m13-bot.synthetic.yaml（显式传入 UDP、固定目标、DNS 数量、Invoker 与限额）
+backends:
+  - id: "beA"
+    name: "Synthetic Backend A (API v1)"
+    enabled: true
+    allowed_modes: ["ping", "speed"]
+    api_version: 1
+    invoker: "100001"
+    address: "wss://bea.example.invalid:443"
+    path: "/ws"
+    tls: true
+    token_env: "KOIGO_BACKEND_BEA_TOKEN"
+    max_concurrency: 1
+    ping_address: "https://ping.example.invalid/generate_204"
+    ping_average_over: 3
+    download_url: "https://fixed.example.invalid/bea-100m.bin"
+    fixed_download_url: true
+    supports_udp: true
+    dns_servers:
+      - "198.51.100.53:53"
+      - "198.51.100.54:53"
+    stun_url: "stun://stun.example.invalid:3478"
+    hidden: false
+    max_download_duration_s: 8
+    max_download_threads: 1
+    task_retry: 1
+    task_timeout_ms: 8000
+
+  - id: "beB"
+    name: "Synthetic Backend B (API v2)"
+    enabled: true
+    allowed_modes: ["ping", "speed"]
+    api_version: 2
+    invoker: "100001"
+    address: "wss://beb.example.invalid:443"
+    path: "/ws"
+    tls: true
+    token_env: "KOIGO_BACKEND_BEB_TOKEN"
+    max_concurrency: 2
+    ping_address: "https://ping.example.invalid/generate_204"
+    ping_average_over: 3
+    download_url: "https://dl.example.invalid/default-synthetic.bin"
+    fixed_download_url: false
+    supports_udp: true
+    dns_servers:
+      - "203.0.113.53:53"
+      - "203.0.113.54:53"
+      - "203.0.113.55:53"
+    stun_url: "stun://stun.example.invalid:3478"
+    hidden: false
+    max_download_duration_s: 5
+    max_download_threads: 2
+    task_retry: 1
+    task_timeout_ms: 8000
+
+  - id: "beHidden"
+    name: "Synthetic Hidden Backend (API v2)"
+    enabled: true
+    allowed_modes: ["ping"]
+    api_version: 2
+    invoker: "100001"
+    address: "wss://behidden.example.invalid:443"
+    path: "/ws"
+    tls: true
+    token_env: "KOIGO_BACKEND_BEHIDDEN_TOKEN"
+    max_concurrency: 1
+    ping_address: "https://ping.example.invalid/generate_204"
+    ping_average_over: 3
+    fixed_download_url: false
+    supports_udp: false
+    dns_servers: []
+    hidden: true
+    task_retry: 1
+    task_timeout_ms: 8000
+
+# 受控 HTTPS 订阅导入配置（默认仅放行合成域名白名单，生产路径严格校验 TLS 与公网地址）
+subscription_import:
+  enabled: true
+  approved_hosts:
+    - "sub-a.example.invalid"
+    - "sub-b.example.invalid"
+  allowed_node_domain_suffixes:
+    - ".example.invalid"
+  timeout: "10s"
+  max_bytes: 2097152
+  max_nodes: 200
+  allow_redirects: false
+
+substore:
+  enabled: false
+
+management:
+  enabled: false
+
+# M13 正式配置驱动的 Telegram Bot 长轮询适配（默认关闭）
+telegram:
+  enabled: false
+  transport: "polling"
+  token_env: "KOIGO_TEST_BOT_TOKEN"
+  expected_bot_id: "900000001"
+  catalog_path: "./koipy-m13-bot.synthetic.yaml"
+  db_path: "./private/m13-trial.db"
+  data_key_env: "KOIGO_TEST_DATA_KEY"
+  index_key_env: "KOIGO_TEST_INDEX_KEY"
+  session_ttl: "10m"
+  confirm_ttl: "2m"
+  draft_max_ttl: "30m"
+  poll_timeout: "25s"
+  progress_min_interval: "3s"
+  allowed_group_ids:
+    - "-100900719925474"
+  protect_content: true
+  policy:
+    allowed_backends:
+      - "beA"
+      - "beB"
+    allowed_modes:
+      - "ping"
+      - "speed"
+    max_concurrency: 2
+    max_queue_depth: 6
+    max_nodes_per_task: 50
+    daily_node_unit_limit: 200
+    daily_work_limit: 2000
+    max_download_duration_s: 15
+    max_download_threads: 4
+    admin_full_ip_exempt: false
+    allowed_full_ip_commands: []
+    allow_subscription_import: true
+    allowed_subscription_sources:
+      - "sub-a.example.invalid"
+      - "sub-b.example.invalid"
+    allowed_substore_resources: []
+    trusted_download_urls:
+      - "https://fixed.example.invalid/bea-100m.bin"
+      - "https://dl.example.invalid/default-synthetic.bin"
+      - "https://dl.example.invalid/pool-100m.bin"
+      - "https://dl.example.invalid/pool-50m.bin"
+    trusted_ping_urls:
+      - "https://ping.example.invalid/generate_204"
+    trusted_stun_urls:
+      - "stun://stun.example.invalid:3478"
+    default_ping_url: "https://ping.example.invalid/generate_204"
+    default_download_url: "https://dl.example.invalid/default-synthetic.bin"
+    allow_dynamic_all: false
+    allow_external_subconverter: false
+    allow_private_rule_subconverter: false
+    subconverter:
+      template: ""
+      host: ""
+      port: 0
+      target: ""
+      allowed_converter_hosts: []
+      allowed_converter_prefixes: []
+      allowed_forward_sources: []
+      allowed_owners: []
+    render_limits:
+      rows_per_page: 32
+      max_pixels_per_page: 16000000
+      max_concurrency: 1
+      max_pages_per_task: 8

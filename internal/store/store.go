@@ -271,6 +271,28 @@ func (s *Store) LookupIdempotency(ctx context.Context, ownerID, idemHash, reques
 	return lookupIdempotencyRow(ctx, s.db, ownerID, idemHash, requestHash, legacy)
 }
 
+// FindTaskByIdemHash looks up an owner-scoped committed task strictly by (owner_id, idem_hash)
+// for crash/commit-unknown reconciliation when a caller holds the exact logical idempotency hash.
+func (s *Store) FindTaskByIdemHash(ctx context.Context, ownerID, idemHash string) (TaskBrief, bool, error) {
+	db, err := s.activeDB()
+	if err != nil {
+		return TaskBrief{}, false, err
+	}
+	var id, status string
+	var seq int64
+	err = db.QueryRowContext(ctx,
+		`SELECT id, status, seq FROM tasks WHERE owner_id = ? AND idem_hash = ?`,
+		ownerID, idemHash,
+	).Scan(&id, &status, &seq)
+	if errors.Is(err, sql.ErrNoRows) {
+		return TaskBrief{}, false, nil
+	}
+	if err != nil {
+		return TaskBrief{}, false, err
+	}
+	return TaskBrief{ID: id, Status: TaskStatus(status), Seq: seq}, true, nil
+}
+
 // AdmitTask atomically checks idempotency, principal queue depth, and UTC daily quota,
 // creates task/units/initial pending slots, reserves quota, and inserts seq=1 task.created.
 // When in.TelegramAuth is provided (M11), live Telegram subject authorization and revision are

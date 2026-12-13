@@ -18,6 +18,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/JJDonald/KoiGo/internal/importer"
 	"github.com/JJDonald/KoiGo/internal/miaospeed"
 )
 
@@ -41,13 +42,16 @@ const (
 
 var (
 	// Sentinel client validation errors.
-	ErrInvalidToken            = errors.New("telegram: bot token is required and must not contain whitespace or path delimiters")
-	ErrInvalidBaseURL          = errors.New("telegram: invalid API base URL")
-	ErrInvalidProxy            = errors.New("telegram: invalid outbound HTTP proxy URL")
-	ErrNegativeOffsetForbidden = errors.New("telegram: negative getUpdates offset is forbidden")
-	ErrInvalidMessageText      = errors.New("telegram: message text must be 1..4096 runes")
-	ErrInvalidCallbackData     = errors.New("telegram: inline keyboard callback_data must be 1..64 bytes")
-	ErrInvalidCallbackAnswer   = errors.New("telegram: invalid callback answer parameters")
+	ErrInvalidToken                  = errors.New("telegram: bot token is required and must not contain whitespace or path delimiters")
+	ErrInvalidBaseURL                = errors.New("telegram: invalid API base URL")
+	ErrInvalidProxy                  = errors.New("telegram: invalid outbound HTTP proxy URL")
+	ErrNegativeOffsetForbidden       = errors.New("telegram: negative getUpdates offset is forbidden")
+	ErrInvalidMessageText            = errors.New("telegram: message text must be 1..4096 runes")
+	ErrInvalidCallbackData           = errors.New("telegram: inline keyboard callback_data must be 1..64 bytes")
+	ErrInvalidCallbackAnswer         = errors.New("telegram: invalid callback answer parameters")
+	ErrInvalidFileRequest            = errors.New("telegram: invalid file request parameters")
+	ErrFileTooLarge                  = errors.New("telegram: file exceeds configured byte limit")
+	ErrFileDownloadRedirectForbidden = errors.New("telegram: file download redirect is forbidden")
 
 	// Sentinel Bot API protocol/service errors matched by (*APIError).Unwrap().
 	ErrUnauthorized       = errors.New("telegram: unauthorized (401)")
@@ -60,9 +64,9 @@ var (
 	botTokenPathPattern = regexp.MustCompile(`(?i)(/bot)([^/\s"'<>]+)`)
 )
 
-// BotAPI defines the strictly M12-permitted Telegram Bot API surface.
-// Forbidden methods (deleteWebhook, setWebhook, setMyCommands, getFile,
-// sendPhoto, sendDocument, sendInvoice) are intentionally absent.
+// BotAPI defines the core Telegram Bot API surface used by M12 and M13.
+// Forbidden methods (deleteWebhook, setWebhook, setMyCommands, sendPhoto,
+// sendDocument, sendInvoice) remain absent.
 type BotAPI interface {
 	GetMe(ctx context.Context) (User, error)
 	GetWebhookInfo(ctx context.Context) (WebhookInfo, error)
@@ -70,6 +74,14 @@ type BotAPI interface {
 	SendMessage(ctx context.Context, params SendMessageParams) (Message, error)
 	EditMessageText(ctx context.Context, params EditMessageTextParams) (Message, error)
 	AnswerCallbackQuery(ctx context.Context, params AnswerCallbackQueryParams) error
+}
+
+// FileBotAPI extends BotAPI with M13 controlled getFile and bounded Bot file download.
+// Keeping BotAPI minimal preserves M12 test doubles and preview-only isolation.
+type FileBotAPI interface {
+	BotAPI
+	GetFile(ctx context.Context, fileID string) (TelegramFile, error)
+	DownloadFile(ctx context.Context, filePath string, maxBytes int64) ([]byte, error)
 }
 
 // APIError represents an error returned by the Telegram Bot API envelope (including
@@ -153,7 +165,8 @@ func IsExplicitTelegramRejection(err error) bool {
 		errors.Is(err, ErrNegativeOffsetForbidden) ||
 		errors.Is(err, ErrInvalidMessageText) ||
 		errors.Is(err, ErrInvalidCallbackData) ||
-		errors.Is(err, ErrInvalidCallbackAnswer) {
+		errors.Is(err, ErrInvalidCallbackAnswer) ||
+		errors.Is(err, ErrInvalidFileRequest) {
 		return true
 	}
 	if errors.Is(err, ErrUncertainResponse) {
@@ -208,7 +221,10 @@ type HTTPClient struct {
 	endpointRedactor *miaospeed.Redactor
 }
 
-var _ BotAPI = (*HTTPClient)(nil)
+var (
+	_ BotAPI     = (*HTTPClient)(nil)
+	_ FileBotAPI = (*HTTPClient)(nil)
+)
 
 // NewHTTPClient constructs a validated Telegram Bot API HTTP long-polling client.
 func NewHTTPClient(opts ClientOptions) (*HTTPClient, error) {
@@ -445,6 +461,132 @@ func (c *HTTPClient) AnswerCallbackQuery(ctx context.Context, params AnswerCallb
 	}
 	if !okRes {
 		return errors.New("telegram answerCallbackQuery: API returned false result")
+	}
+	return nil
+}
+
+// GetFile resolves a Telegram file_id (never file_unique_id) into a trusted relative file_path
+// strictly via Bot API getFile (§3.2).
+func (c *HTTPClient) GetFile(ctx context.Context, fileID string) (TelegramFile, error) {
+	fid := strings.TrimSpace(fileID)
+	if fid == "" || len(fid) > 512 || strings.IndexFunc(fid, unicode.IsSpace) >= 0 || strings.ContainsAny(fid, "/\\?#\r\n") {
+		return TelegramFile{}, fmt.Errorf("%w: file_id is required and must be a safe token", ErrInvalidFileRequest)
+	}
+	var out TelegramFile
+	if err := c.doMethod(ctx, "getFile", GetFileParams{FileID: fid}, &out, c.requestTimeout); err != nil {
+		return TelegramFile{}, err
+	}
+	if err := validateTelegramRelativeFilePath(out.FilePath); err != nil {
+		return TelegramFile{}, err
+	}
+	return out, nil
+}
+
+// DownloadFile fetches file bytes strictly from this Bot's trusted <baseURL>/file/bot<token>/<filePath>
+// endpoint using the Bot's dedicated HTTP client (no redirects, TLS >= 1.2, isolated proxy) and enforces
+// both pre-check Content-Length and bounded streaming/decompressed size limits (§3.2).
+// Neither the Bot token nor the file download path is ever echoed in returned errors.
+func (c *HTTPClient) DownloadFile(ctx context.Context, filePath string, maxBytes int64) ([]byte, error) {
+	if err := validateTelegramRelativeFilePath(filePath); err != nil {
+		return nil, err
+	}
+	if maxBytes <= 0 {
+		maxBytes = importer.DefaultMaxBodyBytes
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, c.requestTimeout)
+	defer cancel()
+
+	// Escape each validated path segment cleanly so filePath is strictly confined under /file/bot<token>/.
+	rawSegs := strings.Split(strings.TrimSpace(filePath), "/")
+	escapedSegs := make([]string, len(rawSegs))
+	for i, seg := range rawSegs {
+		escapedSegs[i] = url.PathEscape(seg)
+	}
+	endpoint := fmt.Sprintf("%s/file/bot%s/%s", c.baseURL, c.token, strings.Join(escapedSegs, "/"))
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, c.wrapFileTransportError(filePath, err)
+	}
+	req.Header.Set("Accept-Encoding", "gzip")
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, c.wrapFileTransportError(filePath, err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return nil, ErrFileDownloadRedirectForbidden
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		apiErr := &APIError{
+			Method:               "downloadFile",
+			HTTPStatus:           resp.StatusCode,
+			ErrorCode:            resp.StatusCode,
+			Description:          fmt.Sprintf("file download failed with HTTP %d", resp.StatusCode),
+			FromTelegramEnvelope: false,
+		}
+		applyRetryAfterHeader(apiErr, resp.Header.Get("Retry-After"))
+		return nil, apiErr
+	}
+	if resp.ContentLength > maxBytes {
+		return nil, fmt.Errorf("%w: content-length exceeds %d bytes", ErrFileTooLarge, maxBytes)
+	}
+
+	body, err := importer.ReadBoundedHTTPBody(resp, maxBytes)
+	if err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "exceeds") || strings.Contains(strings.ToLower(err.Error()), "too large") {
+			return nil, fmt.Errorf("%w: stream exceeds %d bytes", ErrFileTooLarge, maxBytes)
+		}
+		return nil, c.wrapFileTransportError(filePath, err)
+	}
+	return body, nil
+}
+
+func (c *HTTPClient) wrapFileTransportError(filePath string, err error) error {
+	var safeCause error
+	switch {
+	case errors.Is(err, context.Canceled):
+		safeCause = context.Canceled
+	case errors.Is(err, context.DeadlineExceeded):
+		safeCause = context.DeadlineExceeded
+	case errors.Is(err, io.ErrUnexpectedEOF):
+		safeCause = io.ErrUnexpectedEOF
+	case errors.Is(err, io.EOF):
+		safeCause = io.EOF
+	}
+	msg := c.redactString(err.Error())
+	if fp := strings.TrimSpace(filePath); fp != "" {
+		msg = strings.ReplaceAll(msg, fp, "[REDACTED_FILE_PATH]")
+	}
+	return &redactedError{
+		msg:   fmt.Sprintf("telegram downloadFile: %s", msg),
+		cause: safeCause,
+	}
+}
+
+func validateTelegramRelativeFilePath(filePath string) error {
+	fp := strings.TrimSpace(filePath)
+	if fp == "" || len(fp) > 1024 {
+		return fmt.Errorf("%w: file_path is empty or too long", ErrInvalidFileRequest)
+	}
+	if strings.Contains(fp, "://") || strings.HasPrefix(fp, "/") || strings.HasSuffix(fp, "/") ||
+		strings.ContainsAny(fp, "\\?#\r\n\t ") {
+		return fmt.Errorf("%w: file_path must be a clean relative Bot API path", ErrInvalidFileRequest)
+	}
+	for _, seg := range strings.Split(fp, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return fmt.Errorf("%w: file_path contains invalid path segment", ErrInvalidFileRequest)
+		}
+		for _, r := range seg {
+			if r < 0x20 || r == 0x7f {
+				return fmt.Errorf("%w: file_path contains control characters", ErrInvalidFileRequest)
+			}
+		}
 	}
 	return nil
 }

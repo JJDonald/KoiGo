@@ -1,17 +1,27 @@
 # 开发交接：v0.3.4 · Telegram 测试机器人
 
-**M12（Issue #25，A15–A17）已于 [`99ec5be`](https://github.com/JJDonald/KoiGo/commit/99ec5be) 通过 Astra 第六轮中期独立验收（A15–A17 全部通过，R01–R06 全部关闭，Linux 双 umask 全量 Race 15/15 通过）。当前正式进入 M13（Issue #26，A18–A21）开发阶段**，已验收代码基线为 `99ec5be`。本轮只开发 M13（文字闭环），交付后停下等待 Astra 独立验收，暂不进入 M14（图片绘制与图片发送）。
+**M12（Issue #25，A15–A17）已于 [`99ec5be`](https://github.com/JJDonald/KoiGo/commit/99ec5be) 通过 Astra 第六轮中期独立验收（A15–A17 全部通过，R01–R06 全部关闭，Linux 双 umask 全量 Race 15/15 通过）。M13（Issue #26，A18–A21 文字闭环）已完成开发、本机/Linux 双 umask 全量 Race 与合成端到端自检，当前停止开发并等待 Astra 对 M13 进行独立验收**，暂不进入 M14（图片绘制与图片发送）。
 
-先读 [v0.3.4 开发与验收规范](v0.3.4-spec.md) 第 0–3、5 节，结合 [M12 使用说明](v0.3.4-m12-usage.md)、[Koipy 指令与交互](koipy-inventory.md)、[身份权限](v0.3.2-spec.md)、[M09 指令接口](v0.3.3-m09-usage.md)、[任务计划与调度](v0.3.3-usage.md) 和 [HTTP/SSE 契约](v0.2-api.md)。
+先读 [v0.3.4 开发与验收规范](v0.3.4-spec.md) 第 0–3、5 节，结合 [M13 使用与合成演示说明](v0.3.4-m13-usage.md)、[M12 使用说明](v0.3.4-m12-usage.md)、[Koipy 指令与交互](koipy-inventory.md)、[身份权限](v0.3.2-spec.md)、[M09 指令接口](v0.3.3-m09-usage.md)、[任务计划与调度](v0.3.3-usage.md) 和 [HTTP/SSE 契约](v0.2-api.md)。
 
 |任务|交付与验收|开工条件|
 |---|---|---|
 |M12 · A15–A17|`serve` 可选 Bot 入口、可信身份、基本命令、安全确认更新、本人按钮与会话。用本机 Bot API 替身演示，测速指令止于 M09 候选预览。|**已于 `99ec5be` 通过 Astra 第六轮中期独立验收（A15–A17 全通过，R01–R06 全关闭，Issue #25 已关闭）**|
-|M13 · A18–A21|正式配置驱动后端注册、缺项多选补全、受控读取、同一计划确认与准入、共享事件流和队列、取消、撤权、恢复与安全文字结果回传。|**进行中（Issue #26），基线 `99ec5be`**|
-|M14 · A22–A24|延迟与下载基础 PNG、媒体投递及端到端回环演示。|M13 完成并通过独立验收后|
+|M13 · A18–A21|正式配置驱动后端注册、缺项多选补全、受控读取、同一计划确认与准入、共享事件流和队列、取消、撤权、恢复与安全文字结果回传。|**已交付（Issue #26，基于 `99ec5be`），等待 Astra 独立验收**|
+|M14 · A22–A24|延迟与下载基础 PNG、媒体投递及端到端回环演示。|M13 通过 Astra 独立验收后|
 
 - M13 完整复用 M07、M09、M10、M11、M12 模块与安全契约，禁止接入真实 Bot Token、真实私人订阅、生产数据库及真实测速后端，不产生实际外部测速流量；测试仅用合成配置、隔离库和本机回环。独立实网联调、真实下载及部署均需另行授权。
 - 各任务分别提交 SHA、演示命令、结果、未覆盖项及规范 §5.1 的构建、静态检查和 Linux 双 umask Race 回归。M13 完成后停下等待 Astra 独立验收，不提前开发 M14。
+
+### v0.3.4 M13 交付记录（Issue #26，基于 `99ec5be`，待 Astra 独立验收）
+
+> **边界与验收前声明**：M13 仅实现文字结果闭环（A18–A21），不提前开发 M14 PNG 绘制、字体加载、`sendPhoto` 或 `sendDocument`；全部测试与合成演示均基于合成配置、隔离 SQLite 数据库与本机回环服务（`fakeapi.Server`、合成订阅 HTTP 服务、模拟 Miaospeed API v1/v2 WebSocket 后端），**零真实 Bot Token、零真实订阅、零生产库操作、零实际外部测速流量**。当前停止开发，等待 Astra 独立验收。
+
+- **文档与合成样例**：[v0.3.4 M13 使用与端到端合成演示说明](v0.3.4-m13-usage.md) · [M13 端到端合成演示程序](../examples/v034-m13-bot-demo/main.go)（仓库根目录直接运行 `go run ./examples/v034-m13-bot-demo`，自动清理 `0700` 临时目录，退出码 `0`）· [M13 合成服务配置示例](../examples/serve-telegram-m13.synthetic.yaml) · [M13 合成 Koipy 目录样例](../examples/koipy-m13-bot.synthetic.yaml)。
+- **正式配置、对齐与 Schema v8**：`internal/config/telegram_serve.go`（`default_ping_url`、`default_download_url`、`subconverter.*` 严格要求不透明 `tg:<id>`）、`internal/telegram/runtime_assembly.go`（`ValidateRuntimeAlignment` 精确 ID 对齐与冲突启动前阻断、`BuildAdmitPolicy`、`BuildSubconverterPolicy`，绝不用 `expected_bot_id` 替换后端 `invoker`）、`internal/store/migrations.go` / `store.go` / `telegram.go`（纯增量 schema v8，新增 `task_id` 列、`idx_telegram_session_receipts_task` 与独立 `telegram_result_deliveries` 投递状态表，`task_active`/`task_terminal` 跨重启不失效、不被回收，`FindTaskByIdemHash`）、`cmd/koigo/serve.go`（生产默认启用正式 M13 执行链路，M12 回归测试显式保留 `telegramPreviewOnly`）。
+- **受控 `getFile` 与 A18–A19**：`internal/telegram/types.go`、`client.go`、`identity.go`、`fakeapi/server.go` 扩展可选 `FileBotAPI`（`getFile` + 有界流式 `DownloadFile`，保留 M12 6 方法 `BotAPI` 不变与禁重定向/TLS/脱敏）；`internal/telegram/m13_selection.go` 与 `internal/command/admit.go`（`LookupCommittedByKey`）实现 3+ 页跨页保序后端多选、检测/排序兼容补全、`output=json` 守卫、单快照受控 `Prepare`、§3.2.5 脱敏确认页（`6 节点单元 / 54 工作单元`）、确认后不可变 `Admit`（整单健康检查、并发双击/重复更新/确认与取消交错/提交未知对账/同键重放 `0/0` 与双快照 `ErrIdempotencyConflict`）。
+- **共享调度、事件流与 A20–A21**：`internal/telegram/m13_execution.go`、`session.go`、`commands.go`、`service.go` 接入共享 `scheduler.Scheduler`（`sequential`/`pipeline`/`concurrent`）、真实 `UnitDispatchStates` 与远端 `unit.queue`、先订阅 `events.Broker` 再补齐 SQLite（支持 `Overflow` 重订阅、裁剪游标重置与订阅前已完成任务、节流单调编辑与终态覆盖）、全阶段取消（`Prepare` / 排队 / 运行中）、实时零时间 M07 复检（确认前、锁等待跨到期、每页结果前、429 等待后到期抑制，且再授权不自动补发）、独立 `telegram_result_deliveries`（403 投递失败不影响任务终态或重测）、十进制 `MB/s` 与有据 `原序号`/`输入序` 安全文字结果，以及重启后私聊 `/status` 找回与显式零重测查看持久化结果。
+- **回归测试**：新增 `internal/config/m13_examples_test.go`、`internal/store/telegram_test.go`（`TestSchemaV8TaskIDAndResultDeliveries`）、`internal/telegram/runtime_assembly_test.go`、`internal/telegram/m13_file_client_test.go`、`internal/telegram/m13_acceptance_test.go`（A18–A21 全项）与 `cmd/koigo/serve_telegram_m13_test.go`（正式配置驱动 `koigo serve` 端到端与对齐冲突熔断）。
 
 ### v0.3.4 M12 已验收记录（Issue #25 已关闭，基线 `99ec5be`）
 

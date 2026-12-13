@@ -43,13 +43,26 @@ type MessageEntity struct {
 }
 
 // Document represents metadata for a general file attached to a Telegram message.
-// M12 inspects metadata only and never calls getFile or downloads files.
+// Resolve inspects metadata only; M13 controlled Prepare fetches bytes strictly via getFile(file_id).
 type Document struct {
 	FileID       string `json:"file_id"`
 	FileUniqueID string `json:"file_unique_id"`
 	FileName     string `json:"file_name,omitempty"`
 	MIMEType     string `json:"mime_type,omitempty"`
 	FileSize     int64  `json:"file_size,omitempty"`
+}
+
+// TelegramFile represents a file metadata response returned by Bot API getFile.
+type TelegramFile struct {
+	FileID       string `json:"file_id"`
+	FileUniqueID string `json:"file_unique_id"`
+	FileSize     int64  `json:"file_size,omitempty"`
+	FilePath     string `json:"file_path,omitempty"`
+}
+
+// GetFileParams are request parameters for Bot API getFile.
+type GetFileParams struct {
+	FileID string `json:"file_id"`
 }
 
 // InlineKeyboardButton represents one button of an inline keyboard.

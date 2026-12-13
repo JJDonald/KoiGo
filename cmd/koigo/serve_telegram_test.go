@@ -804,9 +804,11 @@ func TestServeTelegramM12EndToEndAndRestart(t *testing.T) {
 	defer func() { _ = fakeSrv.Close() }()
 
 	// Use telegramPageSize=1 so the 2 public authorized backends (beA, beB) form 2 real pages.
+	// Explicitly retain M12 preview-only mode for this M12 regression test (production serve defaults to M13 execution).
 	hooks := serveRuntimeHooks{
 		telegramClientFactory: tgTestClientFactory(fakeSrv.URL()),
 		telegramPageSize:      1,
+		telegramPreviewOnly:   true,
 	}
 
 	startServe := func() (mainAddr string, stderr *lockedBuffer, stop func() string) {

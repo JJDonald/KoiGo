@@ -524,7 +524,7 @@ func run() error {
 		return fmt.Errorf("VerifyCryptoKeyRing failed: %w", err)
 	}
 	schemaVer, err := st1.SchemaVersion(ctx)
-	if err != nil || schemaVer != store.CurrentSchemaVersion || store.CurrentSchemaVersion != 7 {
+	if err != nil || schemaVer != store.CurrentSchemaVersion || store.CurrentSchemaVersion < 7 {
 		return fmt.Errorf("unexpected schema version %d (want %d, err=%v)", schemaVer, store.CurrentSchemaVersion, err)
 	}
 	rec1, err := st1.RecoverOnStartup(ctx, time.Now().UTC())

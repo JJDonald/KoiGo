@@ -91,7 +91,35 @@ type TelegramPolicyConfig struct {
 	AllowDynamicAll              bool                       `yaml:"allow_dynamic_all" json:"allow_dynamic_all"`
 	AllowExternalSubconverter    bool                       `yaml:"allow_external_subconverter" json:"allow_external_subconverter"`
 	AllowPrivateRuleSubconverter bool                       `yaml:"allow_private_rule_subconverter" json:"allow_private_rule_subconverter"`
+	DefaultPingURL               string                     `yaml:"default_ping_url" json:"default_ping_url"`
+	DefaultDownloadURL           string                     `yaml:"default_download_url" json:"default_download_url"`
+	Subconverter                 TelegramSubconverterConfig `yaml:"subconverter" json:"subconverter"`
 	RenderLimits                 TelegramRenderLimitsConfig `yaml:"render_limits" json:"render_limits"`
+}
+
+// TelegramSubconverterConfig configures optional 4-way-gated external subconverter forwarding
+// for Telegram M13 Prepare (default disabled; never inherits raw Koipy subconverter config).
+type TelegramSubconverterConfig struct {
+	Template                 string   `yaml:"template" json:"template"`
+	Host                     string   `yaml:"host" json:"host"`
+	Port                     int      `yaml:"port" json:"port"`
+	Target                   string   `yaml:"target" json:"target"`
+	AllowedConverterHosts    []string `yaml:"allowed_converter_hosts" json:"allowed_converter_hosts"`
+	AllowedConverterPrefixes []string `yaml:"allowed_converter_prefixes" json:"allowed_converter_prefixes"`
+	AllowedForwardSources    []string `yaml:"allowed_forward_sources" json:"allowed_forward_sources"`
+	AllowedOwners            []string `yaml:"allowed_owners" json:"allowed_owners"`
+}
+
+// ResolvedTelegramSubconverterConfig holds validated external subconverter policy values.
+type ResolvedTelegramSubconverterConfig struct {
+	Template                 string
+	Host                     string
+	Port                     int
+	Target                   string
+	AllowedConverterHosts    []string
+	AllowedConverterPrefixes []string
+	AllowedForwardSources    []string
+	AllowedOwners            []string
 }
 
 // TelegramRenderLimitsConfig configures bounded canvas, concurrency, and pagination limits for M14 rendering.
@@ -120,6 +148,9 @@ type ResolvedTelegramPolicy struct {
 	AllowDynamicAll              bool
 	AllowExternalSubconverter    bool
 	AllowPrivateRuleSubconverter bool
+	DefaultPingURL               string
+	DefaultDownloadURL           string
+	Subconverter                 ResolvedTelegramSubconverterConfig
 	RenderLimits                 ResolvedTelegramRenderLimits
 }
 
@@ -634,6 +665,50 @@ func resolveTelegramPolicy(
 		return ResolvedTelegramPolicy{}, err
 	}
 
+	defaultPingURL := strings.TrimSpace(pc.DefaultPingURL)
+	if defaultPingURL != "" && len(trustedPing) > 0 && !containsExactString(trustedPing, defaultPingURL) {
+		return ResolvedTelegramPolicy{}, errors.New("serve config telegram.policy.default_ping_url must be listed in trusted_ping_urls when trusted_ping_urls is configured")
+	}
+	defaultDownloadURL := strings.TrimSpace(pc.DefaultDownloadURL)
+	if defaultDownloadURL != "" && len(trustedDL) > 0 && !containsExactString(trustedDL, defaultDownloadURL) {
+		return ResolvedTelegramPolicy{}, errors.New("serve config telegram.policy.default_download_url must be listed in trusted_download_urls when trusted_download_urls is configured")
+	}
+
+	if pc.Subconverter.Port < 0 || pc.Subconverter.Port > 65535 {
+		return ResolvedTelegramPolicy{}, fmt.Errorf("serve config telegram.policy.subconverter.port (%d) must be within [0, 65535]", pc.Subconverter.Port)
+	}
+	subCvtHosts, err := normalizeNonEmptyStringList("telegram.policy.subconverter.allowed_converter_hosts", pc.Subconverter.AllowedConverterHosts)
+	if err != nil {
+		return ResolvedTelegramPolicy{}, err
+	}
+	subCvtPrefixes, err := normalizeNonEmptyStringList("telegram.policy.subconverter.allowed_converter_prefixes", pc.Subconverter.AllowedConverterPrefixes)
+	if err != nil {
+		return ResolvedTelegramPolicy{}, err
+	}
+	subCvtForwardSources, err := normalizeNonEmptyStringList("telegram.policy.subconverter.allowed_forward_sources", pc.Subconverter.AllowedForwardSources)
+	if err != nil {
+		return ResolvedTelegramPolicy{}, err
+	}
+	subCvtOwners, err := normalizeNonEmptyStringList("telegram.policy.subconverter.allowed_owners", pc.Subconverter.AllowedOwners)
+	if err != nil {
+		return ResolvedTelegramPolicy{}, err
+	}
+	for i, owner := range subCvtOwners {
+		if !strings.HasPrefix(owner, "tg:") || len(owner) <= 3 {
+			return ResolvedTelegramPolicy{}, fmt.Errorf("serve config telegram.policy.subconverter.allowed_owners[%d] must be an opaque internal owner namespace id (tg:<id>), never a raw Telegram UID", i)
+		}
+	}
+	resolvedSubCvt := ResolvedTelegramSubconverterConfig{
+		Template:                 strings.TrimSpace(pc.Subconverter.Template),
+		Host:                     strings.TrimSpace(pc.Subconverter.Host),
+		Port:                     pc.Subconverter.Port,
+		Target:                   strings.TrimSpace(pc.Subconverter.Target),
+		AllowedConverterHosts:    subCvtHosts,
+		AllowedConverterPrefixes: subCvtPrefixes,
+		AllowedForwardSources:    subCvtForwardSources,
+		AllowedOwners:            subCvtOwners,
+	}
+
 	rl := ResolvedTelegramRenderLimits{
 		RowsPerPage:      pc.RenderLimits.RowsPerPage,
 		MaxPixelsPerPage: pc.RenderLimits.MaxPixelsPerPage,
@@ -676,8 +751,20 @@ func resolveTelegramPolicy(
 		AllowDynamicAll:              pc.AllowDynamicAll,
 		AllowExternalSubconverter:    pc.AllowExternalSubconverter,
 		AllowPrivateRuleSubconverter: pc.AllowPrivateRuleSubconverter,
+		DefaultPingURL:               defaultPingURL,
+		DefaultDownloadURL:           defaultDownloadURL,
+		Subconverter:                 resolvedSubCvt,
 		RenderLimits:                 rl,
 	}, nil
+}
+
+func containsExactString(list []string, target string) bool {
+	for _, s := range list {
+		if s == target {
+			return true
+		}
+	}
+	return false
 }
 
 func normalizeNonEmptyStringList(field string, items []string) ([]string, error) {

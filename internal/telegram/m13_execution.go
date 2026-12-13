@@ -1,0 +1,1800 @@
+package telegram
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/JJDonald/KoiGo/internal/access"
+	"github.com/JJDonald/KoiGo/internal/command"
+	"github.com/JJDonald/KoiGo/internal/miaospeed"
+	"github.com/JJDonald/KoiGo/internal/scheduler"
+	"github.com/JJDonald/KoiGo/internal/store"
+)
+
+const (
+	m13TextRenderVersion      = "m13-text-v1"
+	m13MaxResultRetries       = 3
+	m13StatusTasksLimit       = 6
+	m13StatusPanelTTL         = 15 * time.Minute
+	m13MaxTextPageRunes       = 3600 // conservative margin below Telegram's 4096-rune limit
+	m13MaxBackendsInlineLines = 6
+)
+
+func (ps *panelSession) renderM13TaskActiveLocked(
+	signBtn func(label, actCode string, act panelAction) (InlineKeyboardButton, error),
+) (string, *InlineKeyboardMarkup, error) {
+	var b strings.Builder
+	if ps.m13TaskReplay {
+		b.WriteString("【已关联本人历史任务（未重复执行）】\n")
+		if ps.m13LastErrorNote != "" {
+			b.WriteString(ps.m13LastErrorNote + "\n")
+		}
+	} else if ps.m13TaskCancelRequested {
+		b.WriteString("【取消请求已登记 · 等待真实终态】\n")
+		b.WriteString("（未排队/等待中的后端不会新拨号；运行中后端不承诺远端确认停止，请以最终状态为准）\n")
+	} else {
+		b.WriteString("【正在测速】\n")
+	}
+
+	if ps.m13TaskID != "" {
+		fmt.Fprintf(&b, "任务：%s\n", ps.m13TaskID)
+	}
+	if snap := ps.m13TaskLastSnapshot; snap != nil {
+		processed := snap.Summary.Completed + snap.Summary.Failed
+		fmt.Fprintf(&b, "正在测速 · 已处理 %d/%d · 可用 %d · 失败 %d\n",
+			processed, snap.Summary.Total, snap.Summary.Usable, snap.Summary.Failed)
+		if snap.Seq > 0 {
+			fmt.Fprintf(&b, "事件序号：#%d\n", snap.Seq)
+		}
+	} else if ps.m13TaskPlannedNodes > 0 {
+		fmt.Fprintf(&b, "正在测速 · 已处理 0/%d · 可用 0 · 失败 0\n", ps.m13TaskPlannedNodes)
+	}
+
+	if len(ps.m13TaskUnitPlans) > 0 || (ps.m13TaskLastSnapshot != nil && len(ps.m13TaskLastSnapshot.Units) > 0) {
+		lines := formatTaskUnitProgressLinesLocked(ps, nil)
+		for _, ln := range lines {
+			b.WriteString(ln)
+			b.WriteByte('\n')
+		}
+	}
+
+	refBtn, err := signBtn("刷新", "tref", panelAction{Kind: actTaskRefresh})
+	if err != nil {
+		return "", nil, err
+	}
+	cancBtn, err := signBtn("取消测速", "tcan", panelAction{Kind: actTaskCancel})
+	if err != nil {
+		return "", nil, err
+	}
+	return truncateRunes(strings.TrimSpace(b.String()), MaxMessageTextRunes), &InlineKeyboardMarkup{
+		InlineKeyboard: [][]InlineKeyboardButton{{refBtn, cancBtn}},
+	}, nil
+}
+
+func (ps *panelSession) renderM13TaskTerminalLocked(
+	signBtn func(label, actCode string, act panelAction) (InlineKeyboardButton, error),
+) (string, *InlineKeyboardMarkup, error) {
+	text := formatTaskTerminalSummary(ps.m13TaskID, ps.m13TaskLastSnapshot, ps.m13TaskLastCostSummary, ps.m13TaskUnitPlans, ps.m13TaskReplay, ps.m13LastErrorNote, ps.isDM)
+	if ps.isDM && ps.m13TaskID != "" && !ps.m13TaskDeliverySuppressed {
+		viewBtn, err := signBtn("重新查看文字结果", "tres", panelAction{Kind: actTaskViewResult})
+		if err == nil {
+			return text, &InlineKeyboardMarkup{InlineKeyboard: [][]InlineKeyboardButton{{viewBtn}}}, nil
+		}
+	}
+	ps.currentActions = nil
+	return text, nil, nil
+}
+
+func formatTaskUnitProgressLinesLocked(ps *panelSession, dispatchStates []scheduler.UnitDispatchState) []string {
+	stateByUnit := make(map[string]scheduler.UnitDispatchState, len(dispatchStates))
+	for _, st := range dispatchStates {
+		stateByUnit[st.UnitID] = st
+	}
+	var lines []string
+	if snap := ps.m13TaskLastSnapshot; snap != nil && len(snap.Units) > 0 {
+		for i, u := range snap.Units {
+			if i >= m13MaxBackendsInlineLines {
+				lines = append(lines, fmt.Sprintf("…其余 %d 台后端已折叠（汇总与取消入口保持可用）", len(snap.Units)-i))
+				break
+			}
+			done := u.Stats.CompletedSlots + u.Stats.FailedSlots + u.Stats.ConflictSlots
+			total := u.Stats.TotalNodes
+			if total == 0 {
+				total = len(u.Slots)
+			}
+			phaseLabel := formatUnitPhaseCN(u.Status, stateByUnit[u.ID], ps.m13TaskRemoteQueues[u.ID])
+			lines = append(lines, fmt.Sprintf("%s %d/%d %s", u.BackendID, done, total, phaseLabel))
+		}
+		return lines
+	}
+	for i, up := range ps.m13TaskUnitPlans {
+		if i >= m13MaxBackendsInlineLines {
+			lines = append(lines, fmt.Sprintf("…其余 %d 台后端已折叠", len(ps.m13TaskUnitPlans)-i))
+			break
+		}
+		lines = append(lines, fmt.Sprintf("%s 0/%d 已排队", up.BackendAlias, up.NodeCost))
+	}
+	return lines
+}
+
+func formatUnitPhaseCN(unitStatus store.TaskStatus, ds scheduler.UnitDispatchState, remoteQueue string) string {
+	switch unitStatus {
+	case store.TaskSucceeded:
+		return "已完成"
+	case store.TaskPartial:
+		return "部分完成"
+	case store.TaskFailed:
+		return "失败"
+	case store.TaskCancelled:
+		return "已取消"
+	case store.TaskInterrupted:
+		return "已中断"
+	case store.TaskRunning:
+		if remoteQueue != "" {
+			return "运行中（" + remoteQueue + "）"
+		}
+		return "运行中"
+	default:
+		switch ds.Phase {
+		case scheduler.PhaseWaitingPredecessor:
+			return "等待前序后端"
+		case scheduler.PhaseWaitingCapacity:
+			return "等待并发容量"
+		case scheduler.PhaseQueued:
+			if remoteQueue != "" {
+				return "已排队（" + remoteQueue + "）"
+			}
+			return "已排队"
+		case scheduler.PhaseRunning:
+			if remoteQueue != "" {
+				return "运行中（" + remoteQueue + "）"
+			}
+			return "运行中"
+		default:
+			return "已排队"
+		}
+	}
+}
+
+func formatTaskStatusCN(st store.TaskStatus) string {
+	switch st {
+	case store.TaskQueued:
+		return "排队中"
+	case store.TaskRunning:
+		return "运行中"
+	case store.TaskSucceeded:
+		return "已完成"
+	case store.TaskPartial:
+		return "部分完成"
+	case store.TaskFailed:
+		return "执行失败"
+	case store.TaskCancelled:
+		return "已取消"
+	case store.TaskInterrupted:
+		return "服务重启中断"
+	default:
+		return string(st)
+	}
+}
+
+func formatTaskTerminalSummary(
+	taskID string,
+	snap *store.TaskSnapshot,
+	costSum *store.TaskCostSummary,
+	unitPlans []command.UnitPlanSummary,
+	isReplay bool,
+	extraNote string,
+	isDM bool,
+) string {
+	var b strings.Builder
+	statusLabel := "已结束"
+	if snap != nil {
+		statusLabel = formatTaskStatusCN(snap.Status)
+	}
+	fmt.Fprintf(&b, "【测速任务%s】\n", statusLabel)
+	if taskID != "" {
+		fmt.Fprintf(&b, "任务：%s\n", taskID)
+	}
+	if isReplay && extraNote != "" {
+		b.WriteString(extraNote + "\n")
+	}
+
+	if snap != nil {
+		modeLabel := "仅延迟（不下载）"
+		if snap.Mode == "speed" {
+			modeLabel = "下载测速"
+		}
+		fmt.Fprintf(&b, "模式：%s · 状态：%s · 终态序号：#%d\n", modeLabel, statusLabel, snap.Seq)
+		fmt.Fprintf(&b, "总槽位：%d · 已完成 %d（可用 %d）· 失败 %d · 缺失 %d\n",
+			snap.Summary.Total, snap.Summary.Completed, snap.Summary.Usable,
+			snap.Summary.Failed, snap.Summary.Missing)
+		for _, u := range snap.Units {
+			total := u.Stats.TotalNodes
+			if total == 0 {
+				total = len(u.Slots)
+			}
+			fmt.Fprintf(&b, "• %s：%s（完成 %d / 可用 %d / 失败 %d / 缺失 %d / 总 %d）",
+				u.BackendID, formatTaskStatusCN(u.Status),
+				u.Stats.CompletedSlots, u.Stats.UsableSlots,
+				u.Stats.FailedSlots+u.Stats.ConflictSlots, u.Stats.MissingSlots, total)
+			if u.ReasonCode != "" && u.Status != store.TaskSucceeded {
+				fmt.Fprintf(&b, " [%s]", formatSafeReasonCodeCN(u.ReasonCode))
+			}
+			b.WriteByte('\n')
+		}
+	}
+
+	if costSum != nil {
+		fmt.Fprintf(&b, "计划费用：%d 节点单元 / %d 工作单元\n", costSum.PlannedNodeUnits, costSum.PlannedWorkUnits)
+		fmt.Fprintf(&b, "结算费用：%d 节点单元 / %d 工作单元", costSum.SettledNodeUnits, costSum.SettledWorkUnits)
+		if costSum.ReleasedNodeUnits > 0 || costSum.ReleasedWorkUnits > 0 {
+			fmt.Fprintf(&b, "（已释放未认领：%d 节点 / %d 工作）", costSum.ReleasedNodeUnits, costSum.ReleasedWorkUnits)
+		}
+		if costSum.ReservedNodeUnits > 0 || costSum.ReservedWorkUnits > 0 {
+			fmt.Fprintf(&b, "（预留中：%d 节点 / %d 工作）", costSum.ReservedNodeUnits, costSum.ReservedWorkUnits)
+		}
+		b.WriteByte('\n')
+	}
+
+	hasUDP := false
+	for _, up := range unitPlans {
+		for _, m := range up.Matrices {
+			if m == string(miaospeed.MatrixUDPType) {
+				hasUDP = true
+				break
+			}
+		}
+	}
+	if hasUDP {
+		b.WriteString("说明：UDP 仅下发，暂不展示。\n")
+	}
+	if !isDM {
+		b.WriteString("说明：群聊仅展示脱敏汇总，不含节点明细；请私聊发送 /status 查看本人详细结果。\n")
+	} else {
+		b.WriteString("说明：当前为 M13 脱敏文字回传（不含完整 IP、原始链接或规则名；基础结果图属 M14）。")
+	}
+	return truncateRunes(strings.TrimSpace(b.String()), MaxMessageTextRunes)
+}
+
+func formatSafeReasonCodeCN(code string) string {
+	switch strings.TrimSpace(code) {
+	case "", "ok":
+		return "正常"
+	case "cancelled", "cancelled_while_queued":
+		return "已取消"
+	case "interrupted_on_restart":
+		return "服务重启中断"
+	case "missing":
+		return "缺失"
+	case "timeout", "deadline_exceeded":
+		return "超时"
+	case "dial_failed", "connect_failed":
+		return "连接失败"
+	case "auth_revoked", "auth_denied", "auth_expired":
+		return "授权失效中止"
+	case "conflict":
+		return "槽位冲突"
+	case "node_failed":
+		return "节点失败"
+	default:
+		return code
+	}
+}
+
+// launchTaskTracker subscribes to the shared post-commit events.Broker BEFORE reading SQLite,
+// streams throttled monotonic progress updates, and delivers safe terminal text results (§3.3, §3.4).
+func (s *Service) launchTaskTracker(ps *panelSession, ownerID, taskID string) {
+	s.dispatchMu.Lock()
+	if s.dispatchClosed || s.isShuttingDown() {
+		s.dispatchMu.Unlock()
+		return
+	}
+	s.bgWG.Add(1)
+	s.dispatchMu.Unlock()
+
+	go func() {
+		defer s.bgWG.Done()
+		s.runTaskTracker(ps, ownerID, taskID)
+	}()
+}
+
+func (s *Service) runTaskTracker(ps *panelSession, ownerID, taskID string) {
+	// Step 1: Subscribe to shared events.Broker BEFORE any SQLite read (§3.3)!
+	sub, unsub := s.broker.Subscribe(taskID)
+	defer func() {
+		if unsub != nil {
+			unsub()
+		}
+	}()
+
+	var lastSeq int64
+	var lastProgressEdit time.Time
+	var pendingEditTimer *time.Timer
+	var pendingEditCh <-chan time.Time
+
+	stopPendingTimer := func() {
+		if pendingEditTimer != nil {
+			if !pendingEditTimer.Stop() {
+				select {
+				case <-pendingEditTimer.C:
+				default:
+				}
+			}
+			pendingEditTimer = nil
+			pendingEditCh = nil
+		}
+	}
+	defer stopPendingTimer()
+
+	applyRemoteQueueEvent := func(ev store.EventRecord) {
+		if ev.Kind != "unit.queue" || ev.PublicDeltaJSON == "" {
+			return
+		}
+		var delta struct {
+			UnitID   string `json:"unit_id"`
+			Position int    `json:"position"`
+			QueueLen int    `json:"queue_len"`
+			Message  string `json:"message"`
+		}
+		if err := json.Unmarshal([]byte(ev.PublicDeltaJSON), &delta); err != nil || delta.UnitID == "" {
+			return
+		}
+		// Strictly label as remote backend queue info, NEVER local queue rank ("前面还有 N 人")!
+		qText := "远端排队中"
+		if delta.Position > 0 && delta.QueueLen > 0 {
+			qText = fmt.Sprintf("远端队列 %d/%d", delta.Position, delta.QueueLen)
+		} else if delta.Position > 0 {
+			qText = fmt.Sprintf("远端队列位次 %d", delta.Position)
+		}
+		ps.mu.Lock()
+		if ps.m13TaskRemoteQueues == nil {
+			ps.m13TaskRemoteQueues = make(map[string]string)
+		}
+		ps.m13TaskRemoteQueues[delta.UnitID] = qText
+		ps.mu.Unlock()
+	}
+
+	catchUpFromDB := func(ctx context.Context) (terminal bool, changed bool, err error) {
+		for {
+			evs, earliestSeq, status, curSeq, lErr := s.store.ListEventsAfter(ctx, ownerID, taskID, lastSeq, 200)
+			if lErr != nil {
+				return false, changed, lErr
+			}
+
+			// Detect stale cursor (pruned events -> reset) and recover cleanly from SQLite snapshot!
+			if lastSeq > 0 && earliestSeq > 0 && earliestSeq > lastSeq+1 {
+				snap, sErr := s.store.GetTaskSnapshot(ctx, ownerID, taskID)
+				if sErr != nil {
+					return false, changed, sErr
+				}
+				if snap.Seq > lastSeq {
+					lastSeq = snap.Seq
+					changed = true
+				}
+				ps.mu.Lock()
+				if !ps.m13TaskTerminal && snap.Seq >= ps.m13TaskLastSeq {
+					ps.m13TaskLastSnapshot = snap
+					ps.m13TaskLastSeq = snap.Seq
+				}
+				ps.mu.Unlock()
+				if snap.Status.IsTerminal() {
+					return true, true, nil
+				}
+				// Continue draining any newer events committed after snapshot.
+				if curSeq <= lastSeq {
+					return status.IsTerminal(), changed, nil
+				}
+				continue
+			}
+
+			for _, ev := range evs {
+				if ev.Seq <= lastSeq {
+					continue // deduplicate by (task, seq)
+				}
+				lastSeq = ev.Seq
+				changed = true
+				applyRemoteQueueEvent(ev)
+			}
+
+			if len(evs) < 200 || lastSeq >= curSeq {
+				snap, sErr := s.store.GetTaskSnapshot(ctx, ownerID, taskID)
+				if sErr == nil && snap != nil {
+					if snap.Seq > lastSeq {
+						lastSeq = snap.Seq
+						changed = true
+					}
+					ps.mu.Lock()
+					if !ps.m13TaskTerminal && snap.Seq >= ps.m13TaskLastSeq {
+						ps.m13TaskLastSnapshot = snap
+						ps.m13TaskLastSeq = snap.Seq
+					}
+					ps.mu.Unlock()
+					if snap.Status.IsTerminal() {
+						return true, true, nil
+					}
+				}
+				return status.IsTerminal(), changed, nil
+			}
+		}
+	}
+
+	renderAndSendProgress := func() {
+		if s.isShuttingDown() || s.subCtx.Err() != nil {
+			return
+		}
+		ps.mu.Lock()
+		if ps.cleared || ps.m13TaskTerminal || ps.state != store.TelegramSessionStateTaskActive || ps.panelMessageID <= 0 {
+			ps.mu.Unlock()
+			return
+		}
+		actor := ps.actorIdentity()
+		scope := ps.scope()
+		chatID := ps.chatID
+		panelMsgID := ps.panelMessageID
+		ps.mu.Unlock()
+
+		// Live zero-time M07 recheck BEFORE every progress edit!
+		if !s.recheckResultReadAuth(s.subCtx, scope, actor, ownerID) {
+			ps.mu.Lock()
+			ps.m13TaskDeliverySuppressed = true
+			ps.mu.Unlock()
+			return
+		}
+
+		// Snapshot authoritative SQLite + live Scheduler dispatch states without holding ps.mu.
+		snap, sErr := s.store.GetTaskSnapshot(s.subCtx, ownerID, taskID)
+		if sErr != nil || snap == nil {
+			return
+		}
+		if snap.Status.IsTerminal() {
+			return // Terminal delivery handles final edit strictly (never let progress edit race terminal!)
+		}
+		dispatchStates := s.scheduler.UnitDispatchStates(taskID)
+
+		ps.editMu.Lock()
+		defer ps.editMu.Unlock()
+
+		ps.mu.Lock()
+		if ps.cleared || ps.m13TaskTerminal || ps.state != store.TelegramSessionStateTaskActive || snap.Seq < ps.m13TaskLastSeq {
+			ps.mu.Unlock()
+			return
+		}
+		ps.m13TaskLastSnapshot = snap
+		ps.m13TaskLastSeq = snap.Seq
+		text, markup, rErr := ps.renderM13ProgressWithDispatchLocked(s.callbackSecret, dispatchStates)
+		ps.mu.Unlock()
+		if rErr != nil {
+			return
+		}
+
+		edited, err := s.client.EditMessageText(s.outboundCtx, EditMessageTextParams{
+			ChatID:      chatID,
+			MessageID:   panelMsgID,
+			Text:        text,
+			ReplyMarkup: markup,
+		})
+		if err == nil && edited.MessageID == panelMsgID && edited.Chat.ID == chatID {
+			s.stats.messagesEdited.Add(1)
+			lastProgressEdit = time.Now().UTC()
+		} else if IsMessageNotModifiedError(err) {
+			lastProgressEdit = time.Now().UTC()
+		} else if isExplicitRateLimit(err) {
+			wait := extractRetryAfter(err)
+			lastProgressEdit = time.Now().UTC().Add(wait)
+		}
+	}
+
+	scheduleProgressEdit := func() {
+		nowUTC := time.Now().UTC()
+		elapsed := nowUTC.Sub(lastProgressEdit)
+		if lastProgressEdit.IsZero() || elapsed >= s.progressMinInterval {
+			stopPendingTimer()
+			renderAndSendProgress()
+			return
+		}
+		if pendingEditTimer == nil {
+			delay := s.progressMinInterval - elapsed
+			if delay < 10*time.Millisecond {
+				delay = 10 * time.Millisecond
+			}
+			pendingEditTimer = time.NewTimer(delay)
+			pendingEditCh = pendingEditTimer.C
+		}
+	}
+
+	// Step 2: Initial catch-up right after Subscribe (handles tasks that finished BEFORE Subscribe!).
+	term, changed, err := catchUpFromDB(s.subCtx)
+	if err != nil && !errors.Is(err, context.Canceled) {
+		s.logf("task tracker initial catchup failed: %s", s.redactErr(err))
+	}
+	if term {
+		stopPendingTimer()
+		s.finalizeAndDeliverTask(ps, ownerID, taskID)
+		return
+	}
+	if changed {
+		scheduleProgressEdit()
+	}
+
+	// Step 3: Event loop woken by Broker Notify, Overflow (re-subscribe + catchup), pending throttle timer,
+	// or a conservative safety poll ticker so even silent unit phase changes stay fresh.
+	pollTicker := time.NewTicker(max(s.progressMinInterval, 500*time.Millisecond))
+	defer pollTicker.Stop()
+
+	for {
+		select {
+		case <-s.subCtx.Done():
+			return
+
+		case <-sub.Overflow:
+			// Broker buffer overflowed -> unsubscribe, re-subscribe FIRST, then catch up from SQLite!
+			unsub()
+			sub, unsub = s.broker.Subscribe(taskID)
+			term, changed, cErr := catchUpFromDB(s.subCtx)
+			if cErr != nil {
+				if s.subCtx.Err() != nil {
+					return
+				}
+				continue
+			}
+			if term {
+				stopPendingTimer()
+				s.finalizeAndDeliverTask(ps, ownerID, taskID)
+				return
+			}
+			if changed {
+				scheduleProgressEdit()
+			}
+
+		case seq := <-sub.Notify:
+			// Drain any burst notifications so we do one batched DB read.
+			maxNotified := seq
+		drainLoop:
+			for {
+				select {
+				case nextSeq := <-sub.Notify:
+					if nextSeq > maxNotified {
+						maxNotified = nextSeq
+					}
+				default:
+					break drainLoop
+				}
+			}
+			if maxNotified <= lastSeq {
+				continue
+			}
+			term, changed, cErr := catchUpFromDB(s.subCtx)
+			if cErr != nil {
+				if s.subCtx.Err() != nil {
+					return
+				}
+				continue
+			}
+			if term {
+				stopPendingTimer()
+				s.finalizeAndDeliverTask(ps, ownerID, taskID)
+				return
+			}
+			if changed {
+				scheduleProgressEdit()
+			}
+
+		case <-pendingEditCh:
+			pendingEditTimer = nil
+			pendingEditCh = nil
+			renderAndSendProgress()
+
+		case <-pollTicker.C:
+			term, changed, cErr := catchUpFromDB(s.subCtx)
+			if cErr != nil {
+				if s.subCtx.Err() != nil {
+					return
+				}
+				continue
+			}
+			if term {
+				stopPendingTimer()
+				s.finalizeAndDeliverTask(ps, ownerID, taskID)
+				return
+			}
+			if changed {
+				scheduleProgressEdit()
+			}
+		}
+	}
+}
+
+func (ps *panelSession) renderM13ProgressWithDispatchLocked(
+	callbackSecret []byte,
+	dispatchStates []scheduler.UnitDispatchState,
+) (string, *InlineKeyboardMarkup, error) {
+	ps.currentActions = make(map[string]panelAction)
+	signBtn := func(label, actCode string, act panelAction) (InlineKeyboardButton, error) {
+		data, err := SignCallbackToken(callbackSecret, ps.botID, CallbackToken{
+			SessionID: ps.id,
+			Revision:  ps.rev,
+			Action:    actCode,
+		})
+		if err != nil {
+			return InlineKeyboardButton{}, err
+		}
+		ps.currentActions[actCode] = act
+		return InlineKeyboardButton{Text: label, CallbackData: data}, nil
+	}
+
+	var b strings.Builder
+	if ps.m13TaskCancelRequested {
+		b.WriteString("【取消请求已登记 · 等待真实终态】\n")
+	}
+	if snap := ps.m13TaskLastSnapshot; snap != nil {
+		processed := snap.Summary.Completed + snap.Summary.Failed
+		fmt.Fprintf(&b, "正在测速 · 已处理 %d/%d · 可用 %d · 失败 %d\n",
+			processed, snap.Summary.Total, snap.Summary.Usable, snap.Summary.Failed)
+		if snap.Seq > 0 {
+			fmt.Fprintf(&b, "任务：%s · 序号 #%d\n", ps.m13TaskID, snap.Seq)
+		}
+	} else {
+		fmt.Fprintf(&b, "正在测速 · 任务 %s\n", ps.m13TaskID)
+	}
+
+	for _, ln := range formatTaskUnitProgressLinesLocked(ps, dispatchStates) {
+		b.WriteString(ln)
+		b.WriteByte('\n')
+	}
+
+	refBtn, err := signBtn("刷新", "tref", panelAction{Kind: actTaskRefresh})
+	if err != nil {
+		return "", nil, err
+	}
+	cancBtn, err := signBtn("取消测速", "tcan", panelAction{Kind: actTaskCancel})
+	if err != nil {
+		return "", nil, err
+	}
+	return truncateRunes(strings.TrimSpace(b.String()), MaxMessageTextRunes), &InlineKeyboardMarkup{
+		InlineKeyboard: [][]InlineKeyboardButton{{refBtn, cancBtn}},
+	}, nil
+}
+
+func (s *Service) finalizeAndDeliverTask(ps *panelSession, ownerID, taskID string) {
+	// Read authoritative final snapshot + quota cost summary strictly from SQLite.
+	snap, sErr := s.store.GetTaskSnapshot(s.outboundCtx, ownerID, taskID)
+	if sErr != nil || snap == nil {
+		return
+	}
+	costSum, _ := s.store.GetTaskCostSummary(s.outboundCtx, ownerID, taskID)
+
+	// Mark terminal in memory FIRST under editMu -> mu so NO delayed progress edit can EVER regress terminal -> running!
+	ps.editMu.Lock()
+	ps.mu.Lock()
+	if ps.m13TaskTerminal {
+		ps.mu.Unlock()
+		ps.editMu.Unlock()
+		return
+	}
+	ps.m13TaskTerminal = true
+	ps.m13TaskLastSnapshot = snap
+	ps.m13TaskLastCostSummary = costSum
+	if snap.Seq > ps.m13TaskLastSeq {
+		ps.m13TaskLastSeq = snap.Seq
+	}
+	curRev := ps.rev
+	actor := ps.actorIdentity()
+	scope := ps.scope()
+	panelMsgID := ps.panelMessageID
+	isDM := ps.isDM
+	unitPlans := append([]command.UnitPlanSummary(nil), ps.m13TaskUnitPlans...)
+	sortMode := ps.m13TaskSortMode
+	snapshotRef := ps.m13TaskSnapshotRef
+	indexMap := append([]command.NodeIndexMapping(nil), ps.m13TaskIndexMap...)
+	isReplay := ps.m13TaskReplay
+	extraNote := ps.m13LastErrorNote
+	ps.mu.Unlock()
+	ps.editMu.Unlock()
+
+	// Persist session receipt transition task_active -> task_terminal (task status itself is independent!).
+	ps.persistMu.Lock()
+	swapped, _, _ := s.store.CompareAndSwapTelegramSessionReceipt(
+		s.outboundCtx, s.botKeyHash, ps.id, curRev,
+		store.TelegramSessionReceipt{
+			Revision:       curRev + 1,
+			State:          store.TelegramSessionStateTaskTerminal,
+			TaskID:         taskID,
+			DeliveryStatus: store.TelegramDeliveryPending,
+			UpdatedAt:      s.now(),
+		},
+	)
+	ps.persistMu.Unlock()
+	if swapped {
+		ps.mu.Lock()
+		ps.rev = curRev + 1
+		ps.state = store.TelegramSessionStateTaskTerminal
+		ps.mu.Unlock()
+	}
+
+	destHash := s.computeResultDestHash(scope, panelMsgID, "panel")
+	s.deliverTaskTextResults(
+		s.outboundCtx,
+		ownerID,
+		actor,
+		scope,
+		panelMsgID,
+		destHash,
+		ps,
+		snap,
+		costSum,
+		unitPlans,
+		sortMode,
+		snapshotRef,
+		indexMap,
+		isReplay,
+		extraNote,
+		isDM,
+	)
+}
+
+func (s *Service) computeResultDestHash(scope ChatScope, panelMsgID int64, kind string) string {
+	return domainHMACHex(
+		s.sessionSecret,
+		"result-dest",
+		strconv.FormatInt(s.botID, 10),
+		strconv.FormatInt(scope.ChatID, 10),
+		strconv.FormatInt(scope.EffectiveThreadID(), 10),
+		strconv.FormatInt(panelMsgID, 10),
+		kind,
+	)
+}
+
+func (s *Service) recheckResultReadAuth(ctx context.Context, scope ChatScope, actor access.VerifiedTelegramIdentity, ownerID string) bool {
+	if s.isShuttingDown() {
+		return false
+	}
+	if scope.IsGroup() && !s.cfg.IsGroupAllowed(scope.ChatID) {
+		return false
+	}
+	subj, err := s.authorizer.ResolveSubject(ctx, actor, time.Time{})
+	if err != nil || !subj.Exists || !subj.EffectiveUse || subj.OwnerID != ownerID {
+		return false
+	}
+	return true
+}
+
+// deliverTaskTextResults delivers the terminal summary and (in private DM only) per-backend
+// sanitized text results with independent telegram_result_deliveries deduplication and live
+// zero-time M07 re-authorization BEFORE summary and BEFORE EVERY single page (§3.4, A21).
+func (s *Service) deliverTaskTextResults(
+	ctx context.Context,
+	ownerID string,
+	actor access.VerifiedTelegramIdentity,
+	scope ChatScope,
+	panelMsgID int64,
+	destHash string,
+	ps *panelSession, // optional: nil for explicit /status views
+	snap *store.TaskSnapshot,
+	costSum *store.TaskCostSummary,
+	unitPlans []command.UnitPlanSummary,
+	sortMode command.SortMode,
+	snapshotRef string,
+	indexMap []command.NodeIndexMapping,
+	isReplay bool,
+	extraNote string,
+	isDM bool,
+) {
+	if snap == nil {
+		return
+	}
+
+	suppressRemaining := func(backendID string, pageIndex int) {
+		_ = s.store.UpdateTelegramResultDelivery(s.outboundCtx, store.TelegramResultDelivery{
+			BotKeyHash:     s.botKeyHash,
+			TaskID:         snap.ID,
+			DestHash:       destHash,
+			BackendID:      backendID,
+			PageIndex:      pageIndex,
+			RenderVersion:  m13TextRenderVersion,
+			OwnerID:        ownerID,
+			DeliveryStatus: store.TelegramDeliverySuppressed,
+			LastSeq:        snap.Seq,
+			UpdatedAt:      s.now(),
+		})
+		s.stats.resultsSuppressed.Add(1)
+		if ps != nil {
+			ps.mu.Lock()
+			ps.m13TaskDeliverySuppressed = true
+			ps.mu.Unlock()
+		}
+	}
+
+	// 1. Deliver terminal task summary (backend_id="", page_index=0).
+	if s.testBeforeResultPage != nil {
+		s.testBeforeResultPage(snap.ID, "", 0)
+	}
+	if !s.recheckResultReadAuth(ctx, scope, actor, ownerID) {
+		suppressRemaining("", 0)
+		return
+	}
+
+	claimedSum, _, cErr := s.store.TryClaimTelegramResultDelivery(ctx, store.TelegramResultDelivery{
+		BotKeyHash:     s.botKeyHash,
+		TaskID:         snap.ID,
+		DestHash:       destHash,
+		BackendID:      "",
+		PageIndex:      0,
+		RenderVersion:  m13TextRenderVersion,
+		OwnerID:        ownerID,
+		DeliveryStatus: store.TelegramDeliveryPending,
+		LastSeq:        snap.Seq,
+		UpdatedAt:      s.now(),
+	}, false)
+	if cErr != nil {
+		s.logf("claim terminal summary delivery failed: %s", s.redactErr(cErr))
+		return
+	}
+	if claimedSum {
+		var summaryText string
+		var summaryMarkup *InlineKeyboardMarkup
+		if ps != nil {
+			ps.mu.Lock()
+			summaryText, summaryMarkup, _ = ps.renderLocked(s.callbackSecret)
+			ps.mu.Unlock()
+		} else {
+			summaryText = formatTaskTerminalSummary(snap.ID, snap, costSum, unitPlans, isReplay, extraNote, isDM)
+		}
+
+		status := s.sendOrEditDeliveryWithRetry(ctx, scope, panelMsgID, actor, ownerID, snap.ID, destHash, "", 0, snap.Seq, summaryText, summaryMarkup)
+		if ps != nil {
+			ps.mu.Lock()
+			rev := ps.rev
+			ps.lastDeliveryStatus = status
+			ps.mu.Unlock()
+			s.syncSessionDeliveryIfCurrent(ps, rev, status)
+		}
+		if status == store.TelegramDeliverySuppressed {
+			return // Live authorization revoked/expired -> discard all remaining pages immediately!
+		}
+	}
+
+	// Allowlisted groups receive sanitized summary ONLY (zero per-node detail rows per §2.3)!
+	if !isDM {
+		return
+	}
+
+	// 2. Verify snapshot provenance for original_index (§3.2.7, §4.1):
+	// Proven 1-based original_index is ONLY used when persisted SnapshotRef matches this session's
+	// in-memory SnapshotRef and indexMap; otherwise explicitly labeled "输入序".
+	var provenOriginalByInput map[int]int
+	if snapshotRef != "" && costSum != nil && costSum.SnapshotRef == snapshotRef && len(indexMap) > 0 {
+		provenOriginalByInput = make(map[int]int, len(indexMap))
+		for _, m := range indexMap {
+			provenOriginalByInput[m.InputIndex] = m.OriginalIndex
+		}
+	}
+
+	planByBackend := make(map[string]command.UnitPlanSummary, len(unitPlans))
+	for _, up := range unitPlans {
+		planByBackend[up.BackendAlias] = up
+	}
+
+	rowsPerPage := s.cfg.Policy.RenderLimits.RowsPerPage
+	if rowsPerPage <= 0 {
+		rowsPerPage = 32
+	}
+	maxPages := s.cfg.Policy.RenderLimits.MaxPagesPerTask
+	if maxPages <= 0 {
+		maxPages = 8
+	}
+
+	// 3. Deliver per-backend text results strictly in confirmed Ordinal order.
+	pagesSentThisTask := 0
+	for _, u := range snap.Units {
+		up, hasPlan := planByBackend[u.BackendID]
+		pages := formatBackendResultPages(snap, u, costSum, up, hasPlan, sortMode, provenOriginalByInput, rowsPerPage)
+		for pIdx, pageText := range pages {
+			pageNum := pIdx + 1
+			if pagesSentThisTask >= maxPages {
+				break
+			}
+			if s.testBeforeResultPage != nil {
+				s.testBeforeResultPage(snap.ID, u.BackendID, pageNum)
+			}
+			// Live zero-time M07 recheck BEFORE EVERY SINGLE PAGE (§3.4, A21 "第二页前撤权")!
+			if !s.recheckResultReadAuth(ctx, scope, actor, ownerID) {
+				suppressRemaining(u.BackendID, pageNum)
+				return
+			}
+
+			claimedPage, _, pErr := s.store.TryClaimTelegramResultDelivery(ctx, store.TelegramResultDelivery{
+				BotKeyHash:     s.botKeyHash,
+				TaskID:         snap.ID,
+				DestHash:       destHash,
+				BackendID:      u.BackendID,
+				PageIndex:      pageNum,
+				RenderVersion:  m13TextRenderVersion,
+				OwnerID:        ownerID,
+				DeliveryStatus: store.TelegramDeliveryPending,
+				LastSeq:        snap.Seq,
+				UpdatedAt:      s.now(),
+			}, false)
+			if pErr != nil {
+				s.logf("claim backend result delivery failed: %s", s.redactErr(pErr))
+				return
+			}
+			if !claimedPage {
+				continue // Already sent/unknown/suppressed -> NEVER duplicate!
+			}
+
+			status := s.sendOrEditDeliveryWithRetry(ctx, scope, 0, actor, ownerID, snap.ID, destHash, u.BackendID, pageNum, snap.Seq, pageText, nil)
+			if status == store.TelegramDeliverySuppressed {
+				return // Revoked/expired during 429 retry wait -> abort remaining pages immediately!
+			}
+			if status == store.TelegramDeliverySent {
+				pagesSentThisTask++
+			}
+		}
+	}
+}
+
+func (s *Service) sendOrEditDeliveryWithRetry(
+	ctx context.Context,
+	scope ChatScope,
+	editMsgID int64, // > 0 edits existing message; 0 sends new message in original chat/topic
+	actor access.VerifiedTelegramIdentity,
+	ownerID string,
+	taskID string,
+	destHash string,
+	backendID string,
+	pageIndex int,
+	seq int64,
+	text string,
+	markup *InlineKeyboardMarkup,
+) string {
+	recordStatus := func(status string, retryNotBefore time.Time) {
+		_ = s.store.UpdateTelegramResultDelivery(s.outboundCtx, store.TelegramResultDelivery{
+			BotKeyHash:     s.botKeyHash,
+			TaskID:         taskID,
+			DestHash:       destHash,
+			BackendID:      backendID,
+			PageIndex:      pageIndex,
+			RenderVersion:  m13TextRenderVersion,
+			OwnerID:        ownerID,
+			DeliveryStatus: status,
+			LastSeq:        seq,
+			RetryNotBefore: retryNotBefore,
+			UpdatedAt:      s.now(),
+		})
+	}
+
+	attemptSend := func() error {
+		if editMsgID > 0 {
+			edited, err := s.client.EditMessageText(ctx, EditMessageTextParams{
+				ChatID:      scope.ChatID,
+				MessageID:   editMsgID,
+				Text:        truncateRunes(text, MaxMessageTextRunes),
+				ReplyMarkup: markup,
+			})
+			if err == nil {
+				if edited.MessageID != editMsgID || edited.Chat.ID != scope.ChatID {
+					return ErrUncertainResponse
+				}
+				s.stats.messagesEdited.Add(1)
+				return nil
+			}
+			if IsMessageNotModifiedError(err) {
+				return nil
+			}
+			return err
+		}
+		_, err := s.sendTextMessage(ctx, scope, text, markup, false)
+		return err
+	}
+
+	err := attemptSend()
+	for retry := 0; err != nil && isExplicitRateLimit(err) && retry < m13MaxResultRetries; retry++ {
+		wait := extractRetryAfter(err)
+		until := time.Now().UTC().Add(wait)
+		recordStatus(store.TelegramDeliveryRateLimited, until)
+
+		if !s.sleepRetryWait(ctx, wait) {
+			recordStatus(store.TelegramDeliverySuppressed, time.Time{})
+			s.stats.resultsSuppressed.Add(1)
+			return store.TelegramDeliverySuppressed
+		}
+		// Live zero-time M07 recheck AFTER 429 wait (A21 "429 后到期")!
+		if !s.recheckResultReadAuth(ctx, scope, actor, ownerID) {
+			recordStatus(store.TelegramDeliverySuppressed, time.Time{})
+			s.stats.resultsSuppressed.Add(1)
+			return store.TelegramDeliverySuppressed
+		}
+		err = attemptSend()
+	}
+
+	if err == nil {
+		recordStatus(store.TelegramDeliverySent, time.Time{})
+		s.stats.resultsDelivered.Add(1)
+		return store.TelegramDeliverySent
+	}
+	if errors.Is(err, context.Canceled) || s.isShuttingDown() {
+		recordStatus(store.TelegramDeliverySuppressed, time.Time{})
+		s.stats.resultsSuppressed.Add(1)
+		return store.TelegramDeliverySuppressed
+	}
+	if classifySendErrorDeliveryStatus(err) == store.TelegramDeliveryUnknown {
+		recordStatus(store.TelegramDeliveryUnknown, time.Time{})
+		return store.TelegramDeliveryUnknown
+	}
+	recordStatus(store.TelegramDeliveryFailed, time.Time{})
+	return store.TelegramDeliveryFailed
+}
+
+// formatBackendResultPages builds deterministic, sanitized text result pages for ONE backend unit
+// strictly from persisted SQLite snapshots using command.SortViewIndices (§4.1).
+func formatBackendResultPages(
+	snap *store.TaskSnapshot,
+	u store.UnitSnapshot,
+	costSum *store.TaskCostSummary,
+	up command.UnitPlanSummary,
+	hasPlan bool,
+	sortMode command.SortMode,
+	provenOriginalByInput map[int]int,
+	rowsPerPage int,
+) []string {
+	if rowsPerPage <= 0 {
+		rowsPerPage = 32
+	}
+	effectiveSort := sortMode
+	if effectiveSort == "" {
+		effectiveSort = command.SortOrigin
+	}
+
+	// Build SortSlotView aligned strictly by SlotSnapshot.InputIndex!
+	views := make([]command.SortSlotView, len(u.Slots))
+	for i, sl := range u.Slots {
+		v := command.SortSlotView{InputIndex: sl.InputIndex}
+		if sl.Status == "completed" {
+			if rtt, ok := extractMetricFloat(sl.Metrics, string(miaospeed.MatrixRTTPing)); ok && rtt > 0 {
+				v.RTTMs = &rtt
+			}
+			if httpMs, ok := extractMetricFloat(sl.Metrics, string(miaospeed.MatrixHTTPPing)); ok && httpMs > 0 {
+				v.HTTPMs = &httpMs
+			}
+			if avg, ok := extractMetricFloat(sl.Metrics, string(miaospeed.MatrixAverageSpeed)); ok && avg > 0 {
+				v.AvgSpeedBps = &avg
+			}
+			if mx, ok := extractMetricFloat(sl.Metrics, string(miaospeed.MatrixMaxSpeed)); ok && mx > 0 {
+				v.MaxSpeedBps = &mx
+			}
+		}
+		views[i] = v
+	}
+	sortedOrder := command.SortViewIndices(views, effectiveSort)
+
+	isSpeed := snap.Mode == "speed"
+	indexLabel := "输入序"
+	if len(provenOriginalByInput) > 0 {
+		indexLabel = "原序号"
+	}
+
+	hasUDP := false
+	if hasPlan {
+		for _, m := range up.Matrices {
+			if m == string(miaospeed.MatrixUDPType) {
+				hasUDP = true
+				break
+			}
+		}
+	}
+
+	var unitCostLine string
+	if costSum != nil {
+		for _, qu := range costSum.Units {
+			if qu.UnitID == u.ID {
+				unitCostLine = fmt.Sprintf("本后端账目：计划 %d 节点 / %d 工作 · 状态 %s", qu.NodeCost, qu.WorkCost, qu.QuotaState)
+				break
+			}
+		}
+	}
+
+	// Format all data rows first, then paginate cleanly by BOTH rowsPerPage and m13MaxTextPageRunes.
+	formattedRows := make([]string, 0, len(sortedOrder))
+	for _, slotPos := range sortedOrder {
+		sl := u.Slots[slotPos]
+		num := sl.InputIndex + 1
+		if provenOrig, ok := provenOriginalByInput[sl.InputIndex]; ok {
+			num = provenOrig + 1
+		}
+		alias := sl.Name
+		if alias == "" {
+			alias = fmt.Sprintf("node#%d", sl.InputIndex)
+		}
+		formattedRows = append(formattedRows, formatSlotResultRow(num, alias, sl, isSpeed))
+	}
+
+	buildHeader := func(pageNum, totalPages int) string {
+		var h strings.Builder
+		modeStr := "延迟测试"
+		if isSpeed {
+			modeStr = "下载测速"
+		}
+		fmt.Fprintf(&h, "【KoiGo · %s · %s · %s】\n", u.BackendID, modeStr, formatTaskStatusCN(u.Status))
+		total := u.Stats.TotalNodes
+		if total == 0 {
+			total = len(u.Slots)
+		}
+		fmt.Fprintf(&h, "任务：%s · 有效 %d/%d · 排序：%s · 序号口径：%s",
+			snap.ID, u.Stats.UsableSlots, total, formatSortModeCN(string(effectiveSort)), indexLabel)
+		if totalPages > 1 {
+			fmt.Fprintf(&h, " · 第 %d/%d 页", pageNum, totalPages)
+		}
+		h.WriteByte('\n')
+		if isSpeed && hasPlan && up.DurationS > 0 && up.Threads > 0 {
+			fmt.Fprintf(&h, "执行参数：%d 秒 × %d 线程 · 单位：延迟 ms / 速度 MB/s（十进制 1e6 B/s）\n", up.DurationS, up.Threads)
+		} else if isSpeed {
+			h.WriteString("单位：延迟 ms / 速度 MB/s（十进制 1e6 B/s）\n")
+		} else {
+			h.WriteString("单位：RTT / HTTP 均为 ms（不下载，工作量 0）\n")
+		}
+		if u.ReasonCode != "" && u.Status != store.TaskSucceeded {
+			fmt.Fprintf(&h, "后端终态说明：%s\n", formatSafeReasonCodeCN(u.ReasonCode))
+		}
+		return h.String()
+	}
+
+	buildFooter := func() string {
+		var f strings.Builder
+		if unitCostLine != "" {
+			f.WriteString(unitCostLine + "\n")
+		}
+		if hasUDP {
+			f.WriteString("注：UDP 仅下发，暂不展示。\n")
+		}
+		return strings.TrimSpace(f.String())
+	}
+
+	footer := buildFooter()
+	if len(formattedRows) == 0 {
+		hdr := buildHeader(1, 1)
+		body := hdr + "（本后端无可展示节点记录）"
+		if footer != "" {
+			body += "\n" + footer
+		}
+		return []string{truncateRunes(body, MaxMessageTextRunes)}
+	}
+
+	// Chunk formattedRows respecting both rowsPerPage and rune budget.
+	var chunks [][]string
+	var cur []string
+	curRunes := 0
+	const rowBudget = 2800
+	for _, row := range formattedRows {
+		rowLen := len([]rune(row)) + 1
+		if len(cur) > 0 && (len(cur) >= rowsPerPage || curRunes+rowLen > rowBudget) {
+			chunks = append(chunks, cur)
+			cur = nil
+			curRunes = 0
+		}
+		cur = append(cur, row)
+		curRunes += rowLen
+	}
+	if len(cur) > 0 {
+		chunks = append(chunks, cur)
+	}
+
+	totalPages := len(chunks)
+	pages := make([]string, 0, totalPages)
+	for i, ch := range chunks {
+		var b strings.Builder
+		b.WriteString(buildHeader(i+1, totalPages))
+		for _, row := range ch {
+			b.WriteString(row)
+			b.WriteByte('\n')
+		}
+		if footer != "" {
+			b.WriteString(footer)
+		}
+		pages = append(pages, truncateRunes(strings.TrimSpace(b.String()), MaxMessageTextRunes))
+	}
+	return pages
+}
+
+func formatSlotResultRow(num int, alias string, sl store.SlotSnapshot, isSpeed bool) string {
+	rttStr := formatLatencyMetric(sl.Metrics, string(miaospeed.MatrixRTTPing), sl.Status)
+	httpStr := formatLatencyMetric(sl.Metrics, string(miaospeed.MatrixHTTPPing), sl.Status)
+	statusStr := formatSlotStatusCN(sl)
+
+	if isSpeed {
+		avgStr := formatSpeedMetricMBps(sl.Metrics, string(miaospeed.MatrixAverageSpeed), sl.Status)
+		maxStr := formatSpeedMetricMBps(sl.Metrics, string(miaospeed.MatrixMaxSpeed), sl.Status)
+		return fmt.Sprintf("#%d %s | RTT %s | HTTP %s | 均速 %s | 峰值 %s | %s",
+			num, alias, rttStr, httpStr, avgStr, maxStr, statusStr)
+	}
+	return fmt.Sprintf("#%d %s | RTT %s | HTTP %s | %s",
+		num, alias, rttStr, httpStr, statusStr)
+}
+
+func formatSlotStatusCN(sl store.SlotSnapshot) string {
+	switch sl.Status {
+	case "completed":
+		if sl.Usable {
+			return "可用"
+		}
+		return "不可用"
+	case "node_failed":
+		if sl.ReasonCode != "" {
+			return "失败(" + formatSafeReasonCodeCN(sl.ReasonCode) + ")"
+		}
+		return "失败"
+	case "conflict":
+		return "冲突"
+	case "missing":
+		return "缺失"
+	default:
+		return sl.Status
+	}
+}
+
+func extractMetricFloat(metrics []store.PublicMetric, metricType string) (float64, bool) {
+	for _, m := range metrics {
+		if m.Type != metricType {
+			continue
+		}
+		if m.Value == nil {
+			return 0, false
+		}
+		switch v := m.Value.(type) {
+		case float64:
+			if math.IsNaN(v) || math.IsInf(v, 0) {
+				return 0, false
+			}
+			return v, true
+		case int64:
+			return float64(v), true
+		case int:
+			return float64(v), true
+		case json.Number:
+			if f, err := v.Float64(); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
+				return f, true
+			}
+		}
+	}
+	return 0, false
+}
+
+func findMetric(metrics []store.PublicMetric, metricType string) (store.PublicMetric, bool) {
+	for _, m := range metrics {
+		if m.Type == metricType {
+			return m, true
+		}
+	}
+	return store.PublicMetric{}, false
+}
+
+func formatLatencyMetric(metrics []store.PublicMetric, metricType, slotStatus string) string {
+	if slotStatus == "missing" {
+		return "缺失"
+	}
+	if slotStatus == "conflict" {
+		return "冲突"
+	}
+	m, ok := findMetric(metrics, metricType)
+	if !ok {
+		if slotStatus == "node_failed" {
+			return "失败"
+		}
+		return "无数据"
+	}
+	if m.Value == nil || m.Quality == "no_data" || m.Quality == "missing" {
+		return "无数据"
+	}
+	if m.Quality == "failed" {
+		return "失败"
+	}
+	v, okNum := extractMetricFloat([]store.PublicMetric{m}, metricType)
+	if !okNum {
+		return "无数据"
+	}
+	if v <= 0 {
+		return "0ms(无效)"
+	}
+	return fmt.Sprintf("%.0fms", v)
+}
+
+func formatSpeedMetricMBps(metrics []store.PublicMetric, metricType, slotStatus string) string {
+	if slotStatus == "missing" {
+		return "缺失"
+	}
+	if slotStatus == "conflict" {
+		return "冲突"
+	}
+	m, ok := findMetric(metrics, metricType)
+	if !ok {
+		if slotStatus == "node_failed" {
+			return "失败"
+		}
+		return "无数据"
+	}
+	if m.Value == nil || m.Quality == "no_data" || m.Quality == "missing" {
+		return "无数据"
+	}
+	if m.Quality == "failed" {
+		return "失败"
+	}
+	bps, okNum := extractMetricFloat([]store.PublicMetric{m}, metricType)
+	if !okNum {
+		return "无数据"
+	}
+	if bps <= 0 {
+		return "0.00 MB/s(无效)"
+	}
+	// Decimal MB/s per §4.1: 12,500,000 B/s = 12.50 MB/s!
+	return fmt.Sprintf("%.2f MB/s", bps/1_000_000.0)
+}
+
+// Panel task action handlers ([刷新], [取消测速], [重新查看文字结果]).
+
+func (s *Service) handleM13TaskRefreshAction(
+	ctx context.Context,
+	ps *panelSession,
+	ownerID, taskID string,
+	answer func(msg string, rejected bool),
+) (string, bool) {
+	if taskID == "" {
+		answer("任务不存在", true)
+		return store.TelegramUpdateOutcomeRejected, true
+	}
+	snap, err := s.store.GetTaskSnapshot(ctx, ownerID, taskID)
+	if err != nil {
+		answer("读取任务状态失败", true)
+		return store.TelegramUpdateOutcomeRejected, true
+	}
+	if snap.Status.IsTerminal() {
+		answer("任务已进入终态："+formatTaskStatusCN(snap.Status), false)
+		s.finalizeAndDeliverTask(ps, ownerID, taskID)
+		return store.TelegramUpdateOutcomeCompleted, true
+	}
+	dispatchStates := s.scheduler.UnitDispatchStates(taskID)
+	ps.editMu.Lock()
+	ps.mu.Lock()
+	if ps.m13TaskTerminal {
+		ps.mu.Unlock()
+		ps.editMu.Unlock()
+		answer("任务已结束", false)
+		return store.TelegramUpdateOutcomeCompleted, true
+	}
+	ps.m13TaskLastSnapshot = snap
+	if snap.Seq > ps.m13TaskLastSeq {
+		ps.m13TaskLastSeq = snap.Seq
+	}
+	text, markup, rErr := ps.renderM13ProgressWithDispatchLocked(s.callbackSecret, dispatchStates)
+	chatID := ps.chatID
+	panelMsgID := ps.panelMessageID
+	ps.mu.Unlock()
+	if rErr == nil && panelMsgID > 0 {
+		if _, eErr := s.client.EditMessageText(s.outboundCtx, EditMessageTextParams{
+			ChatID:      chatID,
+			MessageID:   panelMsgID,
+			Text:        text,
+			ReplyMarkup: markup,
+		}); eErr == nil {
+			s.stats.messagesEdited.Add(1)
+		}
+	}
+	ps.editMu.Unlock()
+	answer("已刷新最新进度", false)
+	return store.TelegramUpdateOutcomeCompleted, true
+}
+
+func (s *Service) handleM13TaskCancelAction(
+	ctx context.Context,
+	ps *panelSession,
+	ownerID, taskID string,
+	answer func(msg string, rejected bool),
+) (string, bool) {
+	if taskID == "" {
+		answer("任务不存在", true)
+		return store.TelegramUpdateOutcomeRejected, true
+	}
+	res, err := s.scheduler.CancelTask(ctx, ownerID, taskID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			answer("未找到属于您的任务", true)
+		} else {
+			answer("取消请求暂时失败，请重试", true)
+		}
+		return store.TelegramUpdateOutcomeRejected, true
+	}
+	if res.AlreadyTerminal {
+		answer("任务已处于终态（"+formatTaskStatusCN(res.Task.Status)+"），无需重复取消", false)
+		s.finalizeAndDeliverTask(ps, ownerID, taskID)
+		return store.TelegramUpdateOutcomeCompleted, true
+	}
+
+	s.stats.tasksCancelled.Add(1)
+	ps.mu.Lock()
+	ps.m13TaskCancelRequested = true
+	ps.mu.Unlock()
+
+	answer("取消请求已登记，等待真实终态（不承诺远端确认停止）", false)
+	if res.TaskNowTerminal {
+		s.finalizeAndDeliverTask(ps, ownerID, taskID)
+	}
+	return store.TelegramUpdateOutcomeCompleted, true
+}
+
+func (s *Service) handleM13TaskViewResultAction(
+	ctx context.Context,
+	actor ExtractedActor,
+	ps *panelSession,
+	ownerID, taskID string,
+	answer func(msg string, rejected bool),
+) (string, bool) {
+	if !actor.Identity.IsPrivateDM() {
+		answer("请私聊本机器人发送 /status 查看详细文字结果", true)
+		return store.TelegramUpdateOutcomeRejected, true
+	}
+	snap, err := s.store.GetTaskSnapshot(ctx, ownerID, taskID)
+	if err != nil || snap == nil {
+		answer("未找到可查看的任务记录", true)
+		return store.TelegramUpdateOutcomeRejected, true
+	}
+	costSum, _ := s.store.GetTaskCostSummary(ctx, ownerID, taskID)
+
+	ps.mu.Lock()
+	unitPlans := append([]command.UnitPlanSummary(nil), ps.m13TaskUnitPlans...)
+	sortMode := ps.m13TaskSortMode
+	snapshotRef := ps.m13TaskSnapshotRef
+	indexMap := append([]command.NodeIndexMapping(nil), ps.m13TaskIndexMap...)
+	scope := ps.scope()
+	ps.mu.Unlock()
+
+	answer("正在读取已持久化结果（不会重新测速）…", false)
+	viewID, _ := generateRandomToken(6)
+	destHash := s.computeResultDestHash(scope, 0, "explicit-view-"+viewID)
+	s.deliverTaskTextResults(
+		s.outboundCtx, ownerID, actor.Identity, scope, 0, destHash,
+		nil, snap, costSum, unitPlans, sortMode, snapshotRef, indexMap, false, "", true,
+	)
+	return store.TelegramUpdateOutcomeCompleted, true
+}
+
+// ---------------------------------------------------------------------------
+// Private DM /status command & owner-isolated interactive task recovery (§3.3)
+// ---------------------------------------------------------------------------
+
+type statusPanelActionKind int
+
+const (
+	stActRefresh statusPanelActionKind = iota + 1
+	stActInspect
+	stActCancel
+	stActViewResult
+)
+
+type statusPanelAction struct {
+	Kind   statusPanelActionKind
+	TaskID string
+}
+
+type statusPanel struct {
+	id              string
+	botID           int64
+	ownerID         string
+	ownerUID        int64
+	chatID          int64
+	messageThreadID int64
+	panelMessageID  int64
+	createdAt       time.Time
+	expiresAt       time.Time
+
+	mu      sync.Mutex
+	rev     int64
+	actions map[string]statusPanelAction
+}
+
+type statusPanelManager struct {
+	mu     sync.RWMutex
+	panels map[string]*statusPanel
+}
+
+func newStatusPanelManager() *statusPanelManager {
+	return &statusPanelManager{
+		panels: make(map[string]*statusPanel),
+	}
+}
+
+func (m *statusPanelManager) put(sp *statusPanel) {
+	m.mu.Lock()
+	m.panels[sp.id] = sp
+	m.mu.Unlock()
+}
+
+func (m *statusPanelManager) get(id string) *statusPanel {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.panels[id]
+}
+
+func (m *statusPanelManager) clearAll() {
+	m.mu.Lock()
+	m.panels = make(map[string]*statusPanel)
+	m.mu.Unlock()
+}
+
+func (s *Service) handleStatusCommand(ctx context.Context, actor ExtractedActor) (string, bool, time.Duration) {
+	if !actor.Identity.IsPrivateDM() {
+		_, sendErr, retryAfter := s.sendTextMessageWithRateLimitRetry(ctx, actor.Scope,
+			"为保护个人任务隐私，/status 仅在本人私聊中可用。请私聊本机器人发送 /status 查看、取消或找回本人近期任务。",
+			nil, true, nil)
+		return s.classifySendOutcome(sendErr, store.TelegramUpdateOutcomeRejected, retryAfter)
+	}
+
+	subj, err := s.authorizer.ResolveSubject(ctx, actor.Identity, time.Time{})
+	if err != nil {
+		_, sendErr, retryAfter := s.sendTextMessageWithRateLimitRetry(ctx, actor.Scope,
+			"实时授权校验暂不可用，请稍后重试。", nil, true, nil)
+		return s.classifySendOutcome(sendErr, store.TelegramUpdateOutcomeRejected, retryAfter)
+	}
+	if !subj.Exists || !subj.EffectiveUse {
+		_, sendErr, retryAfter := s.sendTextMessageWithRateLimitRetry(ctx, actor.Scope,
+			"当前账号未获得有效使用授权（或授权已到期），无法读取任务列表。", nil, true, nil)
+		return s.classifySendOutcome(sendErr, store.TelegramUpdateOutcomeRejected, retryAfter)
+	}
+
+	tasks, _, _, _, lErr := s.store.ListTasks(ctx, subj.OwnerID, m13StatusTasksLimit, false, 0, "")
+	if lErr != nil {
+		_, sendErr, retryAfter := s.sendTextMessageWithRateLimitRetry(ctx, actor.Scope,
+			"读取任务列表时发生存储异常，请稍后重试。", nil, true, nil)
+		return s.classifySendOutcome(sendErr, store.TelegramUpdateOutcomeRejected, retryAfter)
+	}
+
+	spID, err := generateRandomToken(sessionIDRandomBytes)
+	if err != nil {
+		return "", false, 0
+	}
+	now := s.now()
+	sp := &statusPanel{
+		id:              "st_" + spID[:12],
+		botID:           s.botID,
+		ownerID:         subj.OwnerID,
+		ownerUID:        actor.Identity.UserID,
+		chatID:          actor.Scope.ChatID,
+		messageThreadID: actor.Scope.EffectiveThreadID(),
+		createdAt:       now,
+		expiresAt:       now.Add(m13StatusPanelTTL),
+		rev:             1,
+	}
+
+	text, markup, rErr := s.renderStatusPanel(sp, tasks)
+	if rErr != nil {
+		return "", false, 0
+	}
+
+	ownerID := subj.OwnerID
+	recheck := func(recheckCtx context.Context) bool {
+		reSubj, rErr := s.authorizer.ResolveSubject(recheckCtx, actor.Identity, time.Time{})
+		return rErr == nil && reSubj.Exists && reSubj.EffectiveUse && reSubj.OwnerID == ownerID
+	}
+	sentMsg, sendErr, retryAfter := s.sendTextMessageWithRateLimitRetry(ctx, actor.Scope, text, markup, true, recheck)
+	if sendErr == nil && sentMsg.MessageID > 0 {
+		sp.panelMessageID = sentMsg.MessageID
+		s.statusPanels.put(sp)
+	}
+	return s.classifySendOutcome(sendErr, store.TelegramUpdateOutcomeCompleted, retryAfter)
+}
+
+func (s *Service) renderStatusPanel(sp *statusPanel, tasks []store.TaskListItem) (string, *InlineKeyboardMarkup, error) {
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+
+	sp.actions = make(map[string]statusPanelAction)
+	signBtn := func(label, actCode string, act statusPanelAction) (InlineKeyboardButton, error) {
+		data, err := SignCallbackToken(s.callbackSecret, sp.botID, CallbackToken{
+			SessionID: sp.id,
+			Revision:  sp.rev,
+			Action:    actCode,
+		})
+		if err != nil {
+			return InlineKeyboardButton{}, err
+		}
+		sp.actions[actCode] = act
+		return InlineKeyboardButton{Text: label, CallbackData: data}, nil
+	}
+
+	var b strings.Builder
+	b.WriteString("【本人近期测速任务 · /status】\n")
+	if len(tasks) == 0 {
+		b.WriteString("当前暂无属于您的测速任务记录。\n")
+		refBtn, err := signBtn("刷新列表", "sref", statusPanelAction{Kind: stActRefresh})
+		if err != nil {
+			return "", nil, err
+		}
+		return strings.TrimSpace(b.String()), &InlineKeyboardMarkup{InlineKeyboard: [][]InlineKeyboardButton{{refBtn}}}, nil
+	}
+
+	var rows [][]InlineKeyboardButton
+	for i, t := range tasks {
+		shortID := t.ID
+		if len(shortID) > 12 {
+			shortID = shortID[:12]
+		}
+		modeLabel := "延迟"
+		if t.Mode == "speed" {
+			modeLabel = "下载"
+		}
+		processed := t.Summary.Completed + t.Summary.Failed
+		fmt.Fprintf(&b, "%d. %s · %s · %s（%d/%d 可用 %d）\n",
+			i+1, shortID, modeLabel, formatTaskStatusCN(t.Status),
+			processed, t.Summary.Total, t.Summary.Usable)
+
+		idxStr := strconv.Itoa(i)
+		if !t.Status.IsTerminal() {
+			pBtn, err := signBtn(fmt.Sprintf("#%d 查看进度", i+1), "sp_"+idxStr, statusPanelAction{Kind: stActInspect, TaskID: t.ID})
+			if err != nil {
+				return "", nil, err
+			}
+			cBtn, err := signBtn(fmt.Sprintf("#%d 取消任务", i+1), "sc_"+idxStr, statusPanelAction{Kind: stActCancel, TaskID: t.ID})
+			if err != nil {
+				return "", nil, err
+			}
+			rows = append(rows, []InlineKeyboardButton{pBtn, cBtn})
+		} else {
+			vBtn, err := signBtn(fmt.Sprintf("#%d 查看已持久化结果", i+1), "sv_"+idxStr, statusPanelAction{Kind: stActViewResult, TaskID: t.ID})
+			if err != nil {
+				return "", nil, err
+			}
+			rows = append(rows, []InlineKeyboardButton{vBtn})
+		}
+	}
+
+	refBtn, err := signBtn("刷新列表", "sref", statusPanelAction{Kind: stActRefresh})
+	if err != nil {
+		return "", nil, err
+	}
+	rows = append(rows, []InlineKeyboardButton{refBtn})
+
+	b.WriteString("（仅展示本人有权访问的已持久化任务；查看结果不会重新测速或扣费）")
+	return truncateRunes(strings.TrimSpace(b.String()), MaxMessageTextRunes), &InlineKeyboardMarkup{InlineKeyboard: rows}, nil
+}
+
+func (s *Service) handleStatusPanelCallback(
+	ctx context.Context,
+	actor ExtractedActor,
+	sp *statusPanel,
+	tok CallbackToken,
+	answer func(msg string, rejected bool),
+) (string, bool) {
+	if !actor.Identity.IsPrivateDM() {
+		answer("仅允许本人在原私聊内操作 /status 面板", true)
+		return store.TelegramUpdateOutcomeRejected, true
+	}
+	if sp.ownerUID != actor.Identity.UserID || sp.chatID != actor.Scope.ChatID ||
+		sp.messageThreadID != actor.Scope.EffectiveThreadID() ||
+		(sp.panelMessageID > 0 && sp.panelMessageID != actor.Scope.MessageID) {
+		answer("仅发起人可在原私聊面板操作", true)
+		return store.TelegramUpdateOutcomeRejected, true
+	}
+
+	now := s.now()
+	if !now.Before(sp.expiresAt) {
+		answer("/status 面板已过期，请重新发送 /status", true)
+		return store.TelegramUpdateOutcomeRejected, true
+	}
+
+	// Live zero-time M07 recheck!
+	subj, authErr := s.authorizer.ResolveSubject(ctx, actor.Identity, time.Time{})
+	if authErr != nil || !subj.Exists || !subj.EffectiveUse || subj.OwnerID != sp.ownerID {
+		answer("当前权限已失效，拒绝读取或操作任务", true)
+		return store.TelegramUpdateOutcomeRejected, true
+	}
+
+	sp.mu.Lock()
+	curRev := sp.rev
+	act, actOK := sp.actions[tok.Action]
+	sp.mu.Unlock()
+
+	if tok.Revision != curRev {
+		answer("按钮已过期，请操作最新 /status 面板", true)
+		return store.TelegramUpdateOutcomeRejected, true
+	}
+	if !actOK {
+		answer("不支持的面板操作", true)
+		return store.TelegramUpdateOutcomeRejected, true
+	}
+
+	switch act.Kind {
+	case stActRefresh:
+		tasks, _, _, _, err := s.store.ListTasks(ctx, sp.ownerID, m13StatusTasksLimit, false, 0, "")
+		if err != nil {
+			answer("读取任务列表失败", true)
+			return store.TelegramUpdateOutcomeRejected, true
+		}
+		sp.mu.Lock()
+		sp.rev++
+		sp.mu.Unlock()
+		text, markup, rErr := s.renderStatusPanel(sp, tasks)
+		answer("已刷新任务列表", false)
+		if rErr == nil && sp.panelMessageID > 0 {
+			if _, eErr := s.client.EditMessageText(s.outboundCtx, EditMessageTextParams{
+				ChatID:      sp.chatID,
+				MessageID:   sp.panelMessageID,
+				Text:        text,
+				ReplyMarkup: markup,
+			}); eErr == nil {
+				s.stats.messagesEdited.Add(1)
+			}
+		}
+		return store.TelegramUpdateOutcomeCompleted, true
+
+	case stActInspect:
+		snap, err := s.store.GetTaskSnapshot(ctx, sp.ownerID, act.TaskID)
+		if err != nil {
+			answer("未找到该任务", true)
+			return store.TelegramUpdateOutcomeRejected, true
+		}
+		costSum, _ := s.store.GetTaskCostSummary(ctx, sp.ownerID, act.TaskID)
+		answer("正在读取实时任务进度…", false)
+		text := formatTaskTerminalSummary(snap.ID, snap, costSum, nil, false, "", true)
+		if !snap.Status.IsTerminal() {
+			var b strings.Builder
+			processed := snap.Summary.Completed + snap.Summary.Failed
+			fmt.Fprintf(&b, "【任务实时进度】%s\n状态：%s · 已处理 %d/%d · 可用 %d · 失败 %d · 序号 #%d\n",
+				snap.ID, formatTaskStatusCN(snap.Status), processed, snap.Summary.Total, snap.Summary.Usable, snap.Summary.Failed, snap.Seq)
+			ds := s.scheduler.UnitDispatchStates(snap.ID)
+			stateByUnit := make(map[string]scheduler.UnitDispatchState, len(ds))
+			for _, st := range ds {
+				stateByUnit[st.UnitID] = st
+			}
+			for _, u := range snap.Units {
+				done := u.Stats.CompletedSlots + u.Stats.FailedSlots + u.Stats.ConflictSlots
+				total := u.Stats.TotalNodes
+				if total == 0 {
+					total = len(u.Slots)
+				}
+				fmt.Fprintf(&b, "• %s %d/%d %s\n", u.BackendID, done, total, formatUnitPhaseCN(u.Status, stateByUnit[u.ID], ""))
+			}
+			text = strings.TrimSpace(b.String())
+		}
+		_, _, _ = s.sendTextMessageWithRateLimitRetry(s.outboundCtx, actor.Scope, text, nil, false, func(rc context.Context) bool {
+			return s.recheckResultReadAuth(rc, actor.Scope, actor.Identity, sp.ownerID)
+		})
+		return store.TelegramUpdateOutcomeCompleted, true
+
+	case stActCancel:
+		res, err := s.scheduler.CancelTask(ctx, sp.ownerID, act.TaskID)
+		if err != nil {
+			answer("取消任务失败或任务不存在", true)
+			return store.TelegramUpdateOutcomeRejected, true
+		}
+		if res.AlreadyTerminal {
+			answer("任务已处于终态："+formatTaskStatusCN(res.Task.Status), false)
+		} else {
+			s.stats.tasksCancelled.Add(1)
+			answer("取消请求已登记，等待真实终态（不承诺远端确认停止）", false)
+		}
+		return store.TelegramUpdateOutcomeCompleted, true
+
+	case stActViewResult:
+		snap, err := s.store.GetTaskSnapshot(ctx, sp.ownerID, act.TaskID)
+		if err != nil || snap == nil {
+			answer("未找到可查看的任务记录", true)
+			return store.TelegramUpdateOutcomeRejected, true
+		}
+		costSum, _ := s.store.GetTaskCostSummary(ctx, sp.ownerID, act.TaskID)
+		answer("正在加载已持久化结果（不重新执行测速）…", false)
+		viewID, _ := generateRandomToken(6)
+		destHash := s.computeResultDestHash(actor.Scope, 0, "status-view-"+viewID)
+		// Historical /status view has no in-memory indexMap/sort proof -> uses safe SortOrigin + "输入序" (§4.1)!
+		s.deliverTaskTextResults(
+			s.outboundCtx, sp.ownerID, actor.Identity, actor.Scope, 0, destHash,
+			nil, snap, costSum, nil, command.SortOrigin, "", nil, false, "", true,
+		)
+		return store.TelegramUpdateOutcomeCompleted, true
+	}
+
+	return store.TelegramUpdateOutcomeRejected, true
+}

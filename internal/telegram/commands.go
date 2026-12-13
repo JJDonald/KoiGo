@@ -154,6 +154,12 @@ func (s *Service) handleMessage(ctx context.Context, msg *Message) (string, bool
 		return store.TelegramUpdateOutcomeIgnored, true, 0
 	}
 	if msg.Text == "" {
+		if s.isExecutionEnabled() && msg.Document != nil {
+			actor, err := ExtractMessageActor(s.botID, msg)
+			if err == nil && actor.Personal && actor.Identity.IsPrivateDM() {
+				return s.handlePendingTextInput(ctx, actor, msg)
+			}
+		}
 		return store.TelegramUpdateOutcomeIgnored, true, 0
 	}
 
@@ -208,6 +214,17 @@ func (s *Service) handleMessage(ctx context.Context, msg *Message) (string, bool
 		return store.TelegramUpdateOutcomeIgnored, true, 0
 	}
 
+	// M13 private DM /status shortcut for owner task recovery, progress, cancel, and persisted result viewing (§3.3).
+	if s.isExecutionEnabled() && ext.Head.NormName == "status" {
+		if ext.Head.HasTargetWithQuery {
+			_, sendErr, retryAfter := s.sendTextMessageWithRateLimitRetry(ctx, actor.Scope,
+				"不支持将 @Bot 后缀与查询参数（?k=v）组合使用，请去掉 @Bot 后重试。",
+				nil, true, nil)
+			return s.classifySendOutcome(sendErr, store.TelegramUpdateOutcomeRejected, retryAfter)
+		}
+		return s.handleStatusCommand(ctx, actor)
+	}
+
 	// Route all test, custom catalog, text_only, deferred, and unknown commands via M09 Resolver.
 	return s.handleM09Command(ctx, actor, msg, ext)
 }
@@ -254,8 +271,13 @@ func (s *Service) handleHelpCommand(ctx context.Context, actor ExtractedActor) (
 }
 
 func (s *Service) buildHelpText(actor ExtractedActor, subj access.ResolvedTelegramSubject, authErr error) string {
+	execMode := s.isExecutionEnabled()
 	var b strings.Builder
-	b.WriteString("KoiGo Telegram 机器人帮助（M12）\n\n")
+	if execMode {
+		b.WriteString("KoiGo Telegram 机器人帮助（M13 文字闭环）\n\n")
+	} else {
+		b.WriteString("KoiGo Telegram 机器人帮助（M12）\n\n")
+	}
 
 	if authErr != nil {
 		b.WriteString("当前状态：授权校验服务暂不可用（已按默认拒绝处理）。\n")
@@ -294,16 +316,29 @@ func (s *Service) buildHelpText(actor ExtractedActor, subj access.ResolvedTelegr
 		policyLabel = "执行策略未配置（暂不可发起测速）"
 	}
 	fmt.Fprintf(&b, "当前状态：%s · %s\n", roleLabel, policyLabel)
-	b.WriteString("当前阶段：M12 基础命令与 M09 候选预览（暂未提交实际测速任务，不读取外部订阅）\n")
+	if execMode {
+		b.WriteString("当前阶段：M13 受控读取、费用确认、任务调度与脱敏文字结果闭环（暂不生成 PNG 图片，绘图属 M14）\n")
+	} else {
+		b.WriteString("当前阶段：M12 基础命令与 M09 候选预览（暂未提交实际测速任务，不读取外部订阅）\n")
+	}
 
 	b.WriteString("\n基础指令：\n")
 	b.WriteString("• /help - 查看动态帮助\n")
 	b.WriteString("• /id - 私聊查询本人 ID（群聊仅显示群组 ID，不公开个人 UID）\n")
+	if execMode {
+		b.WriteString("• /status - 私聊查看本人近期任务进度、取消或重看已持久化文字结果\n")
+	}
 	b.WriteString("• /version / /about - 查看版本、协议与开源许可摘要\n")
 
-	b.WriteString("\n测速预览指令（M09 候选预览 · 暂未提交）：\n")
-	b.WriteString("• /test - 交互式测试预览\n")
-	b.WriteString("• /speed - 延迟与下载矩阵候选预览\n")
+	if execMode {
+		b.WriteString("\n测速指令（需本人确认费用后提交）：\n")
+		b.WriteString("• /test - 交互式补全来源/后端/检测项/排序并执行测速\n")
+		b.WriteString("• /speed - 延迟与下载测速（支持查询参数与回复 YAML 文档）\n")
+	} else {
+		b.WriteString("\n测速预览指令（M09 候选预览 · 暂未提交）：\n")
+		b.WriteString("• /test - 交互式测试预览\n")
+		b.WriteString("• /speed - 延迟与下载矩阵候选预览\n")
+	}
 	if !s.catalog.TopoAnalyzeMismatch && !s.catalog.TopoExplicitDisabled && !s.catalog.AnalyzeExplicitDisabled {
 		b.WriteString("• /topo / /analyze - 拓扑候选预览（仅预览，执行属 M17）\n")
 	}
@@ -356,8 +391,13 @@ func (s *Service) buildHelpText(actor ExtractedActor, subj access.ResolvedTelegr
 	fmt.Fprintf(&b, "\n可运行语法示例：%s\n", exampleCmd)
 
 	b.WriteString("\n能力边界说明：\n")
-	b.WriteString("• 当前已开放：基础查询、M09 指令解析与候选预览、严格仅本人交互面板（翻页/选择/返回/确认预览/取消）。\n")
-	b.WriteString("• 暂未开放：实际订阅读取与提交（M13）、基础结果图（M14）、脚本/解锁/AI/完整拓扑（M15–M18）、规则增删与 /re / /invite / /uspeed。\n")
+	if execMode {
+		b.WriteString("• 当前已开放：基础查询、缺项补齐、受控读取与费用确认、共享调度与进度取消、脱敏文字结果回传及私聊 /status 任务找回。\n")
+		b.WriteString("• 暂未开放：基础结果图 PNG 绘制与图片发送（M14）、脚本/解锁/AI/完整拓扑（M15–M18）、规则增删与 /re / /invite / /uspeed。\n")
+	} else {
+		b.WriteString("• 当前已开放：基础查询、M09 指令解析与候选预览、严格仅本人交互面板（翻页/选择/返回/确认预览/取消）。\n")
+		b.WriteString("• 暂未开放：实际订阅读取与提交（M13）、基础结果图（M14）、脚本/解锁/AI/完整拓扑（M15–M18）、规则增删与 /re / /invite / /uspeed。\n")
+	}
 	if actor.Scope.IsGroup() {
 		if s.cfg.IsGroupAllowed(actor.Scope.ChatID) {
 			b.WriteString("• 群聊范围：当前测试群仅允许脱敏公共预览，不接收私人规则、回复文档或订阅链接，请私聊发起敏感测试。\n")
@@ -414,7 +454,11 @@ func (s *Service) handleVersionAboutCommand(ctx context.Context, actor Extracted
 	if normName == "version" {
 		fmt.Fprintf(&b, "KoiGo 版本：%s\n", KoiGoBotAppVersion)
 		b.WriteString("协议支持：Miaospeed API v1 / v2（正向 WebSocket；API v3 / 上行测速未开放）\n")
-		b.WriteString("当前阶段：M12 Telegram Bot 基础接入、候选预览与严格会话控制")
+		if s.isExecutionEnabled() {
+			b.WriteString("当前阶段：M13 Telegram Bot 缺项补全、受控执行与文字结果闭环（图片绘图属 M14）")
+		} else {
+			b.WriteString("当前阶段：M12 Telegram Bot 基础接入、候选预览与严格会话控制")
+		}
 	} else {
 		fmt.Fprintf(&b, "关于 KoiGo（%s）\n", KoiGoBotAppVersion)
 		b.WriteString("KoiGo 是基于安全最小权限与受控执行设计的多后端测速控制服务。\n")
@@ -448,10 +492,10 @@ func (s *Service) handleM09Command(ctx context.Context, actor ExtractedActor, ms
 	// If `@ownbot?query` was supplied, pass verbatim to M09 Resolver so it rejects cleanly at Step 0
 	// without mis-splitting and without touching M07/private rules.
 	if ext.Head.HasTargetWithQuery {
-		return s.resolveAndRespondM09(ctx, actor, msg.Text, command.ReplyContext{})
+		return s.resolveAndRespondM09(ctx, actor, msg.Text, command.ReplyContext{}, nil)
 	}
 
-	replyCtx := ExtractReplyContext(msg)
+	replyCtx, replyDocs := ExtractReplyContextWithDocs(msg)
 
 	// Group privacy & allowlist enforcement (§2.3):
 	// Group tests default OFF. Even in allowlisted test groups, require live personal M07 authorization
@@ -459,7 +503,7 @@ func (s *Service) handleM09Command(ctx context.Context, actor ExtractedActor, ms
 	if actor.Scope.IsGroup() {
 		if s.isEnabledUnboundTextOnlyCommand(ext.Head.NormName) {
 			// Safe static text_only command does not read M07 or private rules; route via M09 TextReplyContent.
-			return s.resolveAndRespondM09(ctx, actor, msg.Text, command.ReplyContext{})
+			return s.resolveAndRespondM09(ctx, actor, msg.Text, command.ReplyContext{}, nil)
 		}
 
 		if !s.cfg.IsGroupAllowed(actor.Scope.ChatID) {
@@ -501,7 +545,7 @@ func (s *Service) handleM09Command(ctx context.Context, actor ExtractedActor, ms
 		}
 	}
 
-	return s.resolveAndRespondM09(ctx, actor, msg.Text, replyCtx)
+	return s.resolveAndRespondM09(ctx, actor, msg.Text, replyCtx, replyDocs)
 }
 
 func (s *Service) resolveAndRespondM09(
@@ -509,6 +553,7 @@ func (s *Service) resolveAndRespondM09(
 	actor ExtractedActor,
 	rawText string,
 	replyCtx command.ReplyContext,
+	replyDocs map[string]Document,
 ) (string, bool, time.Duration) {
 	// ALWAYS pass zero time.Time{} so M07/SQLite evaluates live UTC time inside transactions.
 	plan := s.resolver.Resolve(ctx, command.ResolveInput{
@@ -555,7 +600,15 @@ func (s *Service) resolveAndRespondM09(
 	case command.StatusNeedsSelection, command.StatusCandidateReady:
 		preview := plan.Preview()
 		plan.ClearSensitive()
-		_, dedupOutcome, err := s.createPreviewSession(ctx, actor, preview)
+		var (
+			dedupOutcome string
+			err          error
+		)
+		if s.isExecutionEnabled() {
+			_, dedupOutcome, err = s.createM13Session(ctx, actor, rawText, replyCtx, replyDocs, preview)
+		} else {
+			_, dedupOutcome, err = s.createPreviewSession(ctx, actor, preview)
+		}
 		if err == nil {
 			if dedupOutcome != "" {
 				return dedupOutcome, true, 0
@@ -570,11 +623,11 @@ func (s *Service) resolveAndRespondM09(
 		}
 		var psErr *panelSendError
 		if errors.As(err, &psErr) && psErr != nil {
-			s.logf("create preview session failed: %s", s.redactErr(psErr.err))
+			s.logf("create session failed: %s", s.redactErr(psErr.err))
 			return s.classifySendOutcome(psErr.err, store.TelegramUpdateOutcomeCompleted, psErr.retryAfter)
 		}
 		// Storage or local failure before send: do not advance cursor prematurely.
-		s.logf("create preview session failed: %s", s.redactErr(err))
+		s.logf("create session failed: %s", s.redactErr(err))
 		return "", false, 0
 
 	default:

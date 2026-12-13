@@ -396,31 +396,52 @@ func ExtractCallbackActor(botID int64, cq *CallbackQuery) (ExtractedActor, error
 // msg.ReplyToMessage strictly in memory. It NEVER calls getFile, NEVER opens
 // host paths from filenames, and NEVER fetches URLs.
 func ExtractReplyContext(msg *Message) command.ReplyContext {
+	rc, _ := ExtractReplyContextWithDocs(msg)
+	return rc
+}
+
+// ExtractReplyContextWithDocs extracts metadata-only M09 ReplyContext candidates alongside
+// an in-memory map from opaque candidate ID ("att#<n>") to Telegram Document metadata
+// (containing file_id/file_size/mime_type strictly in memory for M13 controlled getFile).
+// Cross-chat and cross-topic reply references are rejected defensively.
+func ExtractReplyContextWithDocs(msg *Message) (command.ReplyContext, map[string]Document) {
 	if msg == nil || msg.ReplyToMessage == nil {
-		return command.ReplyContext{}
+		return command.ReplyContext{}, nil
 	}
 	reply := msg.ReplyToMessage
 	if !reply.IsAccessible() {
-		return command.ReplyContext{}
+		return command.ReplyContext{}, nil
 	}
 	// Reject cross-chat reply references defensively.
 	if reply.Chat.ID != 0 && msg.Chat.ID != 0 && reply.Chat.ID != msg.Chat.ID {
-		return command.ReplyContext{}
+		return command.ReplyContext{}, nil
+	}
+	// Reject cross-topic reply references defensively when both messages carry topic thread IDs.
+	if msg.MessageThreadID > 0 && reply.MessageThreadID > 0 && reply.MessageThreadID != msg.MessageThreadID {
+		return command.ReplyContext{}, nil
 	}
 
-	var candidates []command.ReplyAttachment
+	var (
+		candidates []command.ReplyAttachment
+		docs       map[string]Document
+	)
 	nextID := func() string {
 		return fmt.Sprintf("att#%d", len(candidates))
 	}
 
 	if reply.Document != nil && strings.TrimSpace(reply.Document.FileID) != "" {
+		attID := nextID()
 		candidates = append(candidates, command.ReplyAttachment{
-			ID:         nextID(),
+			ID:         attID,
 			Kind:       "document",
 			Filename:   reply.Document.FileName, // in-memory metadata ONLY; never treated as a host path
 			SizeBytes:  reply.Document.FileSize,
 			HasContent: true,
 		})
+		if docs == nil {
+			docs = make(map[string]Document)
+		}
+		docs[attID] = *reply.Document
 	}
 
 	// Collect unique URLs from reply text and caption strictly via UTF-16 entity/token inspection.
@@ -471,14 +492,14 @@ func ExtractReplyContext(msg *Message) command.ReplyContext {
 	}
 
 	if len(candidates) == 0 {
-		return command.ReplyContext{}
+		return command.ReplyContext{}, nil
 	}
 
 	return command.ReplyContext{
 		Present:     true,
 		UseAsSource: false,
 		Candidates:  candidates,
-	}
+	}, docs
 }
 
 func parseChatType(raw string) (access.TelegramChatType, bool) {

@@ -169,6 +169,21 @@ func NewAdmitter(
 	}, nil
 }
 
+// LookupCommittedByKey looks up an already-committed owner-scoped task strictly by logical
+// idempotency key using the Admitter's exact HMAC domain for commit-unknown reconciliation (§3.2).
+func (a *Admitter) LookupCommittedByKey(ctx context.Context, ownerID, idemKey string) (store.TaskBrief, bool, error) {
+	if a == nil || a.store == nil || len(a.idemSecret) < 16 {
+		return store.TaskBrief{}, false, nil
+	}
+	ownerID = strings.TrimSpace(ownerID)
+	idemKey = strings.TrimSpace(idemKey)
+	if ownerID == "" || idemKey == "" {
+		return store.TaskBrief{}, false, nil
+	}
+	idemHash := store.HMACHash(a.idemSecret, "v033-m11-idem", ownerID, idemKey)
+	return a.store.FindTaskByIdemHash(ctx, ownerID, idemHash)
+}
+
 // Prepare executes M10 Prepare with this Admitter's live Scheduler BackendRegistry, AdmitPolicy,
 // SQLite Store, and HMAC secret automatically wired in so:
 //   - Already-committed idempotent requests replay BEFORE external network I/O (R03), and

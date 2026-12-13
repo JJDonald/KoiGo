@@ -10,11 +10,14 @@ import (
 )
 
 const (
-	// Sanitized Telegram session receipt states (M12).
+	// Sanitized Telegram session receipt states (M12/M13).
 	TelegramSessionStateSelecting          = "selecting"
+	TelegramSessionStatePreparing          = "preparing"
 	TelegramSessionStateAwaitingConfirm    = "awaiting_confirm"
 	TelegramSessionStateConfirming         = "confirming"
 	TelegramSessionStateConfirmedPreview   = "confirmed_preview"
+	TelegramSessionStateTaskActive         = "task_active"
+	TelegramSessionStateTaskTerminal       = "task_terminal"
 	TelegramSessionStateCancelled          = "cancelled"
 	TelegramSessionStateExpired            = "expired"
 	TelegramSessionStateSuperseded         = "superseded"
@@ -80,7 +83,7 @@ type TelegramCallbackReceipt struct {
 }
 
 // TelegramSessionReceipt records minimal sanitized interactive session state, revision,
-// opaque logical key hash, and independent delivery status for restart-safe verification.
+// opaque logical key hash, optional committed task_id, and independent delivery status for restart-safe verification.
 type TelegramSessionReceipt struct {
 	BotKeyHash     string
 	SessionID      string
@@ -89,6 +92,7 @@ type TelegramSessionReceipt struct {
 	Revision       int64
 	State          string
 	LogicalKeyHash string
+	TaskID         string
 	DeliveryStatus string
 	ExpiresAt      time.Time
 	CreatedAt      time.Time
@@ -108,9 +112,28 @@ type TelegramOriginReceipt struct {
 	SessionID      string
 	State          string
 	LogicalKeyHash string
+	TaskID         string
 	DeliveryStatus string
 	RetryNotBefore time.Time
 	ExpiresAt      time.Time
+	CreatedAt      time.Time
+	UpdatedAt      time.Time
+}
+
+// TelegramResultDelivery records independent, deduplicated Telegram result delivery state
+// keyed by (bot_key_hash, task_id, dest_hash, backend_id, page_index, render_version) (§3.4).
+// It stores ZERO raw Telegram UIDs, chat IDs, message IDs, URLs, node names, or payloads.
+type TelegramResultDelivery struct {
+	BotKeyHash     string
+	TaskID         string
+	DestHash       string
+	BackendID      string // "" for task-level summary; authorized backend alias for per-backend pages
+	PageIndex      int    // 0 for summary; >= 1 for paginated backend text/media pages
+	RenderVersion  string
+	OwnerID        string
+	DeliveryStatus string
+	LastSeq        int64
+	RetryNotBefore time.Time
 	CreatedAt      time.Time
 	UpdatedAt      time.Time
 }
@@ -132,6 +155,7 @@ func IsTerminalTelegramUpdateOutcome(outcome string) bool {
 func isActiveTelegramSessionState(state string) bool {
 	switch state {
 	case TelegramSessionStateSelecting,
+		TelegramSessionStatePreparing,
 		TelegramSessionStateAwaitingConfirm,
 		TelegramSessionStateConfirming:
 		return true
@@ -158,9 +182,12 @@ func isReclaimableLegacySession(sess TelegramSessionReceipt) bool {
 func isValidTelegramSessionState(state string) bool {
 	switch state {
 	case TelegramSessionStateSelecting,
+		TelegramSessionStatePreparing,
 		TelegramSessionStateAwaitingConfirm,
 		TelegramSessionStateConfirming,
 		TelegramSessionStateConfirmedPreview,
+		TelegramSessionStateTaskActive,
+		TelegramSessionStateTaskTerminal,
 		TelegramSessionStateCancelled,
 		TelegramSessionStateExpired,
 		TelegramSessionStateSuperseded,
@@ -805,6 +832,9 @@ func (s *Store) UpsertTelegramSessionReceipt(ctx context.Context, rec TelegramSe
 	if rec.LogicalKeyHash != "" && !isSafeSanitizedToken(rec.LogicalKeyHash, maxTelegramTokenLen) {
 		return fmt.Errorf("%w: logical_key_hash is invalid", ErrInvalidTelegramReceipt)
 	}
+	if rec.TaskID != "" && !isSafeSanitizedToken(rec.TaskID, maxTelegramTokenLen) {
+		return fmt.Errorf("%w: task_id is invalid", ErrInvalidTelegramReceipt)
+	}
 	deliveryStatus := rec.DeliveryStatus
 	if deliveryStatus == "" {
 		deliveryStatus = TelegramDeliveryPending
@@ -839,19 +869,20 @@ func (s *Store) UpsertTelegramSessionReceipt(ctx context.Context, rec TelegramSe
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO telegram_session_receipts(
 		     bot_key_hash, session_id, owner_id, scope_hash, revision, state,
-		     logical_key_hash, delivery_status, expires_at, created_at, updated_at
-		 ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		     logical_key_hash, task_id, delivery_status, expires_at, created_at, updated_at
+		 ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(bot_key_hash, session_id) DO UPDATE SET
 		     owner_id = excluded.owner_id,
 		     scope_hash = excluded.scope_hash,
 		     revision = excluded.revision,
 		     state = excluded.state,
 		     logical_key_hash = excluded.logical_key_hash,
+		     task_id = CASE WHEN excluded.task_id != '' THEN excluded.task_id ELSE telegram_session_receipts.task_id END,
 		     delivery_status = excluded.delivery_status,
 		     expires_at = excluded.expires_at,
 		     updated_at = excluded.updated_at`,
 		rec.BotKeyHash, rec.SessionID, rec.OwnerID, rec.ScopeHash, rec.Revision, rec.State,
-		rec.LogicalKeyHash, deliveryStatus, expiresAtMs, createdAtMs, updatedAtMs,
+		rec.LogicalKeyHash, rec.TaskID, deliveryStatus, expiresAtMs, createdAtMs, updatedAtMs,
 	); err != nil {
 		return wrapTxErr(ctx, "upsert_telegram_session_receipt", err)
 	}
@@ -864,12 +895,13 @@ func (s *Store) UpsertTelegramSessionReceipt(ctx context.Context, rec TelegramSe
 		`UPDATE telegram_origin_receipts
 		 SET state = ?,
 		     logical_key_hash = ?,
+		     task_id = CASE WHEN ? != '' THEN ? ELSE task_id END,
 		     delivery_status = ?,
 		     retry_not_before = CASE WHEN ? = 1 THEN retry_not_before ELSE 0 END,
 		     expires_at = ?,
 		     updated_at = ?
 		 WHERE bot_key_hash = ? AND session_id = ?`,
-		rec.State, rec.LogicalKeyHash, deliveryStatus, keepRetryNotBefore, expiresAtMs, updatedAtMs,
+		rec.State, rec.LogicalKeyHash, rec.TaskID, rec.TaskID, deliveryStatus, keepRetryNotBefore, expiresAtMs, updatedAtMs,
 		rec.BotKeyHash, rec.SessionID,
 	); err != nil {
 		return wrapTxErr(ctx, "upsert_telegram_session_receipt", err)
@@ -886,13 +918,13 @@ func scanSessionReceipt(q rowQuerier, ctx context.Context, botKeyHash, sessionID
 	var expiresAtMs, createdAtMs, updatedAtMs int64
 	err := q.QueryRowContext(ctx,
 		`SELECT bot_key_hash, session_id, owner_id, scope_hash, revision, state,
-		        logical_key_hash, delivery_status, expires_at, created_at, updated_at
+		        logical_key_hash, task_id, delivery_status, expires_at, created_at, updated_at
 		 FROM telegram_session_receipts
 		 WHERE bot_key_hash = ? AND session_id = ?`,
 		botKeyHash, sessionID,
 	).Scan(
 		&rec.BotKeyHash, &rec.SessionID, &rec.OwnerID, &rec.ScopeHash,
-		&rec.Revision, &rec.State, &rec.LogicalKeyHash, &rec.DeliveryStatus,
+		&rec.Revision, &rec.State, &rec.LogicalKeyHash, &rec.TaskID, &rec.DeliveryStatus,
 		&expiresAtMs, &createdAtMs, &updatedAtMs,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -966,6 +998,9 @@ func (s *Store) CompareAndSwapTelegramSessionReceipt(
 	if next.LogicalKeyHash != "" && !isSafeSanitizedToken(next.LogicalKeyHash, maxTelegramTokenLen) {
 		return false, TelegramSessionReceipt{}, fmt.Errorf("%w: logical_key_hash is invalid", ErrInvalidTelegramReceipt)
 	}
+	if next.TaskID != "" && !isSafeSanitizedToken(next.TaskID, maxTelegramTokenLen) {
+		return false, TelegramSessionReceipt{}, fmt.Errorf("%w: task_id is invalid", ErrInvalidTelegramReceipt)
+	}
 	if next.DeliveryStatus != "" && !isValidTelegramDeliveryStatus(next.DeliveryStatus) {
 		return false, TelegramSessionReceipt{}, fmt.Errorf("%w: unsupported delivery_status", ErrInvalidTelegramReceipt)
 	}
@@ -1006,6 +1041,13 @@ func (s *Store) CompareAndSwapTelegramSessionReceipt(
 	if next.LogicalKeyHash != "" {
 		logicalKeyHash = next.LogicalKeyHash
 	}
+	taskID := existing.TaskID
+	if next.TaskID != "" {
+		if existing.TaskID != "" && next.TaskID != existing.TaskID {
+			return false, existing, fmt.Errorf("%w: cannot reassign session task_id", ErrInvalidTelegramReceipt)
+		}
+		taskID = next.TaskID
+	}
 	deliveryStatus := existing.DeliveryStatus
 	if next.DeliveryStatus != "" {
 		deliveryStatus = next.DeliveryStatus
@@ -1018,9 +1060,9 @@ func (s *Store) CompareAndSwapTelegramSessionReceipt(
 
 	res, err := tx.ExecContext(ctx,
 		`UPDATE telegram_session_receipts
-		 SET revision = ?, state = ?, logical_key_hash = ?, delivery_status = ?, expires_at = ?, updated_at = ?
+		 SET revision = ?, state = ?, logical_key_hash = ?, task_id = ?, delivery_status = ?, expires_at = ?, updated_at = ?
 		 WHERE bot_key_hash = ? AND session_id = ? AND revision = ?`,
-		nextRev, next.State, logicalKeyHash, deliveryStatus, expiresAtMs, updatedAtMs,
+		nextRev, next.State, logicalKeyHash, taskID, deliveryStatus, expiresAtMs, updatedAtMs,
 		botKeyHash, sessionID, expectedRev,
 	)
 	if err != nil {
@@ -1040,9 +1082,9 @@ func (s *Store) CompareAndSwapTelegramSessionReceipt(
 
 	if _, err := tx.ExecContext(ctx,
 		`UPDATE telegram_origin_receipts
-		 SET state = ?, logical_key_hash = ?, delivery_status = ?, retry_not_before = 0, expires_at = ?, updated_at = ?
+		 SET state = ?, logical_key_hash = ?, task_id = ?, delivery_status = ?, retry_not_before = 0, expires_at = ?, updated_at = ?
 		 WHERE bot_key_hash = ? AND session_id = ?`,
-		next.State, logicalKeyHash, deliveryStatus, expiresAtMs, updatedAtMs,
+		next.State, logicalKeyHash, taskID, deliveryStatus, expiresAtMs, updatedAtMs,
 		botKeyHash, sessionID,
 	); err != nil {
 		return false, TelegramSessionReceipt{}, wrapTxErr(ctx, "cas_telegram_session_receipt", err)
@@ -1073,6 +1115,7 @@ func (s *Store) CompareAndSwapTelegramSessionReceipt(
 		Revision:       nextRev,
 		State:          next.State,
 		LogicalKeyHash: logicalKeyHash,
+		TaskID:         taskID,
 		DeliveryStatus: deliveryStatus,
 		ExpiresAt:      unixMilliToTime(expiresAtMs),
 		CreatedAt:      existing.CreatedAt,
@@ -1151,13 +1194,14 @@ func (s *Store) RecordTelegramOriginPreDeliveryFailure(
 		 WHERE bot_key_hash = ?
 		   AND session_id = ?
 		   AND revision = 1
-		   AND state IN (?, ?, ?)
+		   AND state IN (?, ?, ?, ?)
 		   AND delivery_status IN (?, ?, ?)`,
 		TelegramDeliveryFailed,
 		updatedAtMs,
 		botKeyHash,
 		sessionID,
 		TelegramSessionStateSelecting,
+		TelegramSessionStatePreparing,
 		TelegramSessionStateAwaitingConfirm,
 		TelegramSessionStateConfirming,
 		TelegramDeliveryPending,
@@ -1178,7 +1222,7 @@ func (s *Store) RecordTelegramOriginPreDeliveryFailure(
 		 WHERE bot_key_hash = ?
 		   AND origin_key_hash = ?
 		   AND session_id = ?
-		   AND state IN (?, ?, ?)
+		   AND state IN (?, ?, ?, ?)
 		   AND delivery_status IN (?, ?, ?)`,
 		TelegramDeliveryFailed,
 		TelegramDeliveryRateLimited,
@@ -1190,6 +1234,7 @@ func (s *Store) RecordTelegramOriginPreDeliveryFailure(
 		originKeyHash,
 		sessionID,
 		TelegramSessionStateSelecting,
+		TelegramSessionStatePreparing,
 		TelegramSessionStateAwaitingConfirm,
 		TelegramSessionStateConfirming,
 		TelegramDeliveryPending,
@@ -1280,13 +1325,14 @@ func (s *Store) RecordTelegramOriginRateLimited(
 		 WHERE bot_key_hash = ?
 		   AND session_id = ?
 		   AND revision = 1
-		   AND state IN (?, ?, ?)
+		   AND state IN (?, ?, ?, ?)
 		   AND delivery_status IN (?, ?, ?)`,
 		TelegramDeliveryRateLimited,
 		updatedAtMs,
 		botKeyHash,
 		sessionID,
 		TelegramSessionStateSelecting,
+		TelegramSessionStatePreparing,
 		TelegramSessionStateAwaitingConfirm,
 		TelegramSessionStateConfirming,
 		TelegramDeliveryPending,
@@ -1302,7 +1348,7 @@ func (s *Store) RecordTelegramOriginRateLimited(
 		 WHERE bot_key_hash = ?
 		   AND origin_key_hash = ?
 		   AND session_id = ?
-		   AND state IN (?, ?, ?)
+		   AND state IN (?, ?, ?, ?)
 		   AND delivery_status IN (?, ?, ?)`,
 		TelegramDeliveryRateLimited,
 		effectiveRetryMs,
@@ -1311,6 +1357,7 @@ func (s *Store) RecordTelegramOriginRateLimited(
 		originKeyHash,
 		sessionID,
 		TelegramSessionStateSelecting,
+		TelegramSessionStatePreparing,
 		TelegramSessionStateAwaitingConfirm,
 		TelegramSessionStateConfirming,
 		TelegramDeliveryPending,
@@ -1391,13 +1438,14 @@ func (s *Store) TransitionTelegramOriginToInFlight(
 		 WHERE bot_key_hash = ?
 		   AND session_id = ?
 		   AND revision = 1
-		   AND state IN (?, ?, ?)
+		   AND state IN (?, ?, ?, ?)
 		   AND delivery_status IN (?, ?, ?)`,
 		TelegramDeliveryPending,
 		updatedAtMs,
 		botKeyHash,
 		sessionID,
 		TelegramSessionStateSelecting,
+		TelegramSessionStatePreparing,
 		TelegramSessionStateAwaitingConfirm,
 		TelegramSessionStateConfirming,
 		TelegramDeliveryRateLimited,
@@ -1418,7 +1466,7 @@ func (s *Store) TransitionTelegramOriginToInFlight(
 		 WHERE bot_key_hash = ?
 		   AND origin_key_hash = ?
 		   AND session_id = ?
-		   AND state IN (?, ?, ?)
+		   AND state IN (?, ?, ?, ?)
 		   AND delivery_status IN (?, ?, ?)`,
 		TelegramDeliveryPending,
 		updatedAtMs,
@@ -1426,6 +1474,7 @@ func (s *Store) TransitionTelegramOriginToInFlight(
 		originKeyHash,
 		sessionID,
 		TelegramSessionStateSelecting,
+		TelegramSessionStatePreparing,
 		TelegramSessionStateAwaitingConfirm,
 		TelegramSessionStateConfirming,
 		TelegramDeliveryRateLimited,
@@ -1513,18 +1562,20 @@ func (s *Store) InvalidateActiveTelegramSessionsOnStartup(ctx context.Context, b
 		   ON s.bot_key_hash = o.bot_key_hash
 		  AND s.session_id = o.session_id
 		 WHERE o.bot_key_hash = ?
-		   AND o.state IN (?, ?, ?)
+		   AND o.state IN (?, ?, ?, ?)
 		   AND o.delivery_status = ?
 		   AND o.retry_not_before > 0
 		   AND s.revision = 1
-		   AND s.state IN (?, ?, ?)
+		   AND s.state IN (?, ?, ?, ?)
 		   AND s.delivery_status = ?`,
 		botKeyHash,
 		TelegramSessionStateSelecting,
+		TelegramSessionStatePreparing,
 		TelegramSessionStateAwaitingConfirm,
 		TelegramSessionStateConfirming,
 		TelegramDeliveryRateLimited,
 		TelegramSessionStateSelecting,
+		TelegramSessionStatePreparing,
 		TelegramSessionStateAwaitingConfirm,
 		TelegramSessionStateConfirming,
 		TelegramDeliveryRateLimited,
@@ -1555,7 +1606,7 @@ func (s *Store) InvalidateActiveTelegramSessionsOnStartup(ctx context.Context, b
 			 WHERE bot_key_hash = ?
 			   AND origin_key_hash = ?
 			   AND session_id = ?
-			   AND state IN (?, ?, ?)
+			   AND state IN (?, ?, ?, ?)
 			   AND delivery_status = ?
 			   AND retry_not_before > 0`,
 			TelegramDeliveryFailed,
@@ -1564,6 +1615,7 @@ func (s *Store) InvalidateActiveTelegramSessionsOnStartup(ctx context.Context, b
 			p.originKeyHash,
 			p.sessionID,
 			TelegramSessionStateSelecting,
+			TelegramSessionStatePreparing,
 			TelegramSessionStateAwaitingConfirm,
 			TelegramSessionStateConfirming,
 			TelegramDeliveryRateLimited,
@@ -1576,13 +1628,14 @@ func (s *Store) InvalidateActiveTelegramSessionsOnStartup(ctx context.Context, b
 			 WHERE bot_key_hash = ?
 			   AND session_id = ?
 			   AND revision = 1
-			   AND state IN (?, ?, ?)
+			   AND state IN (?, ?, ?, ?)
 			   AND delivery_status = ?`,
 			TelegramDeliveryFailed,
 			nowMs,
 			botKeyHash,
 			p.sessionID,
 			TelegramSessionStateSelecting,
+			TelegramSessionStatePreparing,
 			TelegramSessionStateAwaitingConfirm,
 			TelegramSessionStateConfirming,
 			TelegramDeliveryRateLimited,
@@ -1592,17 +1645,19 @@ func (s *Store) InvalidateActiveTelegramSessionsOnStartup(ctx context.Context, b
 	}
 
 	// Steps B & C: Preserve rev-1 active failed rows (including newly converted rate_limited
-	// rows) and mark all other active sessions/origins as restart_invalidated.
+	// rows) and mark all other active drafts as restart_invalidated.
+	// Committed task_active and task_terminal sessions are NEVER invalidated on startup.
 	res, err := tx.ExecContext(ctx,
 		`UPDATE telegram_session_receipts
 		 SET state = ?, revision = revision + 1, updated_at = ?
 		 WHERE bot_key_hash = ?
-		   AND state IN (?, ?, ?)
+		   AND state IN (?, ?, ?, ?)
 		   AND NOT (revision = 1 AND delivery_status = ?)`,
 		TelegramSessionStateRestartInvalidated,
 		nowMs,
 		botKeyHash,
 		TelegramSessionStateSelecting,
+		TelegramSessionStatePreparing,
 		TelegramSessionStateAwaitingConfirm,
 		TelegramSessionStateConfirming,
 		TelegramDeliveryFailed,
@@ -1619,7 +1674,7 @@ func (s *Store) InvalidateActiveTelegramSessionsOnStartup(ctx context.Context, b
 		`UPDATE telegram_origin_receipts
 		 SET state = ?, retry_not_before = 0, updated_at = ?
 		 WHERE bot_key_hash = ?
-		   AND state IN (?, ?, ?)
+		   AND state IN (?, ?, ?, ?)
 		   AND NOT (
 		       delivery_status = ?
 		       AND EXISTS (
@@ -1629,18 +1684,20 @@ func (s *Store) InvalidateActiveTelegramSessionsOnStartup(ctx context.Context, b
 		             AND s.session_id = telegram_origin_receipts.session_id
 		             AND s.revision = 1
 		             AND s.delivery_status = ?
-		             AND s.state IN (?, ?, ?)
+		             AND s.state IN (?, ?, ?, ?)
 		       )
 		   )`,
 		TelegramSessionStateRestartInvalidated,
 		nowMs,
 		botKeyHash,
 		TelegramSessionStateSelecting,
+		TelegramSessionStatePreparing,
 		TelegramSessionStateAwaitingConfirm,
 		TelegramSessionStateConfirming,
 		TelegramDeliveryFailed,
 		TelegramDeliveryFailed,
 		TelegramSessionStateSelecting,
+		TelegramSessionStatePreparing,
 		TelegramSessionStateAwaitingConfirm,
 		TelegramSessionStateConfirming,
 	); err != nil {
@@ -1658,13 +1715,13 @@ func scanOriginReceipt(q rowQuerier, ctx context.Context, botKeyHash, originKeyH
 	var retryNotBeforeMs, expiresAtMs, createdAtMs, updatedAtMs int64
 	err := q.QueryRowContext(ctx,
 		`SELECT bot_key_hash, origin_key_hash, owner_id, scope_hash, session_id, state,
-		        logical_key_hash, delivery_status, retry_not_before, expires_at, created_at, updated_at
+		        logical_key_hash, task_id, delivery_status, retry_not_before, expires_at, created_at, updated_at
 		 FROM telegram_origin_receipts
 		 WHERE bot_key_hash = ? AND origin_key_hash = ?`,
 		botKeyHash, originKeyHash,
 	).Scan(
 		&rec.BotKeyHash, &rec.OriginKeyHash, &rec.OwnerID, &rec.ScopeHash,
-		&rec.SessionID, &rec.State, &rec.LogicalKeyHash, &rec.DeliveryStatus,
+		&rec.SessionID, &rec.State, &rec.LogicalKeyHash, &rec.TaskID, &rec.DeliveryStatus,
 		&retryNotBeforeMs, &expiresAtMs, &createdAtMs, &updatedAtMs,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -1727,7 +1784,7 @@ func findLegacyOrphanSessionReceipt(
 	}
 
 	placeholders := make([]string, len(scopeHashes))
-	args := make([]any, 0, 2+len(scopeHashes)+17)
+	args := make([]any, 0, 2+len(scopeHashes)+21)
 	args = append(args, botKeyHash, ownerID)
 	for i, sc := range scopeHashes {
 		placeholders[i] = "?"
@@ -1735,12 +1792,15 @@ func findLegacyOrphanSessionReceipt(
 	}
 	args = append(args,
 		TelegramSessionStateConfirmedPreview,
+		TelegramSessionStateTaskActive,
+		TelegramSessionStateTaskTerminal,
 		TelegramDeliveryUnknown,
 		TelegramSessionStateRestartInvalidated,
 		TelegramSessionStateExpired,
 		TelegramSessionStateCancelled,
 		TelegramSessionStateSuperseded,
 		TelegramSessionStateSelecting,
+		TelegramSessionStatePreparing,
 		TelegramSessionStateAwaitingConfirm,
 		TelegramSessionStateConfirming,
 		TelegramDeliverySent,
@@ -1748,13 +1808,14 @@ func findLegacyOrphanSessionReceipt(
 		TelegramDeliveryRateLimited,
 		TelegramDeliverySuppressed,
 		TelegramSessionStateSelecting,
+		TelegramSessionStatePreparing,
 		TelegramSessionStateAwaitingConfirm,
 		TelegramSessionStateConfirming,
 		TelegramDeliveryFailed,
 	)
 
 	query := `SELECT s.bot_key_hash, s.session_id, s.owner_id, s.scope_hash, s.revision, s.state,
-	                 s.logical_key_hash, s.delivery_status, s.expires_at, s.created_at, s.updated_at
+	                 s.logical_key_hash, s.task_id, s.delivery_status, s.expires_at, s.created_at, s.updated_at
 	          FROM telegram_session_receipts s
 	          WHERE s.bot_key_hash = ?
 	            AND s.owner_id = ?
@@ -1767,11 +1828,11 @@ func findLegacyOrphanSessionReceipt(
 	            )
 	          ORDER BY
 	              CASE
-	                  WHEN s.state = ? THEN 1
+	                  WHEN s.state IN (?, ?, ?) THEN 1
 	                  WHEN s.delivery_status = ? THEN 2
 	                  WHEN s.state IN (?, ?, ?, ?) THEN 3
-	                  WHEN s.state IN (?, ?, ?) AND s.delivery_status IN (?, ?, ?, ?) THEN 4
-	                  WHEN s.revision = 1 AND s.state IN (?, ?, ?) AND s.delivery_status = ? THEN 6
+	                  WHEN s.state IN (?, ?, ?, ?) AND s.delivery_status IN (?, ?, ?, ?) THEN 4
+	                  WHEN s.revision = 1 AND s.state IN (?, ?, ?, ?) AND s.delivery_status = ? THEN 6
 	                  ELSE 5
 	              END ASC,
 	              s.updated_at DESC,
@@ -1783,7 +1844,7 @@ func findLegacyOrphanSessionReceipt(
 	var expiresAtMs, createdAtMs, updatedAtMs int64
 	err := q.QueryRowContext(ctx, query, args...).Scan(
 		&rec.BotKeyHash, &rec.SessionID, &rec.OwnerID, &rec.ScopeHash,
-		&rec.Revision, &rec.State, &rec.LogicalKeyHash, &rec.DeliveryStatus,
+		&rec.Revision, &rec.State, &rec.LogicalKeyHash, &rec.TaskID, &rec.DeliveryStatus,
 		&expiresAtMs, &createdAtMs, &updatedAtMs,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -1874,6 +1935,9 @@ func (s *Store) TryClaimTelegramOriginReceiptWithLegacyScopes(
 	if origin.LogicalKeyHash != "" && !isSafeSanitizedToken(origin.LogicalKeyHash, maxTelegramTokenLen) {
 		return false, TelegramOriginReceipt{}, fmt.Errorf("%w: origin.logical_key_hash is invalid", ErrInvalidTelegramReceipt)
 	}
+	if origin.TaskID != "" && !isSafeSanitizedToken(origin.TaskID, maxTelegramTokenLen) {
+		return false, TelegramOriginReceipt{}, fmt.Errorf("%w: origin.task_id is invalid", ErrInvalidTelegramReceipt)
+	}
 	originDelivery := origin.DeliveryStatus
 	if originDelivery == "" {
 		originDelivery = TelegramDeliveryPending
@@ -1906,6 +1970,12 @@ func (s *Store) TryClaimTelegramOriginReceiptWithLegacyScopes(
 	}
 	if session.LogicalKeyHash != "" && !isSafeSanitizedToken(session.LogicalKeyHash, maxTelegramTokenLen) {
 		return false, TelegramOriginReceipt{}, fmt.Errorf("%w: session.logical_key_hash is invalid", ErrInvalidTelegramReceipt)
+	}
+	if session.TaskID != "" && !isSafeSanitizedToken(session.TaskID, maxTelegramTokenLen) {
+		return false, TelegramOriginReceipt{}, fmt.Errorf("%w: session.task_id is invalid", ErrInvalidTelegramReceipt)
+	}
+	if origin.TaskID != session.TaskID {
+		return false, TelegramOriginReceipt{}, fmt.Errorf("%w: session.task_id mismatch", ErrInvalidTelegramReceipt)
 	}
 	sessionDelivery := session.DeliveryStatus
 	if sessionDelivery == "" {
@@ -1975,6 +2045,7 @@ func (s *Store) TryClaimTelegramOriginReceiptWithLegacyScopes(
 					SessionID:      legacy.SessionID,
 					State:          legacy.State,
 					LogicalKeyHash: legacy.LogicalKeyHash,
+					TaskID:         legacy.TaskID,
 					DeliveryStatus: legacy.DeliveryStatus,
 					ExpiresAt:      legacy.ExpiresAt,
 					CreatedAt:      legacy.CreatedAt,
@@ -1983,10 +2054,10 @@ func (s *Store) TryClaimTelegramOriginReceiptWithLegacyScopes(
 				if _, err := tx.ExecContext(ctx,
 					`INSERT INTO telegram_origin_receipts(
 					     bot_key_hash, origin_key_hash, owner_id, scope_hash, session_id, state,
-					     logical_key_hash, delivery_status, retry_not_before, expires_at, created_at, updated_at
-					 ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+					     logical_key_hash, task_id, delivery_status, retry_not_before, expires_at, created_at, updated_at
+					 ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 					backfilled.BotKeyHash, backfilled.OriginKeyHash, backfilled.OwnerID, backfilled.ScopeHash,
-					backfilled.SessionID, backfilled.State, backfilled.LogicalKeyHash, backfilled.DeliveryStatus,
+					backfilled.SessionID, backfilled.State, backfilled.LogicalKeyHash, backfilled.TaskID, backfilled.DeliveryStatus,
 					timeToUnixMilliOrZero(backfilled.RetryNotBefore),
 					timeToUnixMilliOrZero(backfilled.ExpiresAt),
 					timeToUnixMilliOrZero(backfilled.CreatedAt),
@@ -2009,7 +2080,7 @@ func (s *Store) TryClaimTelegramOriginReceiptWithLegacyScopes(
 				   AND scope_hash = ?
 				   AND revision = 1
 				   AND delivery_status = ?
-				   AND state IN (?, ?, ?)
+				   AND state IN (?, ?, ?, ?)
 				   AND NOT EXISTS (
 				       SELECT 1
 				       FROM telegram_origin_receipts o
@@ -2021,6 +2092,7 @@ func (s *Store) TryClaimTelegramOriginReceiptWithLegacyScopes(
 				legacy.ScopeHash,
 				TelegramDeliveryFailed,
 				TelegramSessionStateSelecting,
+				TelegramSessionStatePreparing,
 				TelegramSessionStateAwaitingConfirm,
 				TelegramSessionStateConfirming,
 			); err != nil {
@@ -2044,20 +2116,20 @@ func (s *Store) TryClaimTelegramOriginReceiptWithLegacyScopes(
 		if _, err := tx.ExecContext(ctx,
 			`INSERT INTO telegram_origin_receipts(
 			     bot_key_hash, origin_key_hash, owner_id, scope_hash, session_id, state,
-			     logical_key_hash, delivery_status, retry_not_before, expires_at, created_at, updated_at
-			 ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			     logical_key_hash, task_id, delivery_status, retry_not_before, expires_at, created_at, updated_at
+			 ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			origin.BotKeyHash, origin.OriginKeyHash, origin.OwnerID, origin.ScopeHash, origin.SessionID, origin.State,
-			origin.LogicalKeyHash, writeOriginDelivery, writeRetryNotBeforeMs, originExpiresAtMs, originCreatedAtMs, originUpdatedAtMs,
+			origin.LogicalKeyHash, origin.TaskID, writeOriginDelivery, writeRetryNotBeforeMs, originExpiresAtMs, originCreatedAtMs, originUpdatedAtMs,
 		); err != nil {
 			return false, TelegramOriginReceipt{}, wrapTxErr(ctx, "try_claim_telegram_origin_receipt", err)
 		}
 		if _, err := tx.ExecContext(ctx,
 			`INSERT INTO telegram_session_receipts(
 			     bot_key_hash, session_id, owner_id, scope_hash, revision, state,
-			     logical_key_hash, delivery_status, expires_at, created_at, updated_at
-			 ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			     logical_key_hash, task_id, delivery_status, expires_at, created_at, updated_at
+			 ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			session.BotKeyHash, session.SessionID, session.OwnerID, session.ScopeHash, session.Revision, session.State,
-			session.LogicalKeyHash, writeSessionDelivery, sessionExpiresAtMs, sessionCreatedAtMs, sessionUpdatedAtMs,
+			session.LogicalKeyHash, session.TaskID, writeSessionDelivery, sessionExpiresAtMs, sessionCreatedAtMs, sessionUpdatedAtMs,
 		); err != nil {
 			return false, TelegramOriginReceipt{}, wrapTxErr(ctx, "try_claim_telegram_origin_receipt", err)
 		}
@@ -2103,11 +2175,11 @@ func (s *Store) TryClaimTelegramOriginReceiptWithLegacyScopes(
 	if _, err := tx.ExecContext(ctx,
 		`UPDATE telegram_origin_receipts
 		 SET owner_id = ?, scope_hash = ?, session_id = ?, state = ?,
-		     logical_key_hash = ?, delivery_status = ?, retry_not_before = ?, expires_at = ?,
+		     logical_key_hash = ?, task_id = ?, delivery_status = ?, retry_not_before = ?, expires_at = ?,
 		     created_at = ?, updated_at = ?
 		 WHERE bot_key_hash = ? AND origin_key_hash = ?`,
 		origin.OwnerID, origin.ScopeHash, origin.SessionID, origin.State,
-		origin.LogicalKeyHash, writeOriginDelivery, writeRetryNotBeforeMs, originExpiresAtMs,
+		origin.LogicalKeyHash, origin.TaskID, writeOriginDelivery, writeRetryNotBeforeMs, originExpiresAtMs,
 		originCreatedAtMs, originUpdatedAtMs,
 		origin.BotKeyHash, origin.OriginKeyHash,
 	); err != nil {
@@ -2118,19 +2190,20 @@ func (s *Store) TryClaimTelegramOriginReceiptWithLegacyScopes(
 		if _, err := tx.ExecContext(ctx,
 			`INSERT INTO telegram_session_receipts(
 			     bot_key_hash, session_id, owner_id, scope_hash, revision, state,
-			     logical_key_hash, delivery_status, expires_at, created_at, updated_at
-			 ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			     logical_key_hash, task_id, delivery_status, expires_at, created_at, updated_at
+			 ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			 ON CONFLICT(bot_key_hash, session_id) DO UPDATE SET
 			     owner_id = excluded.owner_id,
 			     scope_hash = excluded.scope_hash,
 			     revision = excluded.revision,
 			     state = excluded.state,
 			     logical_key_hash = excluded.logical_key_hash,
+			     task_id = excluded.task_id,
 			     delivery_status = excluded.delivery_status,
 			     expires_at = excluded.expires_at,
 			     updated_at = excluded.updated_at`,
 			session.BotKeyHash, session.SessionID, session.OwnerID, session.ScopeHash, session.Revision, session.State,
-			session.LogicalKeyHash, writeSessionDelivery, sessionExpiresAtMs, sessionCreatedAtMs, sessionUpdatedAtMs,
+			session.LogicalKeyHash, session.TaskID, writeSessionDelivery, sessionExpiresAtMs, sessionCreatedAtMs, sessionUpdatedAtMs,
 		); err != nil {
 			return false, TelegramOriginReceipt{}, wrapTxErr(ctx, "try_claim_telegram_origin_receipt", err)
 		}
@@ -2154,10 +2227,10 @@ func (s *Store) TryClaimTelegramOriginReceiptWithLegacyScopes(
 		if _, err := tx.ExecContext(ctx,
 			`INSERT INTO telegram_session_receipts(
 			     bot_key_hash, session_id, owner_id, scope_hash, revision, state,
-			     logical_key_hash, delivery_status, expires_at, created_at, updated_at
-			 ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			     logical_key_hash, task_id, delivery_status, expires_at, created_at, updated_at
+			 ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			session.BotKeyHash, session.SessionID, session.OwnerID, session.ScopeHash, session.Revision, session.State,
-			session.LogicalKeyHash, writeSessionDelivery, sessionExpiresAtMs, sessionCreatedAtMs, sessionUpdatedAtMs,
+			session.LogicalKeyHash, session.TaskID, writeSessionDelivery, sessionExpiresAtMs, sessionCreatedAtMs, sessionUpdatedAtMs,
 		); err != nil {
 			return false, TelegramOriginReceipt{}, wrapTxErr(ctx, "try_claim_telegram_origin_receipt", err)
 		}
@@ -2210,20 +2283,22 @@ func queryActiveOriginRetryNotBeforeMs(q rowQuerier, ctx context.Context, botKey
 		  AND s.session_id = o.session_id
 		 WHERE o.bot_key_hash = ?
 		   AND o.origin_key_hash = ?
-		   AND o.state IN (?, ?, ?)
+		   AND o.state IN (?, ?, ?, ?)
 		   AND o.delivery_status IN (?, ?)
 		   AND o.retry_not_before > 0
 		   AND s.revision = 1
-		   AND s.state IN (?, ?, ?)
+		   AND s.state IN (?, ?, ?, ?)
 		   AND s.delivery_status = o.delivery_status`,
 		botKeyHash,
 		originKeyHash,
 		TelegramSessionStateSelecting,
+		TelegramSessionStatePreparing,
 		TelegramSessionStateAwaitingConfirm,
 		TelegramSessionStateConfirming,
 		TelegramDeliveryFailed,
 		TelegramDeliveryRateLimited,
 		TelegramSessionStateSelecting,
+		TelegramSessionStatePreparing,
 		TelegramSessionStateAwaitingConfirm,
 		TelegramSessionStateConfirming,
 	).Scan(&retryNotBeforeMs)
@@ -2303,11 +2378,11 @@ func (s *Store) GetEffectiveTelegramSendBackoff(ctx context.Context, botKeyHash,
 		      AND s.session_id = o.session_id
 		     WHERE o.bot_key_hash = ?
 		       AND o.origin_key_hash = ?
-		       AND o.state IN (?, ?, ?)
+		       AND o.state IN (?, ?, ?, ?)
 		       AND o.delivery_status IN (?, ?)
 		       AND o.retry_not_before > 0
 		       AND s.revision = 1
-		       AND s.state IN (?, ?, ?)
+		       AND s.state IN (?, ?, ?, ?)
 		       AND s.delivery_status = o.delivery_status
 		 )`,
 		botKeyHash,
@@ -2315,11 +2390,13 @@ func (s *Store) GetEffectiveTelegramSendBackoff(ctx context.Context, botKeyHash,
 		botKeyHash,
 		originKeyHash,
 		TelegramSessionStateSelecting,
+		TelegramSessionStatePreparing,
 		TelegramSessionStateAwaitingConfirm,
 		TelegramSessionStateConfirming,
 		TelegramDeliveryFailed,
 		TelegramDeliveryRateLimited,
 		TelegramSessionStateSelecting,
+		TelegramSessionStatePreparing,
 		TelegramSessionStateAwaitingConfirm,
 		TelegramSessionStateConfirming,
 	).Scan(&maxMs)
@@ -2445,7 +2522,7 @@ func (s *Store) ClearTelegramOriginSendBackoff(ctx context.Context, botKeyHash, 
 				 WHERE bot_key_hash = ?
 				   AND session_id = ?
 				   AND revision = 1
-				   AND state IN (?, ?, ?)
+				   AND state IN (?, ?, ?, ?)
 				   AND delivery_status = ?`,
 				TelegramSessionStateExpired,
 				TelegramDeliverySuppressed,
@@ -2453,6 +2530,7 @@ func (s *Store) ClearTelegramOriginSendBackoff(ctx context.Context, botKeyHash, 
 				botKeyHash,
 				orig.SessionID,
 				TelegramSessionStateSelecting,
+				TelegramSessionStatePreparing,
 				TelegramSessionStateAwaitingConfirm,
 				TelegramSessionStateConfirming,
 				TelegramDeliveryFailed,
@@ -2471,7 +2549,7 @@ func (s *Store) ClearTelegramOriginSendBackoff(ctx context.Context, botKeyHash, 
 					 WHERE bot_key_hash = ?
 					   AND origin_key_hash = ?
 					   AND session_id = ?
-					   AND state IN (?, ?, ?)
+					   AND state IN (?, ?, ?, ?)
 					   AND delivery_status = ?`,
 					TelegramSessionStateExpired,
 					TelegramDeliverySuppressed,
@@ -2480,6 +2558,7 @@ func (s *Store) ClearTelegramOriginSendBackoff(ctx context.Context, botKeyHash, 
 					originKeyHash,
 					orig.SessionID,
 					TelegramSessionStateSelecting,
+					TelegramSessionStatePreparing,
 					TelegramSessionStateAwaitingConfirm,
 					TelegramSessionStateConfirming,
 					TelegramDeliveryFailed,
@@ -2700,4 +2779,305 @@ func (s *Store) CountTelegramSessionsByScope(ctx context.Context, botKeyHash, sc
 // independently even when M08 management is disabled.
 func PrecheckInitializedTelegramDB(ctx context.Context, dbPath string, keys *CryptoKeyRing) error {
 	return PrecheckInitializedManagementDB(ctx, dbPath, keys)
+}
+
+func validateResultDelivery(rec TelegramResultDelivery) error {
+	if !isSafeSanitizedToken(rec.BotKeyHash, maxTelegramTokenLen) {
+		return fmt.Errorf("%w: bot_key_hash is invalid", ErrInvalidTelegramReceipt)
+	}
+	if !isSafeSanitizedToken(rec.TaskID, maxTelegramTokenLen) {
+		return fmt.Errorf("%w: task_id is invalid", ErrInvalidTelegramReceipt)
+	}
+	if !isSafeSanitizedToken(rec.DestHash, maxTelegramTokenLen) {
+		return fmt.Errorf("%w: dest_hash is invalid", ErrInvalidTelegramReceipt)
+	}
+	if rec.BackendID != "" && !isSafeSanitizedToken(rec.BackendID, maxTelegramTokenLen) {
+		return fmt.Errorf("%w: backend_id is invalid", ErrInvalidTelegramReceipt)
+	}
+	if rec.PageIndex < 0 {
+		return fmt.Errorf("%w: page_index must be >= 0", ErrInvalidTelegramReceipt)
+	}
+	if !isSafeSanitizedToken(rec.RenderVersion, maxTelegramTokenLen) {
+		return fmt.Errorf("%w: render_version is invalid", ErrInvalidTelegramReceipt)
+	}
+	if !isSafeSanitizedToken(rec.OwnerID, maxTelegramTokenLen) {
+		return fmt.Errorf("%w: owner_id is invalid", ErrInvalidTelegramReceipt)
+	}
+	status := rec.DeliveryStatus
+	if status == "" {
+		status = TelegramDeliveryPending
+	}
+	if !isValidTelegramDeliveryStatus(status) {
+		return fmt.Errorf("%w: unsupported delivery_status", ErrInvalidTelegramReceipt)
+	}
+	if rec.LastSeq < 0 {
+		return fmt.Errorf("%w: last_seq must be >= 0", ErrInvalidTelegramReceipt)
+	}
+	if _, err := validateNonNegativeUnixMilli(rec.RetryNotBefore, "retry_not_before"); err != nil {
+		return err
+	}
+	return nil
+}
+
+func scanResultDelivery(q rowQuerier, ctx context.Context, botKeyHash, taskID, destHash, backendID string, pageIndex int, renderVersion string) (TelegramResultDelivery, bool, error) {
+	var rec TelegramResultDelivery
+	var retryNotBeforeMs, createdAtMs, updatedAtMs int64
+	err := q.QueryRowContext(ctx,
+		`SELECT bot_key_hash, task_id, dest_hash, backend_id, page_index, render_version,
+		        owner_id, delivery_status, last_seq, retry_not_before, created_at, updated_at
+		 FROM telegram_result_deliveries
+		 WHERE bot_key_hash = ? AND task_id = ? AND dest_hash = ? AND backend_id = ? AND page_index = ? AND render_version = ?`,
+		botKeyHash, taskID, destHash, backendID, pageIndex, renderVersion,
+	).Scan(
+		&rec.BotKeyHash, &rec.TaskID, &rec.DestHash, &rec.BackendID, &rec.PageIndex, &rec.RenderVersion,
+		&rec.OwnerID, &rec.DeliveryStatus, &rec.LastSeq, &retryNotBeforeMs, &createdAtMs, &updatedAtMs,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return TelegramResultDelivery{}, false, nil
+	}
+	if err != nil {
+		return TelegramResultDelivery{}, false, err
+	}
+	rec.RetryNotBefore = unixMilliToTime(retryNotBeforeMs)
+	rec.CreatedAt = unixMilliToTime(createdAtMs)
+	rec.UpdatedAt = unixMilliToTime(updatedAtMs)
+	return rec, true, nil
+}
+
+// GetTelegramResultDelivery reads one independent result delivery record by its full dedup key.
+func (s *Store) GetTelegramResultDelivery(
+	ctx context.Context,
+	botKeyHash, taskID, destHash, backendID string,
+	pageIndex int,
+	renderVersion string,
+) (TelegramResultDelivery, bool, error) {
+	if !isSafeSanitizedToken(botKeyHash, maxTelegramTokenLen) ||
+		!isSafeSanitizedToken(taskID, maxTelegramTokenLen) ||
+		!isSafeSanitizedToken(destHash, maxTelegramTokenLen) ||
+		(backendID != "" && !isSafeSanitizedToken(backendID, maxTelegramTokenLen)) ||
+		pageIndex < 0 ||
+		!isSafeSanitizedToken(renderVersion, maxTelegramTokenLen) {
+		return TelegramResultDelivery{}, false, ErrInvalidTelegramReceipt
+	}
+	db, err := s.activeDB()
+	if err != nil {
+		return TelegramResultDelivery{}, false, err
+	}
+	return scanResultDelivery(db, ctx, botKeyHash, taskID, destHash, backendID, pageIndex, renderVersion)
+}
+
+// TryClaimTelegramResultDelivery atomically claims a result delivery slot keyed by
+// (bot_key_hash, task_id, dest_hash, backend_id, page_index, render_version) (§3.4).
+// Already-sent, unknown, suppressed, or currently in-flight pending rows are NEVER reclaimed.
+// Rate-limited rows can only be reclaimed once now >= retry_not_before.
+// Explicit failed rows are only reclaimed when allowRetryFailed is true.
+func (s *Store) TryClaimTelegramResultDelivery(
+	ctx context.Context,
+	rec TelegramResultDelivery,
+	allowRetryFailed bool,
+) (claimed bool, current TelegramResultDelivery, err error) {
+	if err := validateResultDelivery(rec); err != nil {
+		return false, TelegramResultDelivery{}, err
+	}
+	if s == nil {
+		return false, TelegramResultDelivery{}, ErrStoreClosed
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return false, TelegramResultDelivery{}, ErrStoreClosed
+	}
+
+	now := time.Now().UTC()
+	updatedAtMs := resolveUTCUnixMilli(rec.UpdatedAt, now)
+	createdAtMs := updatedAtMs
+	if !rec.CreatedAt.IsZero() {
+		createdAtMs = rec.CreatedAt.UTC().UnixMilli()
+	}
+	status := rec.DeliveryStatus
+	if status == "" {
+		status = TelegramDeliveryPending
+	}
+	retryMs := timeToUnixMilliOrZero(rec.RetryNotBefore)
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, TelegramResultDelivery{}, wrapTxErr(ctx, "try_claim_telegram_result_delivery", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	existing, found, err := scanResultDelivery(tx, ctx, rec.BotKeyHash, rec.TaskID, rec.DestHash, rec.BackendID, rec.PageIndex, rec.RenderVersion)
+	if err != nil {
+		return false, TelegramResultDelivery{}, wrapTxErr(ctx, "try_claim_telegram_result_delivery", err)
+	}
+	if !found {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO telegram_result_deliveries(
+			     bot_key_hash, task_id, dest_hash, backend_id, page_index, render_version,
+			     owner_id, delivery_status, last_seq, retry_not_before, created_at, updated_at
+			 ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			rec.BotKeyHash, rec.TaskID, rec.DestHash, rec.BackendID, rec.PageIndex, rec.RenderVersion,
+			rec.OwnerID, status, rec.LastSeq, retryMs, createdAtMs, updatedAtMs,
+		); err != nil {
+			return false, TelegramResultDelivery{}, wrapTxErr(ctx, "try_claim_telegram_result_delivery", err)
+		}
+		if err := tx.Commit(); err != nil {
+			return false, TelegramResultDelivery{}, wrapCommitErr("try_claim_telegram_result_delivery", err)
+		}
+		inserted := rec
+		inserted.DeliveryStatus = status
+		inserted.CreatedAt = unixMilliToTime(createdAtMs)
+		inserted.UpdatedAt = unixMilliToTime(updatedAtMs)
+		return true, inserted, nil
+	}
+
+	canReclaim := false
+	switch existing.DeliveryStatus {
+	case TelegramDeliveryRateLimited:
+		if existing.RetryNotBefore.IsZero() || updatedAtMs >= existing.RetryNotBefore.UTC().UnixMilli() {
+			canReclaim = true
+		}
+	case TelegramDeliveryFailed:
+		canReclaim = allowRetryFailed
+	}
+	if !canReclaim || existing.OwnerID != rec.OwnerID {
+		return false, existing, nil
+	}
+
+	nextSeq := max(existing.LastSeq, rec.LastSeq)
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE telegram_result_deliveries
+		 SET delivery_status = ?, last_seq = ?, retry_not_before = 0, updated_at = ?
+		 WHERE bot_key_hash = ? AND task_id = ? AND dest_hash = ? AND backend_id = ? AND page_index = ? AND render_version = ?`,
+		TelegramDeliveryPending, nextSeq, updatedAtMs,
+		rec.BotKeyHash, rec.TaskID, rec.DestHash, rec.BackendID, rec.PageIndex, rec.RenderVersion,
+	); err != nil {
+		return false, TelegramResultDelivery{}, wrapTxErr(ctx, "try_claim_telegram_result_delivery", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return false, TelegramResultDelivery{}, wrapCommitErr("try_claim_telegram_result_delivery", err)
+	}
+	existing.DeliveryStatus = TelegramDeliveryPending
+	existing.LastSeq = nextSeq
+	existing.RetryNotBefore = time.Time{}
+	existing.UpdatedAt = unixMilliToTime(updatedAtMs)
+	return true, existing, nil
+}
+
+// UpdateTelegramResultDelivery persists a delivery status transition without altering task status.
+// Terminal 'sent' and 'suppressed' records are never downgraded back to 'pending'/'failed'/'rate_limited'.
+func (s *Store) UpdateTelegramResultDelivery(ctx context.Context, rec TelegramResultDelivery) error {
+	if err := validateResultDelivery(rec); err != nil {
+		return err
+	}
+	if s == nil {
+		return ErrStoreClosed
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return ErrStoreClosed
+	}
+
+	updatedAtMs := resolveUTCUnixMilli(rec.UpdatedAt, time.Now().UTC())
+	retryMs := timeToUnixMilliOrZero(rec.RetryNotBefore)
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return wrapTxErr(ctx, "update_telegram_result_delivery", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	existing, found, err := scanResultDelivery(tx, ctx, rec.BotKeyHash, rec.TaskID, rec.DestHash, rec.BackendID, rec.PageIndex, rec.RenderVersion)
+	if err != nil {
+		return wrapTxErr(ctx, "update_telegram_result_delivery", err)
+	}
+	if !found {
+		createdAtMs := updatedAtMs
+		if !rec.CreatedAt.IsZero() {
+			createdAtMs = rec.CreatedAt.UTC().UnixMilli()
+		}
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO telegram_result_deliveries(
+			     bot_key_hash, task_id, dest_hash, backend_id, page_index, render_version,
+			     owner_id, delivery_status, last_seq, retry_not_before, created_at, updated_at
+			 ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			rec.BotKeyHash, rec.TaskID, rec.DestHash, rec.BackendID, rec.PageIndex, rec.RenderVersion,
+			rec.OwnerID, rec.DeliveryStatus, rec.LastSeq, retryMs, createdAtMs, updatedAtMs,
+		); err != nil {
+			return wrapTxErr(ctx, "update_telegram_result_delivery", err)
+		}
+		if err := tx.Commit(); err != nil {
+			return wrapCommitErr("update_telegram_result_delivery", err)
+		}
+		return nil
+	}
+
+	if existing.OwnerID != rec.OwnerID {
+		return fmt.Errorf("%w: result delivery owner mismatch", ErrInvalidTelegramReceipt)
+	}
+	if (existing.DeliveryStatus == TelegramDeliverySent || existing.DeliveryStatus == TelegramDeliverySuppressed) &&
+		rec.DeliveryStatus != existing.DeliveryStatus {
+		return nil
+	}
+	nextSeq := max(existing.LastSeq, rec.LastSeq)
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE telegram_result_deliveries
+		 SET delivery_status = ?, last_seq = ?, retry_not_before = ?, updated_at = ?
+		 WHERE bot_key_hash = ? AND task_id = ? AND dest_hash = ? AND backend_id = ? AND page_index = ? AND render_version = ?`,
+		rec.DeliveryStatus, nextSeq, retryMs, updatedAtMs,
+		rec.BotKeyHash, rec.TaskID, rec.DestHash, rec.BackendID, rec.PageIndex, rec.RenderVersion,
+	); err != nil {
+		return wrapTxErr(ctx, "update_telegram_result_delivery", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return wrapCommitErr("update_telegram_result_delivery", err)
+	}
+	return nil
+}
+
+// ListTelegramResultDeliveriesForTask lists all independent delivery records for an owner's task.
+func (s *Store) ListTelegramResultDeliveriesForTask(ctx context.Context, botKeyHash, ownerID, taskID string) ([]TelegramResultDelivery, error) {
+	if !isSafeSanitizedToken(botKeyHash, maxTelegramTokenLen) ||
+		!isSafeSanitizedToken(ownerID, maxTelegramTokenLen) ||
+		!isSafeSanitizedToken(taskID, maxTelegramTokenLen) {
+		return nil, ErrInvalidTelegramReceipt
+	}
+	db, err := s.activeDB()
+	if err != nil {
+		return nil, err
+	}
+	rows, err := db.QueryContext(ctx,
+		`SELECT bot_key_hash, task_id, dest_hash, backend_id, page_index, render_version,
+		        owner_id, delivery_status, last_seq, retry_not_before, created_at, updated_at
+		 FROM telegram_result_deliveries
+		 WHERE bot_key_hash = ? AND owner_id = ? AND task_id = ?
+		 ORDER BY backend_id ASC, page_index ASC, render_version ASC, dest_hash ASC`,
+		botKeyHash, ownerID, taskID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []TelegramResultDelivery
+	for rows.Next() {
+		var rec TelegramResultDelivery
+		var retryMs, createdMs, updatedMs int64
+		if err := rows.Scan(
+			&rec.BotKeyHash, &rec.TaskID, &rec.DestHash, &rec.BackendID, &rec.PageIndex, &rec.RenderVersion,
+			&rec.OwnerID, &rec.DeliveryStatus, &rec.LastSeq, &retryMs, &createdMs, &updatedMs,
+		); err != nil {
+			return nil, err
+		}
+		rec.RetryNotBefore = unixMilliToTime(retryMs)
+		rec.CreatedAt = unixMilliToTime(createdMs)
+		rec.UpdatedAt = unixMilliToTime(updatedMs)
+		out = append(out, rec)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }

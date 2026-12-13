@@ -2,7 +2,7 @@
 
 KoiGo 是一个用 Go 开发的测速控制中心。目标是让 Telegram 机器人和 Web 工作台共用同一套任务队列、权限和结果，实际测速由已有的 Miaospeed 后端执行。
 
-**当前阶段：[v0.3.4 Telegram 测试机器人](docs/v0.3.4-spec.md)** · [开发交接](docs/handoff.md) · [M12 使用与回环演示说明](docs/v0.3.4-m12-usage.md)。第一批 **M12（Issue #25，A15–A17：默认关闭 Bot 适配、可信身份、基本命令、安全轮询与严格按钮会话）** 已于 [`99ec5be`](https://github.com/JJDonald/KoiGo/commit/99ec5be) 通过 Astra 第六轮中期独立验收（A15–A17 全部通过，R01–R06 全部关闭）；当前以 `99ec5be` 为基线正式进入 **M13（Issue #26，A18–A21：来源读取、多选确认、共享调度进度、取消恢复与文字结果闭环）** 开发阶段，暂不进入 M14，全程仅用合成数据、隔离库与本机回环，未批准接入真实 Telegram 或生产环境。
+**当前阶段：[v0.3.4 Telegram 测试机器人](docs/v0.3.4-spec.md)** · [开发交接](docs/handoff.md) · [M12 使用说明](docs/v0.3.4-m12-usage.md) · [M13 使用与合成演示说明](docs/v0.3.4-m13-usage.md)。第一批 **M12（Issue #25，A15–A17）** 已于 [`99ec5be`](https://github.com/JJDonald/KoiGo/commit/99ec5be) 通过 Astra 第六轮中期独立验收；第二批 **M13（Issue #26，A18–A21：正式配置驱动执行链路、交互多选确认、共享调度队列与持久化事件流、取消/撤权/到期/重启恢复、安全文字结果与 `/status` 找回）** 已完成开发与本机/Linux 双 `umask` 全量 Race 自检，当前停下等待 Astra 独立验收（暂不进入 M14 图片绘制与媒体发送）。全程仅用合成数据、隔离库与本机回环，未批准接入真实 Telegram 或生产环境。
 
 [v0.3.3 指令、订阅与多后端任务构建](docs/v0.3.3-spec.md) 已于 [`760050e`](https://github.com/JJDonald/KoiGo/commit/760050e) 通过第四轮综合独立验收（M09–M11，A07–A14 全通过，R01–R04 全部关闭）。[使用与演示说明](docs/v0.3.3-usage.md)
 
@@ -26,6 +26,7 @@ go vet ./...
 go build -o bin/koigo ./cmd/koigo
 ```
 
+- **[v0.3.4 M13 完整文字闭环与端到端合成演示说明（A18–A21）](docs/v0.3.4-m13-usage.md)** · **[M13 端到端合成演示](examples/v034-m13-bot-demo/main.go)** · **[M13 合成服务配置示例](examples/serve-telegram-m13.synthetic.yaml)** · **[M13 合成 Koipy 样例](examples/koipy-m13-bot.synthetic.yaml)**
 - **[v0.3.4 M12 Telegram 适配与本机回环演示说明（A15–A17）](docs/v0.3.4-m12-usage.md)** · **[M12 本机回环演示](examples/v034-m12-bot-demo/main.go)** · **[M12 合成服务配置示例](examples/serve-telegram-m12.synthetic.yaml)** · **[M12 合成 Koipy 样例](examples/koipy-m12-bot.synthetic.yaml)**
 - **[v0.3.3 完整使用与三模式调度说明（M09–M11）](docs/v0.3.3-usage.md)** · **[A14 端到端离线回环演示](examples/v033-e2e-demo/main.go)**
 - **[v0.3.3 M09 指令解析、规则组合与脱敏预览说明](docs/v0.3.3-m09-usage.md)** · **[M09 合成配置示例](examples/koipy-m09-resolve.synthetic.yaml)** · **[离线解析演示](examples/m09-resolve-demo/main.go)**

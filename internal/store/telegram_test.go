@@ -294,6 +294,7 @@ func assertSchemaV7ObjectsExist(t *testing.T, ctx context.Context, st *Store) {
 		"telegram_session_receipts",
 		"telegram_origin_receipts",
 		"telegram_send_backoffs",
+		"telegram_result_deliveries",
 	}
 	for _, tbl := range wantTables {
 		var cnt int
@@ -311,6 +312,8 @@ func assertSchemaV7ObjectsExist(t *testing.T, ctx context.Context, st *Store) {
 		"idx_telegram_callback_receipts_bot_created",
 		"idx_telegram_session_receipts_bot_scope",
 		"idx_telegram_send_backoffs_bot_until",
+		"idx_telegram_session_receipts_task",
+		"idx_telegram_result_deliveries_owner_task",
 	}
 	for _, idx := range wantIndexes {
 		var cnt int
@@ -391,22 +394,22 @@ func assertSchemaV7ObjectsExist(t *testing.T, ctx context.Context, st *Store) {
 		}
 		versions = append(versions, v)
 	}
-	if len(versions) != 7 || versions[0] != 1 || versions[1] != 2 || versions[2] != 3 || versions[3] != 4 || versions[4] != 5 || versions[5] != 6 || versions[6] != 7 {
-		t.Fatalf("schema_migrations versions = %v, want [1 2 3 4 5 6 7]", versions)
+	if len(versions) != 8 || versions[0] != 1 || versions[1] != 2 || versions[2] != 3 || versions[3] != 4 || versions[4] != 5 || versions[5] != 6 || versions[6] != 7 || versions[7] != 8 {
+		t.Fatalf("schema_migrations versions = %v, want [1 2 3 4 5 6 7 8]", versions)
 	}
 }
 
-func TestSchemaV1ToV6UpgradeToV7PreservesAllDataAndPrecheck(t *testing.T) {
+func TestSchemaV1ToV7UpgradeToV8PreservesAllDataAndPrecheck(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 12, 12, 14, 0, 0, 0, time.UTC)
 
-	if CurrentSchemaVersion != 7 {
-		t.Fatalf("CurrentSchemaVersion = %d, want 7", CurrentSchemaVersion)
+	if CurrentSchemaVersion != 8 {
+		t.Fatalf("CurrentSchemaVersion = %d, want 8", CurrentSchemaVersion)
 	}
 
-	for _, startVer := range []int{1, 2, 3, 4, 5, 6} {
+	for _, startVer := range []int{1, 2, 3, 4, 5, 6, 7} {
 		startVer := startVer
-		t.Run("upgrade_v"+strconv.Itoa(startVer)+"_to_v7", func(t *testing.T) {
+		t.Run("upgrade_v"+strconv.Itoa(startVer)+"_to_v8", func(t *testing.T) {
 			privDir := filepath.Join(t.TempDir(), "upgrade_v"+strconv.Itoa(startVer))
 			if err := os.Mkdir(privDir, 0o700); err != nil {
 				t.Fatal(err)
@@ -454,7 +457,7 @@ func TestSchemaV1ToV6UpgradeToV7PreservesAllDataAndPrecheck(t *testing.T) {
 			}
 			var v6OrigRetry string
 			var v6RetryUntil time.Time
-			if startVer == 6 {
+			if startVer >= 6 {
 				v6OrigRetry, v6RetryUntil = seedLegacyV6OriginRetryRow(t, ctx, rawDB, v4BotHash, now)
 			}
 
@@ -517,16 +520,16 @@ func TestSchemaV1ToV6UpgradeToV7PreservesAllDataAndPrecheck(t *testing.T) {
 				}
 			}
 
-			// Now Open upgrades atomically to v7.
+			// Now Open upgrades atomically to v8.
 			st, err := Open(ctx, dbPath)
 			if err != nil {
-				t.Fatalf("Open upgrading v%d -> v7 failed: %v", startVer, err)
+				t.Fatalf("Open upgrading v%d -> v8 failed: %v", startVer, err)
 			}
 			defer st.Close()
 
 			ver, err := st.SchemaVersion(ctx)
-			if err != nil || ver != 7 {
-				t.Fatalf("SchemaVersion = %d (err=%v), want 7", ver, err)
+			if err != nil || ver != 8 {
+				t.Fatalf("SchemaVersion = %d (err=%v), want 8", ver, err)
 			}
 			assertSchemaV7ObjectsExist(t, ctx, st)
 
@@ -600,11 +603,28 @@ func TestSchemaV1ToV6UpgradeToV7PreservesAllDataAndPrecheck(t *testing.T) {
 					t.Fatalf("expected SQLite CHECK(retry_not_before >= 0) to reject negative timestamp after v%d->v7 upgrade", startVer)
 				}
 			}
-			if startVer == 6 {
+			if startVer >= 6 {
 				origRetry, found, err := st.GetTelegramOriginReceipt(ctx, v4BotHash, v6OrigRetry)
 				if err != nil || !found || origRetry.State != TelegramSessionStateSelecting || origRetry.DeliveryStatus != TelegramDeliveryFailed || !origRetry.RetryNotBefore.Equal(v6RetryUntil) {
-					t.Fatalf("v6 retry_not_before origin receipt damaged after v6->v7 upgrade: rec=%+v found=%v err=%v", origRetry, found, err)
+					t.Fatalf("v%d retry_not_before origin receipt damaged after v%d->v8 upgrade: rec=%+v found=%v err=%v", startVer, startVer, origRetry, found, err)
 				}
+			}
+
+			// Verify new v8 telegram_result_deliveries table is immediately operational after upgrade.
+			claimedDel, _, err := st.TryClaimTelegramResultDelivery(ctx, TelegramResultDelivery{
+				BotKeyHash:     "bot_post_v8_check",
+				TaskID:         "t_leg_1",
+				DestHash:       "dest_post_v8_check",
+				BackendID:      "beA",
+				PageIndex:      1,
+				RenderVersion:  "m13-text-v1",
+				OwnerID:        "alice",
+				DeliveryStatus: TelegramDeliveryPending,
+				LastSeq:        2,
+				UpdatedAt:      now,
+			}, false)
+			if err != nil || !claimedDel {
+				t.Fatalf("TryClaimTelegramResultDelivery after v%d->v8 upgrade failed: claimed=%v err=%v", startVer, claimedDel, err)
 			}
 
 			// Verify new v7 telegram_send_backoffs table is immediately operational after upgrade.
@@ -5343,5 +5363,191 @@ func TestTelegramUnifiedOriginSendBackoffR06A3(t *testing.T) {
 	}
 	if err := st.ClearTelegramOriginSendBackoff(ctx, botA, origEmpty, now); !errors.Is(err, ErrStoreClosed) {
 		t.Fatalf("closed ClearOrigin = %v, want ErrStoreClosed", err)
+	}
+}
+
+func TestSchemaV8TaskIDAndResultDeliveries(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "tg_v8_m13", "schema_v8_m13.db")
+
+	st, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	if ver, err := st.SchemaVersion(ctx); err != nil || ver != CurrentSchemaVersion {
+		t.Fatalf("SchemaVersion = (%d, %v), want (%d, nil)", ver, err, CurrentSchemaVersion)
+	}
+
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	exp := now.Add(15 * time.Minute)
+	botHash := "bot_v8_hash"
+	owner := "tg:owner_v8_1"
+
+	// 1. Seed preparing (active draft), task_active (committed running), and task_terminal (committed finished) sessions.
+	seed := func(origHash, sessID, scopeHash, state, taskID string) {
+		t.Helper()
+		claimed, _, err := st.TryClaimTelegramOriginReceipt(ctx, TelegramOriginReceipt{
+			BotKeyHash:     botHash,
+			OriginKeyHash:  origHash,
+			OwnerID:        owner,
+			ScopeHash:      scopeHash,
+			SessionID:      sessID,
+			State:          state,
+			TaskID:         taskID,
+			DeliveryStatus: TelegramDeliverySent,
+			ExpiresAt:      exp,
+			CreatedAt:      now,
+			UpdatedAt:      now,
+		}, TelegramSessionReceipt{
+			BotKeyHash:     botHash,
+			SessionID:      sessID,
+			OwnerID:        owner,
+			ScopeHash:      scopeHash,
+			Revision:       1,
+			State:          state,
+			TaskID:         taskID,
+			DeliveryStatus: TelegramDeliverySent,
+			ExpiresAt:      exp,
+			CreatedAt:      now,
+			UpdatedAt:      now,
+		})
+		if err != nil || !claimed {
+			t.Fatalf("seed %s failed: claimed=%v err=%v", sessID, claimed, err)
+		}
+	}
+	seed("orig_v8_prep", "sess_v8_prep", "scope_prep", TelegramSessionStatePreparing, "")
+	seed("orig_v8_act", "sess_v8_act", "scope_act", TelegramSessionStateTaskActive, "task_v8_active_1")
+	seed("orig_v8_term", "sess_v8_term", "scope_term", TelegramSessionStateTaskTerminal, "task_v8_term_1")
+
+	// Verify CAS propagates task_id and forbids reassigning task_id once committed.
+	swapped, cur, err := st.CompareAndSwapTelegramSessionReceipt(ctx, botHash, "sess_v8_prep", 1, TelegramSessionReceipt{
+		State:          TelegramSessionStatePreparing,
+		DeliveryStatus: TelegramDeliverySent,
+		UpdatedAt:      now.Add(time.Second),
+	})
+	if err != nil || !swapped || cur.Revision != 2 {
+		t.Fatalf("CAS preparing failed: swapped=%v cur=%+v err=%v", swapped, cur, err)
+	}
+	if _, _, err := st.CompareAndSwapTelegramSessionReceipt(ctx, botHash, "sess_v8_act", 1, TelegramSessionReceipt{
+		State:  TelegramSessionStateTaskTerminal,
+		TaskID: "task_v8_other",
+	}); !errors.Is(err, ErrInvalidTelegramReceipt) {
+		t.Fatalf("reassigning committed task_id must fail, got err=%v", err)
+	}
+
+	// 2. Startup invalidation MUST invalidate preparing drafts, while preserving task_active & task_terminal untouched!
+	invalidated, err := st.InvalidateActiveTelegramSessionsOnStartup(ctx, botHash, now.Add(2*time.Second))
+	if err != nil {
+		t.Fatalf("InvalidateActiveTelegramSessionsOnStartup failed: %v", err)
+	}
+	if invalidated != 1 {
+		t.Fatalf("expected only 1 draft (preparing) invalidated, got %d", invalidated)
+	}
+	prepRec, _, _ := st.GetTelegramSessionReceipt(ctx, botHash, "sess_v8_prep")
+	actRec, _, _ := st.GetTelegramSessionReceipt(ctx, botHash, "sess_v8_act")
+	termRec, _, _ := st.GetTelegramSessionReceipt(ctx, botHash, "sess_v8_term")
+	if prepRec.State != TelegramSessionStateRestartInvalidated {
+		t.Fatalf("preparing draft should be restart_invalidated, got %s", prepRec.State)
+	}
+	if actRec.State != TelegramSessionStateTaskActive || actRec.TaskID != "task_v8_active_1" {
+		t.Fatalf("task_active must survive startup invalidation with task_id, got %+v", actRec)
+	}
+	if termRec.State != TelegramSessionStateTaskTerminal || termRec.TaskID != "task_v8_term_1" {
+		t.Fatalf("task_terminal must survive startup invalidation with task_id, got %+v", termRec)
+	}
+
+	// 3. Independent telegram_result_deliveries claim, rate_limited backoff, suppressed terminal guard, and unknown non-reclaim.
+	if _, err := st.db.ExecContext(ctx,
+		`INSERT INTO tasks(id, owner_id, idem_hash, request_hash, mode, public_options_json, status, cancel_requested, seq, summary_json, created_at, reason_code)
+		 VALUES(?, ?, 'idem_v8_1', 'req_v8_1', 'ping', '{}', 'succeeded', 0, 5, '{}', ?, '')`,
+		"task_v8_term_1", owner, now.UnixMilli(),
+	); err != nil {
+		t.Fatalf("seed tasks row failed: %v", err)
+	}
+	baseRec := TelegramResultDelivery{
+		BotKeyHash:    botHash,
+		TaskID:        "task_v8_term_1",
+		DestHash:      "dest_dm_hash_1",
+		BackendID:     "beA",
+		PageIndex:     1,
+		RenderVersion: "v1_text",
+		OwnerID:       owner,
+		LastSeq:       5,
+		CreatedAt:     now,
+		UpdatedAt:     now,
+	}
+	claimed, got, err := st.TryClaimTelegramResultDelivery(ctx, baseRec, false)
+	if err != nil || !claimed || got.DeliveryStatus != TelegramDeliveryPending {
+		t.Fatalf("initial claim failed: claimed=%v got=%+v err=%v", claimed, got, err)
+	}
+	// Duplicate concurrent claim while pending -> MUST NOT claim.
+	if c2, _, err := st.TryClaimTelegramResultDelivery(ctx, baseRec, true); err != nil || c2 {
+		t.Fatalf("pending row must not be reclaimed: claimed=%v err=%v", c2, err)
+	}
+	// Transition to rate_limited with retry_not_before = now + 5s -> blocked before deadline, claimable at/after deadline!
+	retryUntil := now.Add(5 * time.Second)
+	rlRec := baseRec
+	rlRec.DeliveryStatus = TelegramDeliveryRateLimited
+	rlRec.RetryNotBefore = retryUntil
+	rlRec.UpdatedAt = now.Add(time.Second)
+	if err := st.UpdateTelegramResultDelivery(ctx, rlRec); err != nil {
+		t.Fatalf("UpdateTelegramResultDelivery rate_limited: %v", err)
+	}
+	earlyClaim := baseRec
+	earlyClaim.UpdatedAt = now.Add(2 * time.Second)
+	if cEarly, _, err := st.TryClaimTelegramResultDelivery(ctx, earlyClaim, true); err != nil || cEarly {
+		t.Fatalf("rate_limited row reclaimed before retry_not_before: claimed=%v err=%v", cEarly, err)
+	}
+	afterClaim := baseRec
+	afterClaim.UpdatedAt = retryUntil
+	if cAfter, _, err := st.TryClaimTelegramResultDelivery(ctx, afterClaim, false); err != nil || !cAfter {
+		t.Fatalf("rate_limited row should be reclaimable at retry_not_before: claimed=%v err=%v", cAfter, err)
+	}
+	// Mark sent -> terminal! Cannot be downgraded or reclaimed!
+	sentRec := baseRec
+	sentRec.DeliveryStatus = TelegramDeliverySent
+	sentRec.LastSeq = 9
+	sentRec.UpdatedAt = retryUntil.Add(time.Second)
+	if err := st.UpdateTelegramResultDelivery(ctx, sentRec); err != nil {
+		t.Fatalf("UpdateTelegramResultDelivery sent: %v", err)
+	}
+	downgrade := baseRec
+	downgrade.DeliveryStatus = TelegramDeliveryFailed
+	downgrade.UpdatedAt = retryUntil.Add(2 * time.Second)
+	if err := st.UpdateTelegramResultDelivery(ctx, downgrade); err != nil {
+		t.Fatalf("UpdateTelegramResultDelivery downgrade attempt: %v", err)
+	}
+	persisted, found, err := st.GetTelegramResultDelivery(ctx, botHash, "task_v8_term_1", "dest_dm_hash_1", "beA", 1, "v1_text")
+	if err != nil || !found || persisted.DeliveryStatus != TelegramDeliverySent || persisted.LastSeq != 9 {
+		t.Fatalf("sent record was unexpectedly mutated: %+v found=%v err=%v", persisted, found, err)
+	}
+	if cSent, _, err := st.TryClaimTelegramResultDelivery(ctx, baseRec, true); err != nil || cSent {
+		t.Fatalf("sent record must never be reclaimed: claimed=%v err=%v", cSent, err)
+	}
+
+	// Page 2 marked unknown -> never auto-reclaimed; Page 3 marked suppressed -> terminal & never reclaimed.
+	p2 := baseRec
+	p2.PageIndex = 2
+	p2.DeliveryStatus = TelegramDeliveryUnknown
+	if err := st.UpdateTelegramResultDelivery(ctx, p2); err != nil {
+		t.Fatal(err)
+	}
+	if cUnk, _, err := st.TryClaimTelegramResultDelivery(ctx, p2, true); err != nil || cUnk {
+		t.Fatalf("unknown record must never be auto-reclaimed: claimed=%v err=%v", cUnk, err)
+	}
+	p3 := baseRec
+	p3.PageIndex = 3
+	p3.DeliveryStatus = TelegramDeliverySuppressed
+	if err := st.UpdateTelegramResultDelivery(ctx, p3); err != nil {
+		t.Fatal(err)
+	}
+	if cSup, _, err := st.TryClaimTelegramResultDelivery(ctx, p3, true); err != nil || cSup {
+		t.Fatalf("suppressed record must never be reclaimed: claimed=%v err=%v", cSup, err)
+	}
+	list, err := st.ListTelegramResultDeliveriesForTask(ctx, botHash, owner, "task_v8_term_1")
+	if err != nil || len(list) != 3 {
+		t.Fatalf("ListTelegramResultDeliveriesForTask len=%d err=%v, want 3", len(list), err)
 	}
 }

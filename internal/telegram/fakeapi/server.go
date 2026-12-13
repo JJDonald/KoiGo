@@ -25,6 +25,20 @@ type ServerOptions struct {
 	BlockWhenEmpty        bool
 	AutoDetectNotModified bool
 	StrictOffsetMode      bool
+	AllowGetFile          bool // defaults to false so M12 tests keep getFile strictly forbidden
+}
+
+// RegisteredFile defines one synthetic file served via /bot<token>/getFile and /file/bot<token>/<path>.
+type RegisteredFile struct {
+	FileID            string
+	FileUniqueID      string
+	FilePath          string
+	Content           []byte
+	ReportedFileSize  int64 // optional override (0 omits or uses len(Content) if OmitContentLength is false)
+	OmitReportedSize  bool  // when true, getFile omits file_size (simulates missing file_size)
+	OmitContentLength bool  // when true, download streams chunked without Content-Length header
+	ContentEncoding   string
+	RedirectLocation  string // optional 302 redirect target for security tests
 }
 
 // Fault injects an error, malformed response, or dropped TCP connection on a Bot API method.
@@ -196,12 +210,15 @@ type AuditSnapshot struct {
 	SendMessageCalls     int
 	EditMessageTextCalls int
 	AnswerCallbackCalls  int
+	GetFileCalls         int
+	FileDownloadCalls    int
 	ForbiddenCalls       int
 	UnauthorizedCalls    int
 	NegativeOffsetCalls  int
 	MaxCallbackDataBytes int
 
 	ForbiddenMethods         []string
+	GetFileIDs               []string
 	GetUpdatesPayloads       []telegram.GetUpdatesParams
 	SendMessagePayloads      []telegram.SendMessageParams
 	EditMessageTextPayloads  []telegram.EditMessageTextParams
@@ -248,6 +265,7 @@ type Server struct {
 	blockWhenEmpty        bool
 	autoDetectNotModified bool
 	strictOffsetMode      bool
+	allowGetFile          bool
 
 	getMeFaults        []Fault
 	getWebhookFaults   []Fault
@@ -258,6 +276,11 @@ type Server struct {
 	sendMessageFaults  []Fault
 	editMessageFaults  []Fault
 	answerFaults       []Fault
+	getFileFaults      []Fault
+	fileDownloadFaults []Fault
+
+	filesByID   map[string]RegisteredFile
+	filesByPath map[string]RegisteredFile
 
 	queueNotify chan struct{}
 	auditNotify chan struct{}
@@ -290,8 +313,11 @@ func NewServer(opts ServerOptions) (*Server, error) {
 		blockWhenEmpty:        opts.BlockWhenEmpty,
 		autoDetectNotModified: opts.AutoDetectNotModified,
 		strictOffsetMode:      opts.StrictOffsetMode,
+		allowGetFile:          opts.AllowGetFile,
 		confirmedIDSet:        make(map[int64]bool),
 		droppedIDSet:          make(map[int64]bool),
+		filesByID:             make(map[string]RegisteredFile),
+		filesByPath:           make(map[string]RegisteredFile),
 		queueNotify:           make(chan struct{}),
 		auditNotify:           make(chan struct{}),
 		nextMessageID:         1000,
@@ -468,6 +494,55 @@ func (s *Server) EnqueueAnswerCallbackFault(f Fault) {
 	s.mu.Unlock()
 }
 
+// SetAllowGetFile enables or disables M13 getFile and /file/bot<token>/ downloads.
+func (s *Server) SetAllowGetFile(allow bool) {
+	s.mu.Lock()
+	s.allowGetFile = allow
+	s.mu.Unlock()
+}
+
+// RegisterFile registers a synthetic file for M13 getFile and /file/bot<token>/<path> downloads.
+// Registering a file automatically enables getFile on this fake server instance.
+func (s *Server) RegisterFile(f RegisteredFile) {
+	cp := f
+	cp.Content = cloneBytes(f.Content)
+	if cp.FileUniqueID == "" {
+		cp.FileUniqueID = "uniq_" + cp.FileID
+	}
+	if cp.FilePath == "" {
+		cp.FilePath = "documents/" + cp.FileID + ".yaml"
+	}
+	s.mu.Lock()
+	s.allowGetFile = true
+	s.filesByID[cp.FileID] = cp
+	s.filesByPath[cp.FilePath] = cp
+	s.mu.Unlock()
+}
+
+// RemoveFile unregisters a previously registered file (simulating expired/invalid Telegram attachment).
+func (s *Server) RemoveFile(fileID string) {
+	s.mu.Lock()
+	if f, ok := s.filesByID[fileID]; ok {
+		delete(s.filesByID, fileID)
+		delete(s.filesByPath, f.FilePath)
+	}
+	s.mu.Unlock()
+}
+
+// EnqueueGetFileFault queues a one-shot fault for the next getFile call.
+func (s *Server) EnqueueGetFileFault(f Fault) {
+	s.mu.Lock()
+	s.getFileFaults = append(s.getFileFaults, cloneFault(f))
+	s.mu.Unlock()
+}
+
+// EnqueueFileDownloadFault queues a one-shot fault for the next /file/bot<token>/ download.
+func (s *Server) EnqueueFileDownloadFault(f Fault) {
+	s.mu.Lock()
+	s.fileDownloadFaults = append(s.fileDownloadFaults, cloneFault(f))
+	s.mu.Unlock()
+}
+
 // Audit returns a thread-safe deep copy of all counters and recorded payloads.
 func (s *Server) Audit() AuditSnapshot {
 	s.mu.Lock()
@@ -517,8 +592,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	now := time.Now().UTC()
 
-	// Expect /bot<ExpectedToken>/<method>
+	// Support /file/bot<ExpectedToken>/<relative_path> when M13 getFile is enabled.
 	path := r.URL.Path
+	if strings.HasPrefix(path, "/file/bot") {
+		s.handleFileDownload(w, r, now, path[len("/file/bot"):])
+		return
+	}
+
+	// Expect /bot<ExpectedToken>/<method>
 	if !strings.HasPrefix(path, "/bot") {
 		writeEnvelope(w, http.StatusNotFound, false, nil, http.StatusNotFound, "Not Found", nil)
 		return
@@ -562,6 +643,15 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.handleEditMessageText(w, now, trimmedBody)
 	case "answerCallbackQuery":
 		s.handleAnswerCallbackQuery(w, now, trimmedBody)
+	case "getFile":
+		s.mu.Lock()
+		allow := s.allowGetFile
+		s.mu.Unlock()
+		if allow {
+			s.handleGetFile(w, now, trimmedBody)
+			return
+		}
+		fallthrough
 	default:
 		// Track all forbidden methods (deleteWebhook, setWebhook, setMyCommands,
 		// getFile, sendPhoto, sendDocument, sendInvoice, or any other non-M12 method).
@@ -1131,6 +1221,8 @@ func (s *Server) snapshotLocked() AuditSnapshot {
 		SendMessageCalls:     s.audit.SendMessageCalls,
 		EditMessageTextCalls: s.audit.EditMessageTextCalls,
 		AnswerCallbackCalls:  s.audit.AnswerCallbackCalls,
+		GetFileCalls:         s.audit.GetFileCalls,
+		FileDownloadCalls:    s.audit.FileDownloadCalls,
 		ForbiddenCalls:       s.audit.ForbiddenCalls,
 		UnauthorizedCalls:    s.audit.UnauthorizedCalls,
 		NegativeOffsetCalls:  s.audit.NegativeOffsetCalls,
@@ -1138,6 +1230,9 @@ func (s *Server) snapshotLocked() AuditSnapshot {
 	}
 	if len(s.audit.ForbiddenMethods) > 0 {
 		snap.ForbiddenMethods = append([]string(nil), s.audit.ForbiddenMethods...)
+	}
+	if len(s.audit.GetFileIDs) > 0 {
+		snap.GetFileIDs = append([]string(nil), s.audit.GetFileIDs...)
 	}
 	if len(s.audit.GetUpdatesPayloads) > 0 {
 		snap.GetUpdatesPayloads = make([]telegram.GetUpdatesParams, len(s.audit.GetUpdatesPayloads))
@@ -1265,4 +1360,154 @@ func marshalMarkupStable(m *telegram.InlineKeyboardMarkup) string {
 	}
 	b, _ := json.Marshal(m)
 	return string(b)
+}
+
+func (s *Server) handleGetFile(w http.ResponseWriter, now time.Time, rawBody []byte) {
+	var params telegram.GetFileParams
+	if err := telegram.DecodeJSONLossless(rawBody, &params); err != nil || strings.TrimSpace(params.FileID) == "" {
+		writeEnvelope(w, http.StatusBadRequest, false, nil, http.StatusBadRequest, "Bad Request: invalid file_id", nil)
+		return
+	}
+
+	s.mu.Lock()
+	s.audit.GetFileCalls++
+	s.audit.GetFileIDs = append(s.audit.GetFileIDs, params.FileID)
+	var fault *Fault
+	if len(s.getFileFaults) > 0 {
+		f := s.getFileFaults[0]
+		s.getFileFaults = s.getFileFaults[1:]
+		fault = &f
+	}
+	reg, ok := s.filesByID[params.FileID]
+	status := http.StatusOK
+	if fault != nil {
+		status = faultStatus(*fault)
+	} else if !ok {
+		status = http.StatusBadRequest
+	}
+	s.audit.Calls = append(s.audit.Calls, CallRecord{
+		Timestamp:  now,
+		Method:     "getFile",
+		HTTPStatus: status,
+		Payload:    cloneBytes(rawBody),
+	})
+	s.broadcastAuditLocked()
+	s.mu.Unlock()
+
+	if fault != nil {
+		writeFault(w, *fault)
+		return
+	}
+	if !ok {
+		writeEnvelope(w, http.StatusBadRequest, false, nil, http.StatusBadRequest, "Bad Request: invalid file_id", nil)
+		return
+	}
+	reportedSize := reg.ReportedFileSize
+	if !reg.OmitReportedSize && reportedSize == 0 {
+		reportedSize = int64(len(reg.Content))
+	}
+	if reg.OmitReportedSize {
+		reportedSize = 0
+	}
+	writeEnvelope(w, http.StatusOK, true, telegram.TelegramFile{
+		FileID:       reg.FileID,
+		FileUniqueID: reg.FileUniqueID,
+		FileSize:     reportedSize,
+		FilePath:     reg.FilePath,
+	}, 0, "", nil)
+}
+
+func (s *Server) handleFileDownload(w http.ResponseWriter, r *http.Request, now time.Time, rest string) {
+	slashIdx := strings.IndexByte(rest, '/')
+	if slashIdx <= 0 || slashIdx == len(rest)-1 {
+		writeEnvelope(w, http.StatusNotFound, false, nil, http.StatusNotFound, "Not Found", nil)
+		return
+	}
+	gotToken := rest[:slashIdx]
+	filePath := rest[slashIdx+1:]
+	if subtle.ConstantTimeCompare([]byte(gotToken), []byte(s.expectedToken)) != 1 {
+		s.mu.Lock()
+		s.audit.UnauthorizedCalls++
+		s.audit.Calls = append(s.audit.Calls, CallRecord{
+			Timestamp:  now,
+			Method:     "fileDownload",
+			HTTPStatus: http.StatusUnauthorized,
+		})
+		s.broadcastAuditLocked()
+		s.mu.Unlock()
+		writeEnvelope(w, http.StatusUnauthorized, false, nil, http.StatusUnauthorized, "Unauthorized", nil)
+		return
+	}
+
+	s.mu.Lock()
+	allow := s.allowGetFile
+	if !allow {
+		s.audit.ForbiddenCalls++
+		s.audit.ForbiddenMethods = append(s.audit.ForbiddenMethods, "fileDownload")
+		s.audit.Calls = append(s.audit.Calls, CallRecord{
+			Timestamp:  now,
+			Method:     "fileDownload",
+			HTTPStatus: http.StatusForbidden,
+		})
+		s.broadcastAuditLocked()
+		s.mu.Unlock()
+		writeEnvelope(w, http.StatusForbidden, false, nil, http.StatusForbidden, "Forbidden: file downloads are disabled", nil)
+		return
+	}
+
+	s.audit.FileDownloadCalls++
+	var fault *Fault
+	if len(s.fileDownloadFaults) > 0 {
+		f := s.fileDownloadFaults[0]
+		s.fileDownloadFaults = s.fileDownloadFaults[1:]
+		fault = &f
+	}
+	reg, ok := s.filesByPath[filePath]
+	status := http.StatusOK
+	if fault != nil {
+		status = faultStatus(*fault)
+	} else if !ok {
+		status = http.StatusNotFound
+	} else if reg.RedirectLocation != "" {
+		status = http.StatusFound
+	}
+	s.audit.Calls = append(s.audit.Calls, CallRecord{
+		Timestamp:  now,
+		Method:     "fileDownload",
+		HTTPStatus: status,
+	})
+	s.broadcastAuditLocked()
+	s.mu.Unlock()
+
+	if fault != nil {
+		writeFault(w, *fault)
+		return
+	}
+	if !ok {
+		writeEnvelope(w, http.StatusNotFound, false, nil, http.StatusNotFound, "Not Found", nil)
+		return
+	}
+	if reg.RedirectLocation != "" {
+		w.Header().Set("Location", reg.RedirectLocation)
+		w.WriteHeader(http.StatusFound)
+		return
+	}
+	if reg.ContentEncoding != "" {
+		w.Header().Set("Content-Encoding", reg.ContentEncoding)
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	if reg.OmitContentLength {
+		flusher, hasFlusher := w.(http.Flusher)
+		w.WriteHeader(http.StatusOK)
+		if hasFlusher {
+			flusher.Flush()
+		}
+		_, _ = w.Write(reg.Content)
+		if hasFlusher {
+			flusher.Flush()
+		}
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(reg.Content)
 }

@@ -13,8 +13,12 @@ import (
 	"github.com/JJDonald/KoiGo/internal/access"
 	"github.com/JJDonald/KoiGo/internal/command"
 	"github.com/JJDonald/KoiGo/internal/config"
+	"github.com/JJDonald/KoiGo/internal/events"
+	"github.com/JJDonald/KoiGo/internal/health"
+	"github.com/JJDonald/KoiGo/internal/importer"
 	"github.com/JJDonald/KoiGo/internal/miaospeed"
 	"github.com/JJDonald/KoiGo/internal/migrate"
+	"github.com/JJDonald/KoiGo/internal/scheduler"
 	"github.com/JJDonald/KoiGo/internal/store"
 )
 
@@ -48,7 +52,9 @@ var (
 	errSendBackoffStore = errors.New("telegram: send backoff store error")
 )
 
-// ServiceOptions configures an M12 Telegram Bot core runtime Service.
+// ServiceOptions configures an M12/M13 Telegram Bot core runtime Service.
+// When Admitter, Scheduler, Broker, and SourceReader are supplied (and PreviewOnly is false),
+// the service runs the full M13 text closed loop; otherwise it runs in M12 preview-only mode.
 type ServiceOptions struct {
 	Config            config.ResolvedTelegramConfig
 	Store             *store.Store
@@ -65,6 +71,18 @@ type ServiceOptions struct {
 	RetryBaseDelay    time.Duration         // optional transient poll retry base delay (default 50ms)
 	RetryMaxDelay     time.Duration         // optional transient poll retry max delay (default 2s)
 	LongIdleThreshold time.Duration         // optional long-idle cursor re-anchor threshold (default DefaultLongIdleResetThreshold)
+
+	// Optional M13 execution runtime dependencies (when omitted, Service stays in M12 preview-only mode).
+	PreviewOnly         bool
+	Admitter            *command.Admitter
+	Scheduler           *scheduler.Scheduler
+	Broker              *events.Broker
+	Health              *health.Tracker
+	SourceReader        command.SourceReader
+	SubconverterPolicy  *importer.SubconverterPolicy
+	SubStoreAliases     []string // optional enabled Sub-Store resource aliases configured on serve
+	RuntimeDiagnostics  []RuntimeDiagnostic
+	ProgressMinInterval time.Duration // optional override for tests (defaults to Config.ProgressMinInterval or 3s)
 }
 
 // ServiceStats holds thread-safe, strictly sanitized operational counters.
@@ -82,6 +100,16 @@ type ServiceStats struct {
 	SessionsExpired   int64
 	MessagesSent      int64
 	MessagesEdited    int64
+	PreparesStarted   int64
+	PreparesSucceeded int64
+	PreparesBlocked   int64
+	TasksAdmitted     int64
+	TasksReplayed     int64
+	TasksCancelled    int64
+	ResultsDelivered  int64
+	ResultsSuppressed int64
+	GetFileCalls      int64
+	FileDownloads     int64
 }
 
 type atomicStats struct {
@@ -98,6 +126,16 @@ type atomicStats struct {
 	sessionsExpired   atomic.Int64
 	messagesSent      atomic.Int64
 	messagesEdited    atomic.Int64
+	preparesStarted   atomic.Int64
+	preparesSucceeded atomic.Int64
+	preparesBlocked   atomic.Int64
+	tasksAdmitted     atomic.Int64
+	tasksReplayed     atomic.Int64
+	tasksCancelled    atomic.Int64
+	resultsDelivered  atomic.Int64
+	resultsSuppressed atomic.Int64
+	getFileCalls      atomic.Int64
+	fileDownloads     atomic.Int64
 }
 
 func (a *atomicStats) snapshot() ServiceStats {
@@ -115,6 +153,16 @@ func (a *atomicStats) snapshot() ServiceStats {
 		SessionsExpired:   a.sessionsExpired.Load(),
 		MessagesSent:      a.messagesSent.Load(),
 		MessagesEdited:    a.messagesEdited.Load(),
+		PreparesStarted:   a.preparesStarted.Load(),
+		PreparesSucceeded: a.preparesSucceeded.Load(),
+		PreparesBlocked:   a.preparesBlocked.Load(),
+		TasksAdmitted:     a.tasksAdmitted.Load(),
+		TasksReplayed:     a.tasksReplayed.Load(),
+		TasksCancelled:    a.tasksCancelled.Load(),
+		ResultsDelivered:  a.resultsDelivered.Load(),
+		ResultsSuppressed: a.resultsSuppressed.Load(),
+		GetFileCalls:      a.getFileCalls.Load(),
+		FileDownloads:     a.fileDownloads.Load(),
 	}
 }
 
@@ -129,6 +177,19 @@ type Service struct {
 	catalog    *migrate.StaticCatalog
 	resolver   *command.Resolver
 	client     BotAPI
+	fileClient FileBotAPI
+
+	// Optional M13 execution runtime components.
+	previewOnly         bool
+	admitter            *command.Admitter
+	scheduler           *scheduler.Scheduler
+	broker              *events.Broker
+	health              *health.Tracker
+	sourceReader        command.SourceReader
+	subconverterPolicy  importer.SubconverterPolicy
+	subStoreAliases     []string
+	runtimeDiagnostics  []RuntimeDiagnostic
+	progressMinInterval time.Duration
 
 	botKeyHash     string
 	callbackSecret []byte
@@ -148,8 +209,9 @@ type Service struct {
 	tokenRedactor    *miaospeed.Redactor
 	endpointRedactor *miaospeed.Redactor
 
-	sessions *sessionManager
-	stats    atomicStats
+	sessions     *sessionManager
+	statusPanels *statusPanelManager
+	stats        atomicStats
 
 	lifecycleMu    sync.Mutex
 	started        bool
@@ -160,6 +222,10 @@ type Service struct {
 	outboundCancel context.CancelFunc
 	retryCtx       context.Context
 	retryCancel    context.CancelFunc
+	prepareCtx     context.Context
+	prepareCancel  context.CancelFunc
+	subCtx         context.Context
+	subCancel      context.CancelFunc
 
 	ready          atomic.Bool
 	shuttingDown   atomic.Bool
@@ -169,10 +235,17 @@ type Service struct {
 	dispatchMu     sync.Mutex
 	dispatchClosed bool
 	handlerWG      sync.WaitGroup
+	bgWG           sync.WaitGroup
 
 	// testBeforeDispatch is an optional unexported hook (nil in production) invoked
 	// immediately before handling an update inside a worker goroutine.
 	testBeforeDispatch func(Update)
+	// testBeforeAdmit is an optional unexported hook (nil in production) for deterministic
+	// Confirm-vs-Cancel / lock-wait tests in M13.
+	testBeforeAdmit func(sessionID string)
+	// testBeforeResultPage is an optional unexported hook (nil in production) invoked before
+	// each terminal result page delivery for deterministic mid-delivery revocation tests (A21).
+	testBeforeResultPage func(taskID, backendID string, pageIndex int)
 }
 
 // NewService constructs a validated M12 Telegram Bot Service without performing network I/O.
@@ -268,38 +341,84 @@ func NewService(opts ServiceOptions) (*Service, error) {
 	tokenRedactor, endpointRedactor := buildTelegramRedactors(cfg.Token, cfg.HTTPProxy)
 	outboundCtx, outboundCancel := context.WithCancel(context.Background())
 	retryCtx, retryCancel := context.WithCancel(outboundCtx)
+	prepareCtx, prepareCancel := context.WithCancel(outboundCtx)
+	subCtx, subCancel := context.WithCancel(outboundCtx)
+
+	progressInterval := opts.ProgressMinInterval
+	if progressInterval <= 0 {
+		progressInterval = cfg.ProgressMinInterval
+	}
+	if progressInterval <= 0 {
+		progressInterval = config.DefaultTelegramProgressMinInterval
+	}
+	var subCvtPolicy importer.SubconverterPolicy
+	if opts.SubconverterPolicy != nil {
+		subCvtPolicy = *opts.SubconverterPolicy
+	} else {
+		subCvtPolicy = importer.SubconverterPolicy{
+			Enabled:     false,
+			BuiltinMode: opts.Catalog != nil && opts.Catalog.SubconverterHasBuiltin,
+		}
+	}
+	var fileClient FileBotAPI
+	if fc, ok := client.(FileBotAPI); ok {
+		fileClient = fc
+	}
 
 	return &Service{
-		cfg:               cfg,
-		botID:             cfg.ExpectedBotID,
-		store:             opts.Store,
-		authorizer:        opts.Authorizer,
-		catalog:           opts.Catalog,
-		resolver:          opts.Resolver,
-		client:            client,
-		botKeyHash:        ComputeBotKeyHash(cfg.HMACRoot, cfg.ExpectedBotID),
-		callbackSecret:    config.DeriveTelegramDomainSecret(cfg.HMACRoot, config.TelegramHMACDomainCallback),
-		sessionSecret:     config.DeriveTelegramDomainSecret(cfg.HMACRoot, config.TelegramHMACDomainSession),
-		idemSecret:        config.DeriveTelegramDomainSecret(cfg.HMACRoot, config.TelegramHMACDomainIdempotency),
-		clock:             opts.Clock,
-		pageSize:          pageSize,
-		previewItems:      previewItems,
-		compatInfo:        compat,
-		retryBaseDelay:    retryBase,
-		retryMaxDelay:     retryMax,
-		longIdleThreshold: longIdleThreshold,
-		logger:            opts.Logger,
-		tokenRedactor:     tokenRedactor,
-		endpointRedactor:  endpointRedactor,
-		sessions:          newSessionManager(),
-		outboundCtx:       outboundCtx,
-		outboundCancel:    outboundCancel,
-		retryCtx:          retryCtx,
-		retryCancel:       retryCancel,
-		errCh:             make(chan error, 1),
-		maxWorkers:        workerCount,
-		workerSem:         make(chan struct{}, workerCount),
+		cfg:                 cfg,
+		botID:               cfg.ExpectedBotID,
+		store:               opts.Store,
+		authorizer:          opts.Authorizer,
+		catalog:             opts.Catalog,
+		resolver:            opts.Resolver,
+		client:              client,
+		fileClient:          fileClient,
+		previewOnly:         opts.PreviewOnly,
+		admitter:            opts.Admitter,
+		scheduler:           opts.Scheduler,
+		broker:              opts.Broker,
+		health:              opts.Health,
+		sourceReader:        opts.SourceReader,
+		subconverterPolicy:  subCvtPolicy,
+		subStoreAliases:     append([]string(nil), opts.SubStoreAliases...),
+		runtimeDiagnostics:  append([]RuntimeDiagnostic(nil), opts.RuntimeDiagnostics...),
+		progressMinInterval: progressInterval,
+		botKeyHash:          ComputeBotKeyHash(cfg.HMACRoot, cfg.ExpectedBotID),
+		callbackSecret:      config.DeriveTelegramDomainSecret(cfg.HMACRoot, config.TelegramHMACDomainCallback),
+		sessionSecret:       config.DeriveTelegramDomainSecret(cfg.HMACRoot, config.TelegramHMACDomainSession),
+		idemSecret:          config.DeriveTelegramDomainSecret(cfg.HMACRoot, config.TelegramHMACDomainIdempotency),
+		clock:               opts.Clock,
+		pageSize:            pageSize,
+		previewItems:        previewItems,
+		compatInfo:          compat,
+		retryBaseDelay:      retryBase,
+		retryMaxDelay:       retryMax,
+		longIdleThreshold:   longIdleThreshold,
+		logger:              opts.Logger,
+		tokenRedactor:       tokenRedactor,
+		endpointRedactor:    endpointRedactor,
+		sessions:            newSessionManager(),
+		statusPanels:        newStatusPanelManager(),
+		outboundCtx:         outboundCtx,
+		outboundCancel:      outboundCancel,
+		retryCtx:            retryCtx,
+		retryCancel:         retryCancel,
+		prepareCtx:          prepareCtx,
+		prepareCancel:       prepareCancel,
+		subCtx:              subCtx,
+		subCancel:           subCancel,
+		errCh:               make(chan error, 1),
+		maxWorkers:          workerCount,
+		workerSem:           make(chan struct{}, workerCount),
 	}, nil
+}
+
+// isExecutionEnabled reports whether M13 real execution (Prepare -> Confirm -> Admit ->
+// shared Scheduler/Broker -> safe text result delivery) is active on this Service.
+// When false, Service operates strictly in M12 preview-only mode.
+func (s *Service) isExecutionEnabled() bool {
+	return s != nil && !s.previewOnly && s.admitter != nil && s.scheduler != nil && s.broker != nil && s.sourceReader != nil
 }
 
 // Start runs strict fail-closed preflight checks and, only if all checks pass,
@@ -429,6 +548,9 @@ func (s *Service) BeginShutdown() {
 	if s.retryCancel != nil {
 		s.retryCancel()
 	}
+	if s.prepareCancel != nil {
+		s.prepareCancel()
+	}
 
 	s.lifecycleMu.Lock()
 	cancel := s.pollCancel
@@ -470,12 +592,19 @@ func (s *Service) Shutdown(ctx context.Context) error {
 	s.dispatchClosed = true
 	s.dispatchMu.Unlock()
 
-	// Clear all in-memory interactive sessions before draining or returning.
+	// Cancel Broker subscriptions and clear all in-memory interactive sessions & status panels.
+	if s.subCancel != nil {
+		s.subCancel()
+	}
 	s.sessions.clearAll()
+	if s.statusPanels != nil {
+		s.statusPanels.clearAll()
+	}
 
 	drainDone := make(chan struct{})
 	go func() {
 		s.handlerWG.Wait()
+		s.bgWG.Wait()
 		close(drainDone)
 	}()
 

@@ -31,11 +31,14 @@ import (
 
 // serveRuntimeHooks carries optional in-process test dependency injection hooks.
 // Production CLI calls always pass the zero value so Telegram targets the official
-// HTTPS Bot API endpoint (telegram.DefaultAPIBaseURL) with default real-time settings.
+// HTTPS Bot API endpoint (telegram.DefaultAPIBaseURL) with full formal M13 execution runtime.
 type serveRuntimeHooks struct {
-	telegramClientFactory func(config.ResolvedTelegramConfig) (telegram.BotAPI, error)
-	telegramClock         func() time.Time
-	telegramPageSize      int
+	telegramClientFactory    func(config.ResolvedTelegramConfig) (telegram.BotAPI, error)
+	telegramSourceReader     func(*importer.Service) command.SourceReader
+	telegramClock            func() time.Time
+	telegramPageSize         int
+	telegramProgressInterval time.Duration
+	telegramPreviewOnly      bool
 }
 
 type lockedWriter struct {
@@ -178,6 +181,24 @@ func serveCommandWithHooks(ctx context.Context, args []string, stdout, stderr io
 			recRep.RecoveredTasks, recRep.InterruptedUnits, recRep.CancelledUnits, recRep.ReleasedQuotaRows)
 	}
 
+	broker := events.NewBroker(cfg.SSEBufferSize)
+	tracker := health.NewTracker(cfg.HealthFailThresh, cfg.HealthSuccThresh)
+	sched, err := scheduler.New(st, broker, tracker, cfg.GlobalConcurrency, cfg.Backends)
+	if err != nil {
+		fmt.Fprintf(safeStderr, "serve: init scheduler: %v\n", err)
+		return exitFailed
+	}
+
+	imp, err := importer.New(importer.Options{
+		Subscription:      cfg.SubscriptionImport,
+		SubStore:          cfg.SubStore,
+		SubStoreAuthToken: cfg.SubStoreAuthToken,
+	})
+	if err != nil {
+		fmt.Fprintf(safeStderr, "serve: init importer: %v\n", err)
+		return exitFailed
+	}
+
 	var tgSvc *telegram.Service
 	if cfg.Telegram.Enabled {
 		catalog, err := migrate.LoadStaticCatalog(migrate.Options{
@@ -190,6 +211,12 @@ func serveCommandWithHooks(ctx context.Context, args []string, stdout, stderr io
 		}
 		compatInfo := telegram.ExtractBotCompatibility(cfg.Telegram.CatalogPath, catalog)
 
+		rtDiags, alignErr := telegram.ValidateRuntimeAlignment(cfg, catalog)
+		if alignErr != nil {
+			fmt.Fprintf(safeStderr, "serve: telegram runtime config alignment failed: %s\n", sanitizeTelegramErr(cfg.Telegram, alignErr))
+			return exitFailed
+		}
+
 		tgAuth, err := access.NewTelegramAuthorizer(st, cfg.Telegram.Keys, cfg.Telegram.Policy.Access)
 		if err != nil {
 			fmt.Fprintf(safeStderr, "serve: init telegram authorizer: %s\n", sanitizeTelegramErr(cfg.Telegram, err))
@@ -199,6 +226,39 @@ func serveCommandWithHooks(ctx context.Context, args []string, stdout, stderr io
 		if err != nil {
 			fmt.Fprintf(safeStderr, "serve: init telegram command resolver: %s\n", sanitizeTelegramErr(cfg.Telegram, err))
 			return exitFailed
+		}
+
+		// Formal serve config-driven M13 execution assembly (§1.5):
+		// AdmitPolicy, SubconverterPolicy, Admitter, and Resolver.BindExecutionRuntime all share
+		// the exact same Scheduler, Store, Broker, HealthTracker, and Importer.
+		admitPolicy := telegram.BuildAdmitPolicy(cfg)
+		subCvtPolicy := telegram.BuildSubconverterPolicy(cfg, catalog)
+		tgIdemSecret := cfg.Telegram.DeriveDomainSecret(config.TelegramHMACDomainIdempotency)
+		admitter, err := command.NewAdmitter(catalog, tgAuth, cfg.Telegram.Keys, sched, st, tgIdemSecret, admitPolicy)
+		if err != nil {
+			fmt.Fprintf(safeStderr, "serve: init telegram admitter: %s\n", sanitizeTelegramErr(cfg.Telegram, err))
+			return exitFailed
+		}
+		resolver.BindExecutionRuntime(sched, st, tgIdemSecret, admitPolicy)
+
+		var srcReader command.SourceReader
+		if hooks.telegramSourceReader != nil {
+			srcReader = hooks.telegramSourceReader(imp)
+		} else {
+			srcReader, err = command.NewImporterSourceReader(imp)
+			if err != nil {
+				fmt.Fprintf(safeStderr, "serve: init telegram source reader: %s\n", sanitizeTelegramErr(cfg.Telegram, err))
+				return exitFailed
+			}
+		}
+
+		var subStoreAliases []string
+		if cfg.SubStore.Enabled {
+			for _, res := range cfg.SubStore.Resources {
+				if id := strings.TrimSpace(res.ID); id != "" {
+					subStoreAliases = append(subStoreAliases, id)
+				}
+			}
 		}
 
 		var tgClient telegram.BotAPI
@@ -211,16 +271,26 @@ func serveCommandWithHooks(ctx context.Context, args []string, stdout, stderr io
 		}
 
 		tgSvc, err = telegram.NewService(telegram.ServiceOptions{
-			Config:         cfg.Telegram,
-			Store:          st,
-			Authorizer:     tgAuth,
-			Catalog:        catalog,
-			Resolver:       resolver,
-			CompatOverride: &compatInfo,
-			Client:         tgClient,
-			Logger:         safeStderr,
-			Clock:          hooks.telegramClock,
-			PageSize:       hooks.telegramPageSize,
+			Config:              cfg.Telegram,
+			Store:               st,
+			Authorizer:          tgAuth,
+			Catalog:             catalog,
+			Resolver:            resolver,
+			CompatOverride:      &compatInfo,
+			Client:              tgClient,
+			Logger:              safeStderr,
+			Clock:               hooks.telegramClock,
+			PageSize:            hooks.telegramPageSize,
+			PreviewOnly:         hooks.telegramPreviewOnly,
+			Admitter:            admitter,
+			Scheduler:           sched,
+			Broker:              broker,
+			Health:              tracker,
+			SourceReader:        srcReader,
+			SubconverterPolicy:  &subCvtPolicy,
+			SubStoreAliases:     subStoreAliases,
+			RuntimeDiagnostics:  rtDiags,
+			ProgressMinInterval: hooks.telegramProgressInterval,
 		})
 		if err != nil {
 			fmt.Fprintf(safeStderr, "serve: init telegram service: %s\n", sanitizeTelegramErr(cfg.Telegram, err))
@@ -228,34 +298,12 @@ func serveCommandWithHooks(ctx context.Context, args []string, stdout, stderr io
 		}
 	}
 
-	broker := events.NewBroker(cfg.SSEBufferSize)
-	tracker := health.NewTracker(cfg.HealthFailThresh, cfg.HealthSuccThresh)
-	sched, err := scheduler.New(st, broker, tracker, cfg.GlobalConcurrency, cfg.Backends)
-	if err != nil {
-		fmt.Fprintf(safeStderr, "serve: init scheduler: %v\n", err)
-		return exitFailed
-	}
 	sched.Start()
 
 	var prober *health.Prober
 	if cfg.HealthEnabled {
 		prober = health.NewProber(tracker, sched.ProbeTargets(), cfg.HealthInterval, cfg.HealthTimeout, nil)
 		prober.Start(ctx)
-	}
-
-	imp, err := importer.New(importer.Options{
-		Subscription:      cfg.SubscriptionImport,
-		SubStore:          cfg.SubStore,
-		SubStoreAuthToken: cfg.SubStoreAuthToken,
-	})
-	if err != nil {
-		if prober != nil {
-			prober.Stop()
-		}
-		sched.BeginShutdown()
-		_ = sched.Shutdown(context.Background())
-		fmt.Fprintf(safeStderr, "serve: init importer: %v\n", err)
-		return exitFailed
 	}
 
 	apiSrv := api.NewServer(api.Options{

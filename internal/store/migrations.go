@@ -8,7 +8,7 @@ import (
 )
 
 // CurrentSchemaVersion is the latest SQLite schema version supported by this binary.
-const CurrentSchemaVersion = 7
+const CurrentSchemaVersion = 8
 
 type migration struct {
 	version int
@@ -284,6 +284,32 @@ var schemaMigrations = []migration{
 			);`,
 			`CREATE INDEX IF NOT EXISTS idx_telegram_send_backoffs_bot_until
 				ON telegram_send_backoffs(bot_key_hash, retry_not_before);`,
+		},
+	},
+	{
+		version: 8,
+		stmts: []string{
+			`ALTER TABLE telegram_session_receipts ADD COLUMN task_id TEXT NOT NULL DEFAULT '';`,
+			`ALTER TABLE telegram_origin_receipts ADD COLUMN task_id TEXT NOT NULL DEFAULT '';`,
+			`CREATE INDEX IF NOT EXISTS idx_telegram_session_receipts_task
+				ON telegram_session_receipts(bot_key_hash, task_id);`,
+			`CREATE TABLE telegram_result_deliveries (
+				bot_key_hash TEXT NOT NULL,
+				task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+				dest_hash TEXT NOT NULL,
+				backend_id TEXT NOT NULL,
+				page_index INTEGER NOT NULL CHECK(page_index >= 0),
+				render_version TEXT NOT NULL,
+				owner_id TEXT NOT NULL,
+				delivery_status TEXT NOT NULL,
+				last_seq INTEGER NOT NULL DEFAULT 0 CHECK(last_seq >= 0),
+				retry_not_before INTEGER NOT NULL DEFAULT 0 CHECK(retry_not_before >= 0),
+				created_at INTEGER NOT NULL,
+				updated_at INTEGER NOT NULL,
+				PRIMARY KEY(bot_key_hash, task_id, dest_hash, backend_id, page_index, render_version)
+			);`,
+			`CREATE INDEX IF NOT EXISTS idx_telegram_result_deliveries_owner_task
+				ON telegram_result_deliveries(bot_key_hash, owner_id, task_id);`,
 		},
 	},
 }
