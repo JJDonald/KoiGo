@@ -163,6 +163,7 @@ type Service struct {
 	ready          atomic.Bool
 	shuttingDown   atomic.Bool
 	errCh          chan error
+	maxWorkers     int
 	workerSem      chan struct{}
 	dispatchMu     sync.Mutex
 	dispatchClosed bool
@@ -295,6 +296,7 @@ func NewService(opts ServiceOptions) (*Service, error) {
 		retryCtx:          retryCtx,
 		retryCancel:       retryCancel,
 		errCh:             make(chan error, 1),
+		maxWorkers:        workerCount,
 		workerSem:         make(chan struct{}, workerCount),
 	}, nil
 }
@@ -581,6 +583,10 @@ func (s *Service) sendTextMessage(
 	if err != nil {
 		s.logf("sendMessage failed: %s", s.redactErr(err))
 		return Message{}, err
+	}
+	if msg.MessageID <= 0 || msg.Chat.ID != scope.ChatID {
+		s.logf("sendMessage returned invalid or mismatched message identity")
+		return Message{}, ErrUncertainResponse
 	}
 	s.stats.messagesSent.Add(1)
 	return msg, nil

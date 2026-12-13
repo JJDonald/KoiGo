@@ -153,6 +153,44 @@ func (f *failOnceReplyBotAPI) AnswerCallbackQuery(ctx context.Context, params te
 	return f.base.AnswerCallbackQuery(ctx, params)
 }
 
+// invalidIdentityBotAPI wraps a BotAPI to return zero/mismatched telegram.Message with nil error
+// on targeted SendMessage/EditMessageText calls, exercising session-layer R04-B defense-in-depth.
+type invalidIdentityBotAPI struct {
+	base           telegram.BotAPI
+	corruptSendMsg atomic.Bool
+	corruptEditMsg atomic.Bool
+}
+
+func (w *invalidIdentityBotAPI) GetMe(ctx context.Context) (telegram.User, error) {
+	return w.base.GetMe(ctx)
+}
+
+func (w *invalidIdentityBotAPI) GetWebhookInfo(ctx context.Context) (telegram.WebhookInfo, error) {
+	return w.base.GetWebhookInfo(ctx)
+}
+
+func (w *invalidIdentityBotAPI) GetUpdates(ctx context.Context, params telegram.GetUpdatesParams) ([]telegram.Update, error) {
+	return w.base.GetUpdates(ctx, params)
+}
+
+func (w *invalidIdentityBotAPI) SendMessage(ctx context.Context, params telegram.SendMessageParams) (telegram.Message, error) {
+	if w.corruptSendMsg.CompareAndSwap(true, false) {
+		return telegram.Message{}, nil
+	}
+	return w.base.SendMessage(ctx, params)
+}
+
+func (w *invalidIdentityBotAPI) EditMessageText(ctx context.Context, params telegram.EditMessageTextParams) (telegram.Message, error) {
+	if w.corruptEditMsg.CompareAndSwap(true, false) {
+		return telegram.Message{MessageID: params.MessageID + 1, Chat: telegram.Chat{ID: params.ChatID}}, nil
+	}
+	return w.base.EditMessageText(ctx, params)
+}
+
+func (w *invalidIdentityBotAPI) AnswerCallbackQuery(ctx context.Context, params telegram.AnswerCallbackQueryParams) error {
+	return w.base.AnswerCallbackQuery(ctx, params)
+}
+
 func waitUntil(t *testing.T, timeout time.Duration, desc string, pred func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
@@ -1146,14 +1184,14 @@ func TestM12_R03_CrossRestartOriginDedupAndBoundedCleanup(t *testing.T) {
 		}
 		_ = os.Chmod(v4DBPath, 0o600)
 
-		// Reopen via store.Open -> real v4 -> v5 schema upgrade!
+		// Reopen via store.Open -> real v4 -> current schema (v6) upgrade!
 		upgradedStore, err := store.Open(ctx, v4DBPath)
 		if err != nil {
-			t.Fatalf("store.Open upgrading v4 -> v5: %v", err)
+			t.Fatalf("store.Open upgrading v4 -> v%d: %v", store.CurrentSchemaVersion, err)
 		}
 		defer func() { _ = upgradedStore.Close() }()
-		if ver, err := upgradedStore.SchemaVersion(ctx); err != nil || ver != 5 {
-			t.Fatalf("expected upgraded schema version 5, got ver=%d err=%v", ver, err)
+		if ver, err := upgradedStore.SchemaVersion(ctx); err != nil || ver != store.CurrentSchemaVersion {
+			t.Fatalf("expected upgraded schema version %d, got ver=%d err=%v", store.CurrentSchemaVersion, ver, err)
 		}
 
 		// Start real Service + strict-offset fakeapi on the v4->v5 upgraded DB.
@@ -1693,6 +1731,256 @@ func TestM12_R04_PanelEdit429RecoveryAndConsistency(t *testing.T) {
 		assertZeroForbiddenAndNegativeOffsets(t, snap)
 	})
 
+	t.Run("R04B_EmptyObjectAndMismatchedIdentity_InitialSendAndEdit_DeliveryUnknown", func(t *testing.T) {
+		h := newM12Harness(t, m12HarnessOptions{ExtraBackends: 18})
+		h.fakeSrv.SetStrictOffsetMode(true)
+		ctx := context.Background()
+		svc := h.newService(nil)
+		if err := svc.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = svc.Shutdown(ctx) }()
+
+		cbSecret := config.DeriveTelegramDomainSecret(h.hmacRoot, config.TelegramHMACDomainCallback)
+		idemSecret := config.DeriveTelegramDomainSecret(h.hmacRoot, config.TelegramHMACDomainIdempotency)
+		const lockedPanelNotice = "上次面板更新结果未确认，为避免重复操作已锁定当前面板，请重新发送指令"
+
+		// 1. FaultOKTrueEmptyObject ({"ok":true,"result":{}}) on initial sendMessage:
+		//    ActiveSessionCount==0, origin & session delivery_status=="unknown", update=="delivery_unknown",
+		//    zero blind resend on redelivery of same origin!
+		h.fakeSrv.EnqueueSendMessageFault(fakeapi.FaultOKTrueEmptyObject())
+		h.fakeSrv.PushUpdates(dmMessageUpdate(1, 2701, m12UserBUID, "/test"))
+		waitAudit(t, h.fakeSrv, "R04-B empty object initial sendMessage", func(a fakeapi.AuditSnapshot) bool {
+			return a.SendMessageCalls == 1 &&
+				len(a.GetUpdatesPayloads) >= 1 &&
+				a.GetUpdatesPayloads[len(a.GetUpdatesPayloads)-1].Offset == 2 &&
+				containsInt64(a.ConfirmedUpdateIDs, 1)
+		})
+		time.Sleep(100 * time.Millisecond)
+		if svc.ActiveSessionCount() != 0 {
+			t.Fatalf("expected 0 active sessions after ok=true result={} sendMessage, got %d", svc.ActiveSessionCount())
+		}
+		if got := h.fakeSrv.Audit().SendMessageCalls; got != 1 {
+			t.Fatalf("ok=true result={} initial sendMessage triggered retry: calls=%d want 1", got)
+		}
+		upd1, found, err := h.st.GetTelegramUpdateReceipt(ctx, svc.BotKeyHash(), 1)
+		if err != nil || !found || upd1.Outcome != store.TelegramUpdateOutcomeDeliveryUnknown {
+			t.Fatalf("expected update 1 outcome=delivery_unknown, got found=%t %+v err=%v", found, upd1, err)
+		}
+		orig2701Key := telegram.ComputeOriginMessageKey(idemSecret, m12BotID, m12UserBUID, 0, 2701)
+		orig2701, found, err := h.st.GetTelegramOriginReceipt(ctx, svc.BotKeyHash(), orig2701Key)
+		if err != nil || !found || orig2701.DeliveryStatus != store.TelegramDeliveryUnknown {
+			t.Fatalf("expected origin 2701 delivery_status=unknown, got found=%t %+v err=%v", found, orig2701, err)
+		}
+		sess2701, found, err := h.st.GetTelegramSessionReceipt(ctx, svc.BotKeyHash(), orig2701.SessionID)
+		if err != nil || !found || sess2701.DeliveryStatus != store.TelegramDeliveryUnknown {
+			t.Fatalf("expected session 2701 delivery_status=unknown, got found=%t %+v err=%v", found, sess2701, err)
+		}
+
+		// Re-deliver same origin 2701 + sentinel /version -> 0 new panels!
+		h.fakeSrv.PushUpdates(
+			dmMessageUpdate(2, 2701, m12UserBUID, "/test"),
+			dmMessageUpdate(3, 2799, m12GuestUID, "/version"),
+		)
+		snap := waitAudit(t, h.fakeSrv, "R04-B redelivered origin 2701 blocked + sentinel", func(a fakeapi.AuditSnapshot) bool {
+			return a.SendMessageCalls == 2 &&
+				len(a.GetUpdatesPayloads) >= 1 &&
+				a.GetUpdatesPayloads[len(a.GetUpdatesPayloads)-1].Offset == 4 &&
+				containsInt64(a.ConfirmedUpdateIDs, 3)
+		})
+		if snap.SendMessageCalls != 2 || snap.SentMessages[1].Params.ReplyMarkup != nil || svc.ActiveSessionCount() != 0 {
+			t.Fatalf("origin 2701 blind-resent after empty-object delivery_unknown: sends=%d active=%d", snap.SendMessageCalls, svc.ActiveSessionCount())
+		}
+
+		// 2. FaultOKTrueEmptyObject ({"ok":true,"result":{}}) on editMessageText:
+		//    zero replacement panel, delivery_unknown persisted, clicking old panel Cancel returns honest locked notice!
+		h.fakeSrv.PushUpdates(dmMessageUpdate(4, 2702, m12UserBUID, "/test"))
+		snap = waitAudit(t, h.fakeSrv, "R04-B panel for empty object edit", func(a fakeapi.AuditSnapshot) bool {
+			return a.SendMessageCalls == 3
+		})
+		panelEmpty := snap.SentMessages[2]
+		emptyNext := findButtonData(t, panelEmpty.Params.ReplyMarkup, "下一页")
+		emptyCancel := findButtonData(t, panelEmpty.Params.ReplyMarkup, "取消")
+		emptyTok, ok := telegram.VerifyCallbackToken(cbSecret, m12BotID, emptyNext)
+		if !ok {
+			t.Fatal("VerifyCallbackToken(emptyNext) failed")
+		}
+
+		h.fakeSrv.EnqueueEditMessageTextFault(fakeapi.FaultOKTrueEmptyObject())
+		h.fakeSrv.PushUpdates(callbackUpdate(5, "cb_r04b_empty_edit", m12UserBUID, m12UserBUID, "private", 0, panelEmpty.MessageID, emptyNext))
+		waitUntil(t, 3*time.Second, "R04-B session delivery_status=unknown on empty-object edit", func() bool {
+			rec, f, gErr := h.st.GetTelegramSessionReceipt(ctx, svc.BotKeyHash(), emptyTok.SessionID)
+			return gErr == nil && f && rec.DeliveryStatus == store.TelegramDeliveryUnknown
+		})
+		waitUntil(t, 2*time.Second, "R04-B update 5 outcome=delivery_unknown on empty-object edit", func() bool {
+			rec, f, gErr := h.st.GetTelegramUpdateReceipt(ctx, svc.BotKeyHash(), 5)
+			return gErr == nil && f && rec.Outcome == store.TelegramUpdateOutcomeDeliveryUnknown
+		})
+		time.Sleep(100 * time.Millisecond)
+		snap = h.fakeSrv.Audit()
+		if snap.EditMessageTextCalls != 1 || snap.SendMessageCalls != 3 {
+			t.Fatalf("empty-object edit must not retry or send replacement panel: edits=%d sends=%d", snap.EditMessageTextCalls, snap.SendMessageCalls)
+		}
+		h.fakeSrv.PushUpdates(callbackUpdate(6, "cb_r04b_empty_cancel", m12UserBUID, m12UserBUID, "private", 0, panelEmpty.MessageID, emptyCancel))
+		snap = waitAudit(t, h.fakeSrv, "R04-B locked panel answer after empty-object edit", func(a fakeapi.AuditSnapshot) bool {
+			return a.AnswerCallbackCalls == 2
+		})
+		if got := snap.AnsweredCallbacks[1].Params.Text; got != lockedPanelNotice || strings.Contains(got, "请操作最新面板") {
+			t.Fatalf("expected honest locked-panel answer %q, got %q", lockedPanelNotice, got)
+		}
+		if snap.EditMessageTextCalls != 1 || snap.SendMessageCalls != 3 {
+			t.Fatalf("locked panel mutated after empty-object edit: edits=%d sends=%d", snap.EditMessageTextCalls, snap.SendMessageCalls)
+		}
+
+		// 3. Mismatched message_id via FaultOKTrueRawResult on editMessageText -> delivery_unknown, locked panel!
+		h.fakeSrv.PushUpdates(dmMessageUpdate(7, 2703, m12UserBUID, "/test"))
+		snap = waitAudit(t, h.fakeSrv, "R04-B panel for mismatched message_id edit", func(a fakeapi.AuditSnapshot) bool {
+			return a.SendMessageCalls == 4
+		})
+		panelBadMsg := snap.SentMessages[3]
+		badMsgNext := findButtonData(t, panelBadMsg.Params.ReplyMarkup, "下一页")
+		badMsgCancel := findButtonData(t, panelBadMsg.Params.ReplyMarkup, "取消")
+		badMsgTok, ok := telegram.VerifyCallbackToken(cbSecret, m12BotID, badMsgNext)
+		if !ok {
+			t.Fatal("VerifyCallbackToken(badMsgNext) failed")
+		}
+		h.fakeSrv.EnqueueEditMessageTextFault(fakeapi.FaultOKTrueRawResult(fmt.Sprintf(
+			`{"message_id":%d,"chat":{"id":%d,"type":"private"},"date":1734000000,"text":"wrong-msg-id"}`,
+			panelBadMsg.MessageID+999, m12UserBUID,
+		)))
+		h.fakeSrv.PushUpdates(callbackUpdate(8, "cb_r04b_bad_msgid_edit", m12UserBUID, m12UserBUID, "private", 0, panelBadMsg.MessageID, badMsgNext))
+		waitUntil(t, 3*time.Second, "R04-B session delivery_status=unknown on mismatched message_id edit", func() bool {
+			rec, f, gErr := h.st.GetTelegramSessionReceipt(ctx, svc.BotKeyHash(), badMsgTok.SessionID)
+			return gErr == nil && f && rec.DeliveryStatus == store.TelegramDeliveryUnknown
+		})
+		waitUntil(t, 2*time.Second, "R04-B update 8 outcome=delivery_unknown", func() bool {
+			rec, f, gErr := h.st.GetTelegramUpdateReceipt(ctx, svc.BotKeyHash(), 8)
+			return gErr == nil && f && rec.Outcome == store.TelegramUpdateOutcomeDeliveryUnknown
+		})
+		time.Sleep(100 * time.Millisecond)
+		snap = h.fakeSrv.Audit()
+		if snap.EditMessageTextCalls != 2 || snap.SendMessageCalls != 4 {
+			t.Fatalf("mismatched message_id edit must not send replacement panel: edits=%d sends=%d", snap.EditMessageTextCalls, snap.SendMessageCalls)
+		}
+		h.fakeSrv.PushUpdates(callbackUpdate(9, "cb_r04b_bad_msgid_cancel", m12UserBUID, m12UserBUID, "private", 0, panelBadMsg.MessageID, badMsgCancel))
+		snap = waitAudit(t, h.fakeSrv, "R04-B locked panel answer after mismatched message_id edit", func(a fakeapi.AuditSnapshot) bool {
+			return a.AnswerCallbackCalls == 4
+		})
+		if got := snap.AnsweredCallbacks[3].Params.Text; got != lockedPanelNotice || strings.Contains(got, "请操作最新面板") {
+			t.Fatalf("expected honest locked-panel answer %q, got %q", lockedPanelNotice, got)
+		}
+
+		// 4. Mismatched chat.id via FaultOKTrueRawResult on editMessageText -> delivery_unknown, locked panel!
+		h.fakeSrv.PushUpdates(dmMessageUpdate(10, 2704, m12UserBUID, "/test"))
+		snap = waitAudit(t, h.fakeSrv, "R04-B panel for mismatched chat_id edit", func(a fakeapi.AuditSnapshot) bool {
+			return a.SendMessageCalls == 5
+		})
+		panelBadChat := snap.SentMessages[4]
+		badChatNext := findButtonData(t, panelBadChat.Params.ReplyMarkup, "下一页")
+		badChatCancel := findButtonData(t, panelBadChat.Params.ReplyMarkup, "取消")
+		badChatTok, ok := telegram.VerifyCallbackToken(cbSecret, m12BotID, badChatNext)
+		if !ok {
+			t.Fatal("VerifyCallbackToken(badChatNext) failed")
+		}
+		h.fakeSrv.EnqueueEditMessageTextFault(fakeapi.FaultOKTrueRawResult(fmt.Sprintf(
+			`{"message_id":%d,"chat":{"id":%d,"type":"private"},"date":1734000000,"text":"wrong-chat-id"}`,
+			panelBadChat.MessageID, m12AdminUID,
+		)))
+		h.fakeSrv.PushUpdates(callbackUpdate(11, "cb_r04b_bad_chatid_edit", m12UserBUID, m12UserBUID, "private", 0, panelBadChat.MessageID, badChatNext))
+		waitUntil(t, 3*time.Second, "R04-B session delivery_status=unknown on mismatched chat.id edit", func() bool {
+			rec, f, gErr := h.st.GetTelegramSessionReceipt(ctx, svc.BotKeyHash(), badChatTok.SessionID)
+			return gErr == nil && f && rec.DeliveryStatus == store.TelegramDeliveryUnknown
+		})
+		waitUntil(t, 2*time.Second, "R04-B update 11 outcome=delivery_unknown", func() bool {
+			rec, f, gErr := h.st.GetTelegramUpdateReceipt(ctx, svc.BotKeyHash(), 11)
+			return gErr == nil && f && rec.Outcome == store.TelegramUpdateOutcomeDeliveryUnknown
+		})
+		time.Sleep(100 * time.Millisecond)
+		snap = h.fakeSrv.Audit()
+		if snap.EditMessageTextCalls != 3 || snap.SendMessageCalls != 5 {
+			t.Fatalf("mismatched chat.id edit must not send replacement panel: edits=%d sends=%d", snap.EditMessageTextCalls, snap.SendMessageCalls)
+		}
+		h.fakeSrv.PushUpdates(callbackUpdate(12, "cb_r04b_bad_chatid_cancel", m12UserBUID, m12UserBUID, "private", 0, panelBadChat.MessageID, badChatCancel))
+		snap = waitAudit(t, h.fakeSrv, "R04-B locked panel answer after mismatched chat.id edit", func(a fakeapi.AuditSnapshot) bool {
+			return a.AnswerCallbackCalls == 6
+		})
+		if got := snap.AnsweredCallbacks[5].Params.Text; got != lockedPanelNotice || strings.Contains(got, "请操作最新面板") {
+			t.Fatalf("expected honest locked-panel answer %q, got %q", lockedPanelNotice, got)
+		}
+		if snap.EditMessageTextCalls != 3 || snap.SendMessageCalls != 5 {
+			t.Fatalf("unexpected edit/send after mismatched chat.id lock: edits=%d sends=%d", snap.EditMessageTextCalls, snap.SendMessageCalls)
+		}
+		assertZeroForbiddenAndNegativeOffsets(t, snap)
+	})
+
+	t.Run("R04B_DefenseInDepth_CustomBotAPIReturnsEmptyOrMismatchedMessageWithNilErr", func(t *testing.T) {
+		h := newM12Harness(t, m12HarnessOptions{ExtraBackends: 18})
+		h.fakeSrv.SetStrictOffsetMode(true)
+		ctx := context.Background()
+
+		wrapper := &invalidIdentityBotAPI{base: h.client}
+		svc := h.newService(wrapper)
+		if err := svc.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = svc.Shutdown(ctx) }()
+
+		cbSecret := config.DeriveTelegramDomainSecret(h.hmacRoot, config.TelegramHMACDomainCallback)
+		idemSecret := config.DeriveTelegramDomainSecret(h.hmacRoot, config.TelegramHMACDomainIdempotency)
+		const lockedPanelNotice = "上次面板更新结果未确认，为避免重复操作已锁定当前面板，请重新发送指令"
+
+		// 1. Custom BotAPI returns Message{} with err==nil on initial sendMessage -> delivery_unknown, 0 active sessions.
+		wrapper.corruptSendMsg.Store(true)
+		h.fakeSrv.PushUpdates(dmMessageUpdate(1, 2751, m12UserBUID, "/test"))
+		waitUntil(t, 3*time.Second, "defense-in-depth initial send delivery_unknown", func() bool {
+			rec, f, gErr := h.st.GetTelegramUpdateReceipt(ctx, svc.BotKeyHash(), 1)
+			return gErr == nil && f && rec.Outcome == store.TelegramUpdateOutcomeDeliveryUnknown
+		})
+		if svc.ActiveSessionCount() != 0 {
+			t.Fatalf("expected 0 active sessions on custom BotAPI empty Message{}, got %d", svc.ActiveSessionCount())
+		}
+		oKey := telegram.ComputeOriginMessageKey(idemSecret, m12BotID, m12UserBUID, 0, 2751)
+		origRec, found, err := h.st.GetTelegramOriginReceipt(ctx, svc.BotKeyHash(), oKey)
+		if err != nil || !found || origRec.DeliveryStatus != store.TelegramDeliveryUnknown {
+			t.Fatalf("expected origin 2751 delivery_status=unknown, got found=%t %+v err=%v", found, origRec, err)
+		}
+
+		// 2. Custom BotAPI returns mismatched MessageID with err==nil on editMessageText -> locked panel, 0 replacement!
+		h.fakeSrv.PushUpdates(dmMessageUpdate(2, 2752, m12UserBUID, "/test"))
+		snap := waitAudit(t, h.fakeSrv, "defense-in-depth clean panel", func(a fakeapi.AuditSnapshot) bool {
+			return a.SendMessageCalls == 1
+		})
+		panel := snap.SentMessages[0]
+		nextBtn := findButtonData(t, panel.Params.ReplyMarkup, "下一页")
+		cancelBtn := findButtonData(t, panel.Params.ReplyMarkup, "取消")
+		tok, ok := telegram.VerifyCallbackToken(cbSecret, m12BotID, nextBtn)
+		if !ok {
+			t.Fatal("VerifyCallbackToken failed")
+		}
+
+		wrapper.corruptEditMsg.Store(true)
+		h.fakeSrv.PushUpdates(callbackUpdate(3, "cb_r04b_did_edit", m12UserBUID, m12UserBUID, "private", 0, panel.MessageID, nextBtn))
+		waitUntil(t, 3*time.Second, "defense-in-depth edit delivery_unknown", func() bool {
+			rec, f, gErr := h.st.GetTelegramSessionReceipt(ctx, svc.BotKeyHash(), tok.SessionID)
+			return gErr == nil && f && rec.DeliveryStatus == store.TelegramDeliveryUnknown
+		})
+		waitUntil(t, 2*time.Second, "defense-in-depth update 3 delivery_unknown", func() bool {
+			rec, f, gErr := h.st.GetTelegramUpdateReceipt(ctx, svc.BotKeyHash(), 3)
+			return gErr == nil && f && rec.Outcome == store.TelegramUpdateOutcomeDeliveryUnknown
+		})
+		h.fakeSrv.PushUpdates(callbackUpdate(4, "cb_r04b_did_cancel", m12UserBUID, m12UserBUID, "private", 0, panel.MessageID, cancelBtn))
+		snap = waitAudit(t, h.fakeSrv, "defense-in-depth locked panel answer", func(a fakeapi.AuditSnapshot) bool {
+			return a.AnswerCallbackCalls == 2
+		})
+		if got := snap.AnsweredCallbacks[1].Params.Text; got != lockedPanelNotice {
+			t.Fatalf("expected honest locked-panel answer %q, got %q", lockedPanelNotice, got)
+		}
+		if snap.SendMessageCalls != 1 {
+			t.Fatalf("expected 0 replacement panels, got SendMessageCalls=%d", snap.SendMessageCalls)
+		}
+		assertZeroForbiddenAndNegativeOffsets(t, snap)
+	})
+
 	t.Run("UnrecoverableEdit400_RecoversViaReplacementPanel_And_FallbackFailureExitsCleanly", func(t *testing.T) {
 		h := newM12Harness(t, m12HarnessOptions{ExtraBackends: 18})
 		ctx := context.Background()
@@ -1905,7 +2193,10 @@ func TestM12_R05_ProactiveLongIdleCursorAndStrictOffset(t *testing.T) {
 		defer func() { _ = svc.Shutdown(context.Background()) }()
 
 		snap := waitAudit(t, h.fakeSrv, "long-idle startup delivers 12 and confirms with offset 13", func(a fakeapi.AuditSnapshot) bool {
-			return a.SendMessageCalls == 1 && len(a.GetUpdatesPayloads) >= 2 && a.GetUpdatesPayloads[len(a.GetUpdatesPayloads)-1].Offset == 13
+			return a.SendMessageCalls == 1 &&
+				len(a.GetUpdatesPayloads) >= 2 &&
+				a.GetUpdatesPayloads[len(a.GetUpdatesPayloads)-1].Offset == 13 &&
+				containsInt64(a.ConfirmedUpdateIDs, 12)
 		})
 		if snap.GetUpdatesPayloads[0].Offset != 0 {
 			t.Fatalf("first getUpdates after 8-day idle MUST use offset=0 (NOT 901!), got %d", snap.GetUpdatesPayloads[0].Offset)
@@ -1974,7 +2265,10 @@ func TestM12_R05_ProactiveLongIdleCursorAndStrictOffset(t *testing.T) {
 		// 3. NOW push low re-randomized update_id=15 -> delivered with 0 drops, executed, cursor re-anchored to 16!
 		h.fakeSrv.PushUpdates(dmMessageUpdate(15, 9015, m12GuestUID, "/about"))
 		snap = waitAudit(t, h.fakeSrv, "low update 15 delivered and confirmed at offset 16", func(a fakeapi.AuditSnapshot) bool {
-			return a.SendMessageCalls == 2 && len(a.GetUpdatesPayloads) >= 1 && a.GetUpdatesPayloads[len(a.GetUpdatesPayloads)-1].Offset == 16
+			return a.SendMessageCalls == 2 &&
+				len(a.GetUpdatesPayloads) >= 1 &&
+				a.GetUpdatesPayloads[len(a.GetUpdatesPayloads)-1].Offset == 16 &&
+				containsInt64(a.ConfirmedUpdateIDs, 15)
 		})
 		if len(snap.DroppedBeforeDeliveryIDs) != 0 {
 			t.Fatalf("low update 15 dropped before delivery: %v", snap.DroppedBeforeDeliveryIDs)
@@ -2745,6 +3039,358 @@ func TestM12_R06_InitialSendMessage429Recovery(t *testing.T) {
 			t.Fatalf("expected strictly 1 origin and 1 session row after clean reclaim, got origin=%d session=%d", originCnt, sessCnt)
 		}
 		assertZeroForbiddenAndNegativeOffsets(t, snap)
+	})
+
+	t.Run("R06A_CrossRestartPreDelivery429Recovery_HonorsRemainingRetryAfter", func(t *testing.T) {
+		h := newM12Harness(t, m12HarnessOptions{})
+		h.fakeSrv.SetStrictOffsetMode(true)
+		ctx := context.Background()
+
+		svc1 := h.newService(nil)
+		if err := svc1.Start(ctx); err != nil {
+			t.Fatalf("Start svc1: %v", err)
+		}
+
+		// 1. Push update 930 (/test, origin_msg=1130) with 1x 429 retry_after=3 on sendMessage.
+		h.fakeSrv.EnqueueSendMessageFault(fakeapi.FaultRateLimit(3))
+		h.fakeSrv.PushUpdates(dmMessageUpdate(930, 1130, m12UserBUID, "/test"))
+
+		snap1 := waitAudit(t, h.fakeSrv, "R06-A initial 429 sendMessage for 930", func(a fakeapi.AuditSnapshot) bool {
+			return a.SendMessageCalls == 1
+		})
+		t0 := snap1.SentMessages[0].Timestamp
+
+		// 2. ~150ms later shut down svc1 (interrupted during retry_after=3 wait).
+		time.Sleep(150 * time.Millisecond)
+		shutStart := time.Now()
+		if err := svc1.Shutdown(context.Background()); err != nil {
+			t.Fatalf("Shutdown svc1: %v", err)
+		}
+		if elapsed := time.Since(shutStart); elapsed >= time.Second {
+			t.Fatalf("Shutdown blocked on 429 wait: elapsed=%s (want < 1s)", elapsed)
+		}
+
+		// 3. Verify BEFORE restart: session is selecting/failed (rev 1), origin has RetryNotBefore (~t0+3s),
+		//    NO update_id=930 receipt, cursor offset 0, SendMessageCalls == 1.
+		botKeyHash := svc1.BotKeyHash()
+		idemSecret := config.DeriveTelegramDomainSecret(h.hmacRoot, config.TelegramHMACDomainIdempotency)
+		sessionSecret := config.DeriveTelegramDomainSecret(h.hmacRoot, config.TelegramHMACDomainSession)
+		origKey1130 := telegram.ComputeOriginMessageKey(idemSecret, m12BotID, m12UserBUID, 0, 1130)
+
+		origBefore, found, err := h.st.GetTelegramOriginReceipt(ctx, botKeyHash, origKey1130)
+		if err != nil || !found {
+			t.Fatalf("expected persisted origin 1130 before restart, got found=%t err=%v", found, err)
+		}
+		if origBefore.State != store.TelegramSessionStateSelecting || origBefore.DeliveryStatus != store.TelegramDeliveryFailed {
+			t.Fatalf("expected origin 1130 selecting/failed before restart, got %+v", origBefore)
+		}
+		if origBefore.RetryNotBefore.IsZero() {
+			t.Fatalf("expected non-zero RetryNotBefore on origin 1130 before restart, got %+v", origBefore)
+		}
+		if origBefore.RetryNotBefore.Before(t0.Add(2500*time.Millisecond)) || origBefore.RetryNotBefore.After(t0.Add(4500*time.Millisecond)) {
+			t.Fatalf("RetryNotBefore out of expected ~t0+3s range: t0=%s retry_not_before=%s", t0, origBefore.RetryNotBefore)
+		}
+		sessBefore, found, err := h.st.GetTelegramSessionReceipt(ctx, botKeyHash, origBefore.SessionID)
+		if err != nil || !found || sessBefore.Revision != 1 || sessBefore.State != store.TelegramSessionStateSelecting || sessBefore.DeliveryStatus != store.TelegramDeliveryFailed {
+			t.Fatalf("expected rev-1 selecting/failed session before restart, got found=%t %+v err=%v", found, sessBefore, err)
+		}
+		if upd930Before, found, err := h.st.GetTelegramUpdateReceipt(ctx, botKeyHash, 930); err != nil || found {
+			t.Fatalf("expected NO update_id=930 receipt before restart, got found=%t %+v err=%v", found, upd930Before, err)
+		}
+		if curBefore, found, err := h.st.GetTelegramBotCursor(ctx, botKeyHash); err != nil {
+			t.Fatalf("GetTelegramBotCursor before restart: %v", err)
+		} else if found && curBefore.NextOffset != 0 {
+			t.Fatalf("expected cursor offset 0 before restart, got %+v", curBefore)
+		}
+		if got := h.fakeSrv.Audit().SendMessageCalls; got != 1 {
+			t.Fatalf("expected SendMessageCalls==1 before restart, got %d", got)
+		}
+
+		// Also seed delivered (sent), in-flight crashed (pending), uncertain (unknown), and confirmed_preview
+		// origins before restart to confirm ALL FOUR remain invalidated/blocked across restart with 0 blind resends!
+		userSubj, err := h.authorizer.ResolveSubject(ctx, access.VerifiedTelegramIdentity{
+			Kind: access.TelegramActorPersonal, UserID: m12UserBUID, ChatID: m12UserBUID, ChatType: access.ChatPrivate,
+		}, time.Time{})
+		if err != nil || !userSubj.Exists {
+			t.Fatalf("ResolveSubject(userB): %+v err=%v", userSubj, err)
+		}
+		seedProtectedOrigin := func(msgID int64, sessID string, rev int64, state, delivery, logicalKey string) {
+			t.Helper()
+			oKey := telegram.ComputeOriginMessageKey(idemSecret, m12BotID, m12UserBUID, 0, msgID)
+			scHash := telegram.ComputeScopeHash(sessionSecret, m12BotID, m12UserBUID, m12UserBUID, 0, msgID)
+			seedNow := h.clock.Now()
+			claimed, _, cErr := h.st.TryClaimTelegramOriginReceipt(ctx,
+				store.TelegramOriginReceipt{
+					BotKeyHash: botKeyHash, OriginKeyHash: oKey, OwnerID: userSubj.OwnerID,
+					ScopeHash: scHash, SessionID: sessID, State: state, LogicalKeyHash: logicalKey,
+					DeliveryStatus: delivery, ExpiresAt: seedNow.Add(10 * time.Minute), CreatedAt: seedNow, UpdatedAt: seedNow,
+				},
+				store.TelegramSessionReceipt{
+					BotKeyHash: botKeyHash, SessionID: sessID, OwnerID: userSubj.OwnerID,
+					ScopeHash: scHash, Revision: rev, State: state, LogicalKeyHash: logicalKey,
+					DeliveryStatus: delivery, ExpiresAt: seedNow.Add(10 * time.Minute), CreatedAt: seedNow, UpdatedAt: seedNow,
+				},
+			)
+			if cErr != nil || !claimed {
+				t.Fatalf("seedProtectedOrigin(%d): claimed=%t err=%v", msgID, claimed, cErr)
+			}
+		}
+		seedProtectedOrigin(1131, "sess_r06a_sent", 1, store.TelegramSessionStateSelecting, store.TelegramDeliverySent, "")
+		seedProtectedOrigin(1132, "sess_r06a_pending", 1, store.TelegramSessionStateSelecting, store.TelegramDeliveryPending, "")
+		seedProtectedOrigin(1133, "sess_r06a_unknown", 1, store.TelegramSessionStateSelecting, store.TelegramDeliveryUnknown, "")
+		seedProtectedOrigin(1134, "sess_r06a_confirmed", 3, store.TelegramSessionStateConfirmedPreview, store.TelegramDeliverySent, "logicalhash_r06a_1134")
+
+		// 4. Close SQLite, reopen SQLite, run RecoverOnStartup, and rebuild Authorizer/Resolver/Service
+		//    with the same keys and same fakeapi (which still holds unconfirmed [930]!).
+		if err := h.st.Close(); err != nil {
+			t.Fatalf("close store before restart: %v", err)
+		}
+		reopenedStore, err := store.Open(ctx, h.dbPath)
+		if err != nil {
+			t.Fatalf("reopen store: %v", err)
+		}
+		t.Cleanup(func() { _ = reopenedStore.Close() })
+		if _, err := reopenedStore.RecoverOnStartup(ctx, time.Now().UTC()); err != nil {
+			t.Fatalf("RecoverOnStartup: %v", err)
+		}
+		auth2, err := access.NewTelegramAuthorizer(reopenedStore, h.keys, h.cfg.Policy.Access)
+		if err != nil {
+			t.Fatalf("NewTelegramAuthorizer(2): %v", err)
+		}
+		res2, err := command.NewResolver(h.catalog, auth2)
+		if err != nil {
+			t.Fatalf("NewResolver(2): %v", err)
+		}
+		svc2, err := telegram.NewService(telegram.ServiceOptions{
+			Config:         h.cfg,
+			Store:          reopenedStore,
+			Authorizer:     auth2,
+			Catalog:        h.catalog,
+			Resolver:       res2,
+			Client:         h.client,
+			Logger:         h.logBuf,
+			Clock:          h.clock.Now,
+			PageSize:       8,
+			WorkerCount:    4,
+			RetryBaseDelay: 15 * time.Millisecond,
+			RetryMaxDelay:  60 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("NewService(2): %v", err)
+		}
+		if err := svc2.Start(ctx); err != nil {
+			t.Fatalf("Start svc2: %v", err)
+		}
+		defer func() { _ = svc2.Shutdown(context.Background()) }()
+
+		// 5. Wait for 2nd sendMessage (200 OK) and confirmation of update 930 at offset 931.
+		waitCtx, waitCancel := context.WithTimeout(ctx, 10*time.Second)
+		defer waitCancel()
+		snap2, err := h.fakeSrv.WaitForAudit(waitCtx, func(a fakeapi.AuditSnapshot) bool {
+			return a.SendMessageCalls == 2 &&
+				containsInt64(a.ConfirmedUpdateIDs, 930) &&
+				len(a.GetUpdatesPayloads) >= 2 &&
+				a.GetUpdatesPayloads[len(a.GetUpdatesPayloads)-1].Offset == 931
+		})
+		if err != nil {
+			t.Fatalf("timed out waiting for R06-A post-restart recovery (sent=%d confirmed=%v): %v",
+				snap2.SendMessageCalls, snap2.ConfirmedUpdateIDs, err)
+		}
+
+		delta := snap2.SentMessages[1].Timestamp.Sub(snap2.SentMessages[0].Timestamp)
+		t.Logf("R06-A cross-restart sendMessage delta=%s retry_not_before=%s", delta, origBefore.RetryNotBefore.Format(time.RFC3339Nano))
+		if delta < 2900*time.Millisecond {
+			t.Fatalf("R06-A restarted sendMessage fired too early (ignored persisted retry_not_before): delta=%s (want >= 2900ms)", delta)
+		}
+		if svc2.ActiveSessionCount() != 1 {
+			t.Fatalf("expected ActiveSessionCount()==1 after R06-A recovery, got %d", svc2.ActiveSessionCount())
+		}
+		origAfter, found, err := reopenedStore.GetTelegramOriginReceipt(ctx, botKeyHash, origKey1130)
+		if err != nil || !found || origAfter.State != store.TelegramSessionStateSelecting || origAfter.DeliveryStatus != store.TelegramDeliverySent || !origAfter.RetryNotBefore.IsZero() {
+			t.Fatalf("expected origin 1130 selecting/sent with cleared RetryNotBefore, got found=%t %+v err=%v", found, origAfter, err)
+		}
+		sessAfter, found, err := reopenedStore.GetTelegramSessionReceipt(ctx, botKeyHash, origAfter.SessionID)
+		if err != nil || !found || sessAfter.State != store.TelegramSessionStateSelecting || sessAfter.DeliveryStatus != store.TelegramDeliverySent {
+			t.Fatalf("expected session 1130 selecting/sent after recovery, got found=%t %+v err=%v", found, sessAfter, err)
+		}
+		upd930After, found, err := reopenedStore.GetTelegramUpdateReceipt(ctx, botKeyHash, 930)
+		if err != nil || !found || upd930After.Outcome != store.TelegramUpdateOutcomeCompleted {
+			t.Fatalf("expected update 930 completed after recovery, got found=%t %+v err=%v", found, upd930After, err)
+		}
+		curAfter, found, err := reopenedStore.GetTelegramBotCursor(ctx, botKeyHash)
+		if err != nil || !found || curAfter.LastUpdateID != 930 || curAfter.NextOffset != 931 {
+			t.Fatalf("expected cursor (930, 931) after recovery, got found=%t %+v err=%v", found, curAfter, err)
+		}
+		if len(snap2.DroppedBeforeDeliveryIDs) != 0 {
+			t.Fatalf("unexpected dropped updates: %v", snap2.DroppedBeforeDeliveryIDs)
+		}
+
+		// 6. Verify delivered (sent), crashed (pending), uncertain (unknown), and confirmed_preview
+		//    origins are STILL invalidated/blocked across restart with ZERO blind resend!
+		for _, tc := range []struct {
+			msgID     int64
+			wantState string
+		}{
+			{1131, store.TelegramSessionStateRestartInvalidated},
+			{1132, store.TelegramSessionStateRestartInvalidated},
+			{1133, store.TelegramSessionStateRestartInvalidated},
+			{1134, store.TelegramSessionStateConfirmedPreview},
+		} {
+			oKey := telegram.ComputeOriginMessageKey(idemSecret, m12BotID, m12UserBUID, 0, tc.msgID)
+			rec, f, gErr := reopenedStore.GetTelegramOriginReceipt(ctx, botKeyHash, oKey)
+			if gErr != nil || !f || rec.State != tc.wantState {
+				t.Fatalf("protected origin %d expected state=%s after restart, got found=%t %+v err=%v", tc.msgID, tc.wantState, f, rec, gErr)
+			}
+		}
+		h.fakeSrv.PushUpdates(
+			dmMessageUpdate(931, 1131, m12UserBUID, "/test"),
+			dmMessageUpdate(932, 1132, m12UserBUID, "/test"),
+			dmMessageUpdate(933, 1133, m12UserBUID, "/test"),
+			dmMessageUpdate(934, 1134, m12UserBUID, "/test"),
+			dmMessageUpdate(935, 1135, m12GuestUID, "/version"), // sentinel
+		)
+		snap3 := waitAudit(t, h.fakeSrv, "R06-A protected origins blocked + sentinel", func(a fakeapi.AuditSnapshot) bool {
+			return a.SendMessageCalls == 3 &&
+				containsInt64(a.ConfirmedUpdateIDs, 935) &&
+				len(a.GetUpdatesPayloads) >= 1 &&
+				a.GetUpdatesPayloads[len(a.GetUpdatesPayloads)-1].Offset == 936
+		})
+		if snap3.SendMessageCalls != 3 || snap3.SentMessages[2].Params.ReplyMarkup != nil || svc2.ActiveSessionCount() != 1 {
+			t.Fatalf("protected origins blind-resent after restart! sends=%d active=%d", snap3.SendMessageCalls, svc2.ActiveSessionCount())
+		}
+		tasksCnt, quotaCnt := countTasksAndQuota(t, ctx, h.dbPath)
+		if tasksCnt != 0 || quotaCnt != 0 {
+			t.Fatalf("M12 stop line violated: tasks=%d quota_daily=%d", tasksCnt, quotaCnt)
+		}
+		assertZeroForbiddenAndNegativeOffsets(t, snap3)
+	})
+
+	t.Run("R06B_CrossBatchCallbackUnblocked_SinglePollerSlidingWindow", func(t *testing.T) {
+		h := newM12Harness(t, m12HarnessOptions{ExtraBackends: 18})
+		h.fakeSrv.SetStrictOffsetMode(true)
+		ctx := context.Background()
+
+		// Explicit WorkerCount: 0 exercises the default 4-worker pool!
+		svc, err := telegram.NewService(telegram.ServiceOptions{
+			Config:         h.cfg,
+			Store:          h.st,
+			Authorizer:     h.authorizer,
+			Catalog:        h.catalog,
+			Resolver:       h.resolver,
+			Client:         h.client,
+			Logger:         h.logBuf,
+			Clock:          h.clock.Now,
+			PageSize:       8,
+			WorkerCount:    0,
+			RetryBaseDelay: 15 * time.Millisecond,
+			RetryMaxDelay:  60 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("NewService: %v", err)
+		}
+		if err := svc.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = svc.Shutdown(context.Background()) }()
+
+		// 1. User A (9007199254740993) creates a 3-page panel via update 900.
+		h.fakeSrv.PushUpdates(dmMessageUpdate(900, 1100, m12AdminUID, "/test"))
+		seedSnap := waitAudit(t, h.fakeSrv, "R06-B User A panel on 900", func(a fakeapi.AuditSnapshot) bool {
+			return a.SendMessageCalls == 1 &&
+				containsInt64(a.ConfirmedUpdateIDs, 900) &&
+				len(a.GetUpdatesPayloads) >= 2 &&
+				a.GetUpdatesPayloads[len(a.GetUpdatesPayloads)-1].Offset == 901
+		})
+		panelA := seedSnap.SentMessages[0]
+		nextBtnA := findButtonData(t, panelA.Params.ReplyMarkup, "下一页")
+
+		// 2. User B (9007199254740995) sends /test via update 910 hitting 1x 429 retry_after=3.
+		h.fakeSrv.EnqueueSendMessageFault(fakeapi.FaultRateLimit(3))
+		h.fakeSrv.PushUpdates(dmMessageUpdate(910, 1110, m12UserBUID, "/test"))
+		waitAudit(t, h.fakeSrv, "R06-B User B 910 recorded 429", func(a fakeapi.AuditSnapshot) bool {
+			return a.SendMessageCalls == 2
+		})
+
+		// 3. THEN push User A's valid page-next callback 911 in a SEPARATE later PushUpdates call!
+		pushAt := time.Now()
+		h.fakeSrv.PushUpdates(callbackUpdate(911, "cb_r06b_userA_next", m12AdminUID, m12AdminUID, "private", 0, panelA.MessageID, nextBtnA))
+
+		snapCB := waitAudit(t, h.fakeSrv, "R06-B User A cross-batch callback 911 answered", func(a fakeapi.AuditSnapshot) bool {
+			return a.AnswerCallbackCalls == 1
+		})
+		answerLatency := time.Since(pushAt)
+		t.Logf("R06-B cross-batch callback 911 answerLatency=%s (SendMessageCalls=%d GetUpdatesCalls=%d)",
+			answerLatency, snapCB.SendMessageCalls, snapCB.GetUpdatesCalls)
+		if answerLatency >= 500*time.Millisecond {
+			t.Fatalf("R06-B cross-batch callback 911 blocked behind 910's 3s 429 wait: latency=%s (want < 500ms)", answerLatency)
+		}
+		if snapCB.SendMessageCalls != 2 {
+			t.Fatalf("R06-B callback 911 was NOT answered before User B's 2nd sendMessage: SendMessageCalls=%d want 2", snapCB.SendMessageCalls)
+		}
+		for _, p := range snapCB.GetUpdatesPayloads {
+			if p.Offset > 910 {
+				t.Fatalf("R06-B getUpdates prematurely sent offset=%d (> 910) while 910 was still waiting on 429", p.Offset)
+			}
+		}
+
+		// 4. Wait for User B's 2nd sendMessage (200 OK) at >= 2900ms, User A's edit, and offset 912 confirming [900, 910, 911].
+		waitCtx, waitCancel := context.WithTimeout(ctx, 10*time.Second)
+		defer waitCancel()
+		snapFinal, err := h.fakeSrv.WaitForAudit(waitCtx, func(a fakeapi.AuditSnapshot) bool {
+			return a.SendMessageCalls == 3 &&
+				a.EditMessageTextCalls == 1 &&
+				len(a.GetUpdatesPayloads) >= 1 &&
+				a.GetUpdatesPayloads[len(a.GetUpdatesPayloads)-1].Offset == 912 &&
+				containsInt64(a.ConfirmedUpdateIDs, 900) &&
+				containsInt64(a.ConfirmedUpdateIDs, 910) &&
+				containsInt64(a.ConfirmedUpdateIDs, 911)
+		})
+		if err != nil {
+			t.Fatalf("timed out waiting for R06-B completion (sends=%d edits=%d confirmed=%v): %v",
+				snapFinal.SendMessageCalls, snapFinal.EditMessageTextCalls, snapFinal.ConfirmedUpdateIDs, err)
+		}
+
+		deltaB := snapFinal.SentMessages[2].Timestamp.Sub(snapFinal.SentMessages[1].Timestamp)
+		t.Logf("R06-B User B 429->200 delta=%s total GetUpdatesCalls=%d SendMessageCalls=%d EditMessageTextCalls=%d",
+			deltaB, snapFinal.GetUpdatesCalls, snapFinal.SendMessageCalls, snapFinal.EditMessageTextCalls)
+		if deltaB < 2900*time.Millisecond {
+			t.Fatalf("User B 910 retried before retry_after=3 elapsed: delta=%s", deltaB)
+		}
+		if !snapFinal.AnsweredCallbacks[0].Timestamp.Before(snapFinal.SentMessages[2].Timestamp) {
+			t.Fatalf("User A callback 911 (%s) did not precede User B 2nd sendMessage (%s)",
+				snapFinal.AnsweredCallbacks[0].Timestamp, snapFinal.SentMessages[2].Timestamp)
+		}
+		// Verify NO getUpdates call sent offset > 910 before User B's 2nd sendMessage succeeded!
+		for _, rec := range snapFinal.Calls {
+			if rec.Method == "getUpdates" && rec.Timestamp.Before(snapFinal.SentMessages[2].Timestamp) && len(rec.Payload) > 0 {
+				var p telegram.GetUpdatesParams
+				if decErr := telegram.DecodeJSONLossless(rec.Payload, &p); decErr == nil && p.Offset > 910 {
+					t.Fatalf("getUpdates sent offset=%d at %s before User B 2nd sendMessage at %s",
+						p.Offset, rec.Timestamp, snapFinal.SentMessages[2].Timestamp)
+				}
+			}
+		}
+		if snapFinal.SendMessageCalls != 3 {
+			t.Fatalf("expected strictly 3 SendMessage calls (User A panel + User B 429 + User B 200; no re-dispatch of 910), got %d", snapFinal.SendMessageCalls)
+		}
+		if snapFinal.EditMessageTextCalls != 1 || !strings.Contains(snapFinal.EditedMessages[0].Params.Text, "第 2/3 页") {
+			t.Fatalf("User A page-next edit mismatch: edits=%d text=%q", snapFinal.EditMessageTextCalls, snapFinal.EditedMessages[0].Params.Text)
+		}
+		if snapFinal.GetUpdatesCalls >= 100 {
+			t.Fatalf("sliding-window peek busy-loop detected: GetUpdatesCalls=%d (want < 100)", snapFinal.GetUpdatesCalls)
+		}
+		if len(snapFinal.DroppedBeforeDeliveryIDs) != 0 {
+			t.Fatalf("unexpected dropped updates: %v", snapFinal.DroppedBeforeDeliveryIDs)
+		}
+		cur, found, err := h.st.GetTelegramBotCursor(ctx, svc.BotKeyHash())
+		if err != nil || !found || cur.LastUpdateID != 911 || cur.NextOffset != 912 {
+			t.Fatalf("expected final cursor (911, 912), got found=%t %+v err=%v", found, cur, err)
+		}
+		tasksCnt, quotaCnt := countTasksAndQuota(t, ctx, h.dbPath)
+		if tasksCnt != 0 || quotaCnt != 0 {
+			t.Fatalf("M12 stop line violated: tasks=%d quota_daily=%d", tasksCnt, quotaCnt)
+		}
+		assertZeroForbiddenAndNegativeOffsets(t, snapFinal)
 	})
 }
 

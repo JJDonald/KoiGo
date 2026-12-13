@@ -15,7 +15,7 @@
 //     429 retry_after recovery, 3-page pagination with next/prev/toggle/clear/back, wrong-user &
 //     stale/cross-topic rejections, duplicate callback_query.id dedup, concurrent double-confirm
 //     CAS, two parallel independent sessions, and real restart on the same SQLite DB)
-//   - Round-1 R01-R05 hardening & schema v5 verification (private chat topic 77 routing and
+//   - Round-1..3 R01-R06 hardening & schema v6 verification (private chat topic 77 routing and
 //     topic 88 callback/text isolation, cross-restart persistent telegram_origin_receipts dedup
 //     with CountTelegramSessionsByScope audit, honest <1s callback acks & 429 panel edit
 //     recovery, and isolated strict-offset 8-day long-idle offset=0 re-anchor)
@@ -234,7 +234,8 @@ type a17Report struct {
 }
 
 type r01r05Report struct {
-	SchemaVersion5Verified       bool  `json:"schema_version_5_verified"`
+	SchemaVersion                int   `json:"schema_version"`
+	SchemaVersionCurrentVerified bool  `json:"schema_version_current_verified"`
 	R01PrivateTopic77Routed      bool  `json:"r01_private_topic_77_routed"`
 	R01Topic88CallbackRejected   bool  `json:"r01_topic_88_callback_rejected"`
 	R01Topic88CallbackZeroEdits  bool  `json:"r01_topic_88_callback_zero_edits"`
@@ -506,7 +507,7 @@ func run() error {
 		return fmt.Errorf("LoadStaticCatalog failed: %w", err)
 	}
 
-	// Open SQLite store (exclusive lock + additive schema v5 + key check + single RecoverOnStartup).
+	// Open SQLite store (exclusive lock + additive schema v6 + key check + single RecoverOnStartup).
 	st1, err := store.Open(ctx, cfgRun.DBPath)
 	if err != nil {
 		return fmt.Errorf("store.Open failed: %w", err)
@@ -523,9 +524,6 @@ func run() error {
 	schemaVer, err := st1.SchemaVersion(ctx)
 	if err != nil || schemaVer != store.CurrentSchemaVersion {
 		return fmt.Errorf("unexpected schema version %d (want %d, err=%v)", schemaVer, store.CurrentSchemaVersion, err)
-	}
-	if schemaVer != 5 {
-		return fmt.Errorf("expected M12 schema version 5, got %d", schemaVer)
 	}
 	rec1, err := st1.RecoverOnStartup(ctx, time.Now().UTC())
 	if err != nil {
@@ -1716,7 +1714,7 @@ func run() error {
 		return fmt.Errorf("M12 violation: quota_daily rows=%d, want 0", sqlAudit.QuotaDailyRows)
 	}
 	if sqlAudit.OriginReceiptsCount == 0 {
-		return errors.New("M12 schema v5 violation: telegram_origin_receipts count is 0")
+		return errors.New("M12 schema v6 violation: telegram_origin_receipts count is 0")
 	}
 
 	secretMarkers := []string{
@@ -1905,7 +1903,8 @@ func run() error {
 			SessionsConfirmedTotal:         stats1.SessionsConfirmed + stats2.SessionsConfirmed,
 		},
 		R01R05Hardening: r01r05Report{
-			SchemaVersion5Verified:       schemaVer == 5,
+			SchemaVersion:                schemaVer,
+			SchemaVersionCurrentVerified: schemaVer == store.CurrentSchemaVersion,
 			R01PrivateTopic77Routed:      true,
 			R01Topic88CallbackRejected:   true,
 			R01Topic88CallbackZeroEdits:  true,
@@ -1934,9 +1933,9 @@ func run() error {
 			CallbackTokensSeen: cbTokenCount,
 		},
 		CapabilityBoundary: []capabilityBoundaryRow{
-			{Area: "A15 Startup & Isolation", Status: "verified_loopback", Detail: "Default-off Bot, strict serve config, M08-off independent DB check, additive schema v5, getMe/getWebhookInfo preflight, 0 forbidden API methods"},
+			{Area: "A15 Startup & Isolation", Status: "verified_loopback", Detail: "Default-off Bot, strict serve config, M08-off independent DB check, additive schema v6, getMe/getWebhookInfo preflight, 0 forbidden API methods"},
 			{Area: "A16 Trusted Identity & Commands", Status: "verified_loopback", Detail: "Lossless 64-bit UIDs, group/private topic isolation, anonymous/channel/bot/forward-spoof defenses, /start /help /id /version /about, M09 preview-only commands & text_only"},
-			{Area: "A17 Safe Poller & Strict Sessions (R01-R06)", Status: "verified_loopback", Detail: "Deferred contiguous-prefix ack, proactive long-idle offset=0 re-anchor, 3-layer + cross-restart & v4-upgrade origin dedup, strict 3-way delivery classification, honest <1s acks & 429 send/edit recovery, <=64B HMAC tokens, 3-page pagination, CAS guards, restart invalidation"},
+			{Area: "A17 Safe Poller & Strict Sessions (R01-R06)", Status: "verified_loopback", Detail: "Single-poller ordered sliding window & deferred contiguous-prefix ack, proactive long-idle offset=0 re-anchor, 3-layer + cross-restart & v4-upgrade origin dedup, strict 3-way delivery & message-identity verification, honest <1s acks & cross-restart/429 send+edit recovery, <=64B HMAC tokens, 3-page pagination, CAS guards, restart invalidation"},
 			{Area: "M13 Controlled Fetch, Admit, Queue & Cancel", Status: "not_in_m12", Detail: "Stops at M09 preview & confirmed_preview; 0 getFile, 0 subscription fetch, 0 tasks, 0 quota"},
 			{Area: "M14 Result PNG Rendering & Media Delivery", Status: "not_in_m12", Detail: "0 sendPhoto/sendDocument; deferred to M14 after M12 & M13 acceptance"},
 			{Area: "Live Telegram Network / Production Cutover", Status: "unverified_requires_authorization", Detail: "Not verified against api.telegram.org; no real tokens, webhooks, menus, or production DB touched"},

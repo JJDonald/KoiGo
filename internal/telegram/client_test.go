@@ -9,6 +9,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1966,6 +1967,255 @@ func TestR04UncertainResponsesAndExplicitTelegramRejections(t *testing.T) {
 			if telegram.IsExplicitTelegramRejection(e) {
 				t.Fatalf("IsExplicitTelegramRejection(%v) = true, want false", e)
 			}
+		}
+	})
+}
+
+func TestR04BSendAndEditMessageIdentityValidation(t *testing.T) {
+	const (
+		tokenSecret       = "AAFakeSecretToken_DoNotLeak_987654"
+		chatID      int64 = -100900719925474 // lossless 64-bit supergroup ID
+		otherChatID int64 = -100900719925475 // off-by-1 64-bit supergroup ID
+		privateID   int64 = 9007199254740993 // > 2^53 positive chat ID
+		otherPrivID int64 = 9007199254740992 // off-by-1 > 2^53 positive chat ID
+	)
+	ctx := context.Background()
+
+	assertUncertainIdentityErr := func(t *testing.T, label string, msg telegram.Message, err error, wantSubstr string, forbidden ...string) {
+		t.Helper()
+		if err == nil {
+			t.Fatalf("%s: expected error, got nil (msg=%+v)", label, msg)
+		}
+		if msg.MessageID != 0 || msg.Chat.ID != 0 {
+			t.Fatalf("%s: expected zero-value Message on error, got %+v", label, msg)
+		}
+		if !errors.Is(err, telegram.ErrUncertainResponse) {
+			t.Fatalf("%s: expected errors.Is(err, ErrUncertainResponse)==true, got %v", label, err)
+		}
+		if telegram.IsExplicitTelegramRejection(err) {
+			t.Fatalf("%s: expected IsExplicitTelegramRejection(err)==false, got true (%v)", label, err)
+		}
+		if wantSubstr != "" && !strings.Contains(err.Error(), wantSubstr) {
+			t.Fatalf("%s: error %q missing expected substring %q", label, err.Error(), wantSubstr)
+		}
+		secrets := append([]string{testBotToken, tokenSecret}, forbidden...)
+		assertNoSecretLeak(t, err, secrets...)
+	}
+
+	t.Run("SendMessage_EmptyObject_ZeroOrNegativeMessageID_MissingOrMismatchedChatID", func(t *testing.T) {
+		srv, client := newTestServerAndClient(t, fakeapi.ServerOptions{})
+		chatIDStr := strconv.FormatInt(chatID, 10)
+		otherChatIDStr := strconv.FormatInt(otherChatID, 10)
+		privateIDStr := strconv.FormatInt(privateID, 10)
+		otherPrivIDStr := strconv.FormatInt(otherPrivID, 10)
+
+		cases := []struct {
+			name       string
+			reqChatID  int64
+			fault      fakeapi.Fault
+			wantSubstr string
+			forbidden  []string
+		}{
+			{
+				name:       "empty_object_fault",
+				reqChatID:  chatID,
+				fault:      fakeapi.FaultOKTrueEmptyObject(),
+				wantSubstr: "telegram sendMessage: response missing valid message_id",
+				forbidden:  []string{chatIDStr},
+			},
+			{
+				name:       "zero_message_id",
+				reqChatID:  chatID,
+				fault:      fakeapi.FaultOKTrueRawResult(fmt.Sprintf(`{"message_id":0,"chat":{"id":%d,"type":"supergroup"},"date":1734000001,"text":"ok"}`, chatID)),
+				wantSubstr: "telegram sendMessage: response missing valid message_id",
+				forbidden:  []string{chatIDStr},
+			},
+			{
+				name:       "negative_message_id",
+				reqChatID:  chatID,
+				fault:      fakeapi.FaultOKTrueRawResult(fmt.Sprintf(`{"message_id":-7,"chat":{"id":%d,"type":"supergroup"},"date":1734000001,"text":"ok"}`, chatID)),
+				wantSubstr: "telegram sendMessage: response missing valid message_id",
+				forbidden:  []string{chatIDStr},
+			},
+			{
+				name:       "missing_chat_object",
+				reqChatID:  chatID,
+				fault:      fakeapi.FaultOKTrueRawResult(`{"message_id":501,"date":1734000001,"text":"ok"}`),
+				wantSubstr: "telegram sendMessage: response chat_id missing or mismatched",
+				forbidden:  []string{chatIDStr},
+			},
+			{
+				name:       "mismatched_supergroup_chat_id",
+				reqChatID:  chatID,
+				fault:      fakeapi.FaultOKTrueRawResult(fmt.Sprintf(`{"message_id":502,"chat":{"id":%d,"type":"supergroup"},"date":1734000001,"text":"ok"}`, otherChatID)),
+				wantSubstr: "telegram sendMessage: response chat_id missing or mismatched",
+				forbidden:  []string{chatIDStr, otherChatIDStr},
+			},
+			{
+				name:       "mismatched_int64_precision_chat_id",
+				reqChatID:  privateID,
+				fault:      fakeapi.FaultOKTrueRawResult(fmt.Sprintf(`{"message_id":503,"chat":{"id":%d,"type":"private"},"date":1734000001,"text":"ok"}`, otherPrivID)),
+				wantSubstr: "telegram sendMessage: response chat_id missing or mismatched",
+				forbidden:  []string{privateIDStr, otherPrivIDStr},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				srv.EnqueueSendMessageFault(tc.fault)
+				msg, err := client.SendMessage(ctx, telegram.SendMessageParams{
+					ChatID: tc.reqChatID,
+					Text:   "delivery probe",
+				})
+				assertUncertainIdentityErr(t, tc.name, msg, err, tc.wantSubstr, tc.forbidden...)
+			})
+		}
+
+		// Valid matching raw result via FaultOKTrueRawResult succeeds.
+		srv.EnqueueSendMessageFault(fakeapi.FaultOKTrueRawResult(fmt.Sprintf(`{"message_id":777,"chat":{"id":%d,"type":"private"},"date":1734000002,"text":"raw valid"}`, privateID)))
+		rawSent, err := client.SendMessage(ctx, telegram.SendMessageParams{
+			ChatID: privateID,
+			Text:   "raw valid",
+		})
+		if err != nil {
+			t.Fatalf("valid FaultOKTrueRawResult SendMessage failed: %v", err)
+		}
+		if rawSent.MessageID != 777 || rawSent.Chat.ID != privateID {
+			t.Fatalf("unexpected rawSent message: %+v", rawSent)
+		}
+
+		// Normal valid SendMessage still succeeds cleanly.
+		sent, err := client.SendMessage(ctx, telegram.SendMessageParams{
+			ChatID: chatID,
+			Text:   "normal valid send",
+		})
+		if err != nil {
+			t.Fatalf("normal valid SendMessage failed: %v", err)
+		}
+		if sent.MessageID <= 0 || sent.Chat.ID != chatID || sent.Text != "normal valid send" {
+			t.Fatalf("unexpected normal sent message: %+v", sent)
+		}
+
+		audit := srv.Audit()
+		if audit.SendMessageCalls != len(cases)+2 {
+			t.Fatalf("SendMessageCalls = %d, want %d", audit.SendMessageCalls, len(cases)+2)
+		}
+		for _, c := range audit.Calls {
+			if c.HTTPStatus != http.StatusOK {
+				t.Fatalf("expected HTTP 200 audited for %s, got %d", c.Method, c.HTTPStatus)
+			}
+		}
+	})
+
+	t.Run("EditMessageText_EmptyObject_ZeroOrMismatchedMessageID_MissingOrMismatchedChatID", func(t *testing.T) {
+		srv, client := newTestServerAndClient(t, fakeapi.ServerOptions{
+			AutoDetectNotModified: true,
+		})
+		chatIDStr := strconv.FormatInt(chatID, 10)
+		otherChatIDStr := strconv.FormatInt(otherChatID, 10)
+
+		sent, err := client.SendMessage(ctx, telegram.SendMessageParams{
+			ChatID: chatID,
+			Text:   "panel v1",
+		})
+		if err != nil {
+			t.Fatalf("initial SendMessage failed: %v", err)
+		}
+
+		cases := []struct {
+			name       string
+			fault      fakeapi.Fault
+			wantSubstr string
+			forbidden  []string
+		}{
+			{
+				name:       "empty_object_fault",
+				fault:      fakeapi.FaultOKTrueEmptyObject(),
+				wantSubstr: "telegram editMessageText: response message_id missing or mismatched",
+				forbidden:  []string{chatIDStr},
+			},
+			{
+				name:       "zero_message_id",
+				fault:      fakeapi.FaultOKTrueRawResult(fmt.Sprintf(`{"message_id":0,"chat":{"id":%d,"type":"supergroup"},"date":1734000001,"text":"v2"}`, chatID)),
+				wantSubstr: "telegram editMessageText: response message_id missing or mismatched",
+				forbidden:  []string{chatIDStr},
+			},
+			{
+				name:       "negative_message_id",
+				fault:      fakeapi.FaultOKTrueRawResult(fmt.Sprintf(`{"message_id":-3,"chat":{"id":%d,"type":"supergroup"},"date":1734000001,"text":"v2"}`, chatID)),
+				wantSubstr: "telegram editMessageText: response message_id missing or mismatched",
+				forbidden:  []string{chatIDStr},
+			},
+			{
+				name:       "mismatched_positive_message_id",
+				fault:      fakeapi.FaultOKTrueRawResult(fmt.Sprintf(`{"message_id":%d,"chat":{"id":%d,"type":"supergroup"},"date":1734000001,"text":"v2"}`, sent.MessageID+1, chatID)),
+				wantSubstr: "telegram editMessageText: response message_id missing or mismatched",
+				forbidden:  []string{chatIDStr},
+			},
+			{
+				name:       "missing_chat_object",
+				fault:      fakeapi.FaultOKTrueRawResult(fmt.Sprintf(`{"message_id":%d,"date":1734000001,"text":"v2"}`, sent.MessageID)),
+				wantSubstr: "telegram editMessageText: response chat_id missing or mismatched",
+				forbidden:  []string{chatIDStr},
+			},
+			{
+				name:       "mismatched_chat_id",
+				fault:      fakeapi.FaultOKTrueRawResult(fmt.Sprintf(`{"message_id":%d,"chat":{"id":%d,"type":"supergroup"},"date":1734000001,"text":"v2"}`, sent.MessageID, otherChatID)),
+				wantSubstr: "telegram editMessageText: response chat_id missing or mismatched",
+				forbidden:  []string{chatIDStr, otherChatIDStr},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				srv.EnqueueEditMessageTextFault(tc.fault)
+				msg, err := client.EditMessageText(ctx, telegram.EditMessageTextParams{
+					ChatID:    chatID,
+					MessageID: sent.MessageID,
+					Text:      "panel v2",
+				})
+				assertUncertainIdentityErr(t, tc.name, msg, err, tc.wantSubstr, tc.forbidden...)
+			})
+		}
+
+		// Valid matching raw result via FaultOKTrueRawResult succeeds.
+		srv.EnqueueEditMessageTextFault(fakeapi.FaultOKTrueRawResult(fmt.Sprintf(`{"message_id":%d,"chat":{"id":%d,"type":"supergroup"},"date":1734000001,"edit_date":1734000002,"text":"panel raw ok"}`, sent.MessageID, chatID)))
+		rawEdited, err := client.EditMessageText(ctx, telegram.EditMessageTextParams{
+			ChatID:    chatID,
+			MessageID: sent.MessageID,
+			Text:      "panel raw ok",
+		})
+		if err != nil {
+			t.Fatalf("valid FaultOKTrueRawResult EditMessageText failed: %v", err)
+		}
+		if rawEdited.MessageID != sent.MessageID || rawEdited.Chat.ID != chatID {
+			t.Fatalf("unexpected rawEdited message: %+v", rawEdited)
+		}
+
+		// Normal valid EditMessageText still succeeds cleanly.
+		edited, err := client.EditMessageText(ctx, telegram.EditMessageTextParams{
+			ChatID:    chatID,
+			MessageID: sent.MessageID,
+			Text:      "panel v3",
+		})
+		if err != nil {
+			t.Fatalf("normal valid EditMessageText failed: %v", err)
+		}
+		if edited.MessageID != sent.MessageID || edited.Chat.ID != chatID || edited.Text != "panel v3" {
+			t.Fatalf("unexpected normal edited message: %+v", edited)
+		}
+
+		// Existing "message is not modified" behavior remains intact.
+		_, err = client.EditMessageText(ctx, telegram.EditMessageTextParams{
+			ChatID:    chatID,
+			MessageID: sent.MessageID,
+			Text:      "panel v3",
+		})
+		if !telegram.IsMessageNotModifiedError(err) || !errors.Is(err, telegram.ErrMessageNotModified) {
+			t.Fatalf("expected ErrMessageNotModified on identical edit, got %v", err)
+		}
+		if !telegram.IsExplicitTelegramRejection(err) {
+			t.Fatalf("expected IsExplicitTelegramRejection==true on ErrMessageNotModified, got false")
 		}
 	})
 }

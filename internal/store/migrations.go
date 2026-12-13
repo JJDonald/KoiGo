@@ -8,7 +8,7 @@ import (
 )
 
 // CurrentSchemaVersion is the latest SQLite schema version supported by this binary.
-const CurrentSchemaVersion = 5
+const CurrentSchemaVersion = 6
 
 type migration struct {
 	version int
@@ -264,6 +264,12 @@ var schemaMigrations = []migration{
 			`CREATE INDEX IF NOT EXISTS idx_telegram_origin_receipts_bot_updated ON telegram_origin_receipts(bot_key_hash, updated_at);`,
 			`CREATE INDEX IF NOT EXISTS idx_telegram_callback_receipts_bot_created ON telegram_callback_receipts(bot_key_hash, created_at);`,
 			`CREATE INDEX IF NOT EXISTS idx_telegram_session_receipts_bot_scope ON telegram_session_receipts(bot_key_hash, scope_hash);`,
+		},
+	},
+	{
+		version: 6,
+		stmts: []string{
+			`ALTER TABLE telegram_origin_receipts ADD COLUMN retry_not_before INTEGER NOT NULL DEFAULT 0 CHECK(retry_not_before >= 0);`,
 		},
 	},
 }

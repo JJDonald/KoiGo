@@ -210,7 +210,48 @@ func seedLegacyV4TelegramRows(t *testing.T, ctx context.Context, rawDB *sql.DB, 
 	return botHash, cbHash, sessID
 }
 
-func assertSchemaV5ObjectsExist(t *testing.T, ctx context.Context, st *Store) {
+func seedLegacyV5OriginRows(t *testing.T, ctx context.Context, rawDB *sql.DB, botHash, sessID string, now time.Time) (origConf, origActive string) {
+	t.Helper()
+	nowMs := now.UTC().UnixMilli()
+	expMs := now.Add(10 * time.Minute).UTC().UnixMilli()
+	origConf = "orig_legacy_v5_conf_1"
+	origActive = "orig_legacy_v5_active_1"
+
+	stmts := []struct {
+		query string
+		args  []any
+	}{
+		{
+			`INSERT INTO telegram_origin_receipts(
+			     bot_key_hash, origin_key_hash, owner_id, scope_hash, session_id, state,
+			     logical_key_hash, delivery_status, expires_at, created_at, updated_at
+			 ) VALUES(?, ?, 'tg:id_legacy_v3_owner', 'scope_v4_1', ?, 'confirmed_preview', 'lkey_v4_1', 'sent', ?, ?, ?)`,
+			[]any{botHash, origConf, sessID, expMs, nowMs, nowMs},
+		},
+		{
+			`INSERT INTO telegram_session_receipts(
+			     bot_key_hash, session_id, owner_id, scope_hash, revision, state,
+			     logical_key_hash, delivery_status, expires_at, created_at, updated_at
+			 ) VALUES(?, 'sess_legacy_v5_active', 'tg:id_legacy_v3_owner', 'scope_v5_active', 1, 'selecting', '', 'failed', ?, ?, ?)`,
+			[]any{botHash, expMs, nowMs, nowMs},
+		},
+		{
+			`INSERT INTO telegram_origin_receipts(
+			     bot_key_hash, origin_key_hash, owner_id, scope_hash, session_id, state,
+			     logical_key_hash, delivery_status, expires_at, created_at, updated_at
+			 ) VALUES(?, ?, 'tg:id_legacy_v3_owner', 'scope_v5_active', 'sess_legacy_v5_active', 'selecting', '', 'failed', ?, ?, ?)`,
+			[]any{botHash, origActive, expMs, nowMs, nowMs},
+		},
+	}
+	for _, s := range stmts {
+		if _, err := rawDB.ExecContext(ctx, s.query, s.args...); err != nil {
+			t.Fatalf("seed legacy v5 origin row failed: %v", err)
+		}
+	}
+	return origConf, origActive
+}
+
+func assertSchemaV6ObjectsExist(t *testing.T, ctx context.Context, st *Store) {
 	t.Helper()
 	wantTables := []string{
 		"telegram_bot_cursors",
@@ -244,6 +285,31 @@ func assertSchemaV5ObjectsExist(t *testing.T, ctx context.Context, st *Store) {
 		}
 	}
 
+	// Verify v6 column retry_not_before exists on telegram_origin_receipts with NOT NULL DEFAULT 0.
+	colRows, err := st.db.QueryContext(ctx, `PRAGMA table_info(telegram_origin_receipts)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer colRows.Close()
+	foundRetryNotBefore := false
+	for colRows.Next() {
+		var cid, notNull, pk int
+		var name, colType string
+		var dflt sql.NullString
+		if err := colRows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			t.Fatal(err)
+		}
+		if name == "retry_not_before" {
+			foundRetryNotBefore = true
+			if notNull != 1 || !dflt.Valid || dflt.String != "0" {
+				t.Fatalf("retry_not_before column metadata mismatch: type=%s notNull=%d dflt=%+v", colType, notNull, dflt)
+			}
+		}
+	}
+	if !foundRetryNotBefore {
+		t.Fatalf("expected retry_not_before column on telegram_origin_receipts")
+	}
+
 	rows, err := st.db.QueryContext(ctx, `SELECT version FROM schema_migrations ORDER BY version ASC`)
 	if err != nil {
 		t.Fatal(err)
@@ -257,22 +323,22 @@ func assertSchemaV5ObjectsExist(t *testing.T, ctx context.Context, st *Store) {
 		}
 		versions = append(versions, v)
 	}
-	if len(versions) != 5 || versions[0] != 1 || versions[1] != 2 || versions[2] != 3 || versions[3] != 4 || versions[4] != 5 {
-		t.Fatalf("schema_migrations versions = %v, want [1 2 3 4 5]", versions)
+	if len(versions) != 6 || versions[0] != 1 || versions[1] != 2 || versions[2] != 3 || versions[3] != 4 || versions[4] != 5 || versions[5] != 6 {
+		t.Fatalf("schema_migrations versions = %v, want [1 2 3 4 5 6]", versions)
 	}
 }
 
-func TestSchemaV1V2V3V4UpgradeToV5PreservesAllDataAndPrecheck(t *testing.T) {
+func TestSchemaV1V2V3V4V5UpgradeToV6PreservesAllDataAndPrecheck(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 12, 12, 14, 0, 0, 0, time.UTC)
 
-	if CurrentSchemaVersion != 5 {
-		t.Fatalf("CurrentSchemaVersion = %d, want 5", CurrentSchemaVersion)
+	if CurrentSchemaVersion != 6 {
+		t.Fatalf("CurrentSchemaVersion = %d, want 6", CurrentSchemaVersion)
 	}
 
-	for _, startVer := range []int{1, 2, 3, 4} {
+	for _, startVer := range []int{1, 2, 3, 4, 5} {
 		startVer := startVer
-		t.Run("upgrade_v"+strconv.Itoa(startVer)+"_to_v5", func(t *testing.T) {
+		t.Run("upgrade_v"+strconv.Itoa(startVer)+"_to_v6", func(t *testing.T) {
 			privDir := filepath.Join(t.TempDir(), "upgrade_v"+strconv.Itoa(startVer))
 			if err := os.Mkdir(privDir, 0o700); err != nil {
 				t.Fatal(err)
@@ -311,8 +377,12 @@ func TestSchemaV1V2V3V4UpgradeToV5PreservesAllDataAndPrecheck(t *testing.T) {
 				tgUID, identityID, ownerNS, ruleName = seedLegacyM06V3Rows(t, ctx, rawDB, kr, now)
 			}
 			var v4BotHash, v4CBHash, v4SessID string
-			if startVer == 4 {
+			if startVer >= 4 {
 				v4BotHash, v4CBHash, v4SessID = seedLegacyV4TelegramRows(t, ctx, rawDB, now)
+			}
+			var v5OrigConf, v5OrigActive string
+			if startVer == 5 {
+				v5OrigConf, v5OrigActive = seedLegacyV5OriginRows(t, ctx, rawDB, v4BotHash, v4SessID, now)
 			}
 
 			// Capture original applied_at timestamps before upgrade.
@@ -344,7 +414,7 @@ func TestSchemaV1V2V3V4UpgradeToV5PreservesAllDataAndPrecheck(t *testing.T) {
 					t.Fatalf("expected ErrDBNotInitialized on v%d DB, got %v", startVer, err)
 				}
 			} else {
-				// Read-only precheck on v3/v4 M06 DB must succeed without creating sidecars or upgrading schema.
+				// Read-only precheck on v3/v4/v5 M06 DB must succeed without creating sidecars or upgrading schema.
 				if err := PrecheckInitializedTelegramDB(ctx, dbPath, nil); !errors.Is(err, ErrWrongKey) {
 					t.Fatalf("expected ErrWrongKey for nil keys, got %v", err)
 				}
@@ -374,18 +444,18 @@ func TestSchemaV1V2V3V4UpgradeToV5PreservesAllDataAndPrecheck(t *testing.T) {
 				}
 			}
 
-			// Now Open upgrades atomically to v5.
+			// Now Open upgrades atomically to v6.
 			st, err := Open(ctx, dbPath)
 			if err != nil {
-				t.Fatalf("Open upgrading v%d -> v5 failed: %v", startVer, err)
+				t.Fatalf("Open upgrading v%d -> v6 failed: %v", startVer, err)
 			}
 			defer st.Close()
 
 			ver, err := st.SchemaVersion(ctx)
-			if err != nil || ver != 5 {
-				t.Fatalf("SchemaVersion = %d (err=%v), want 5", ver, err)
+			if err != nil || ver != 6 {
+				t.Fatalf("SchemaVersion = %d (err=%v), want 6", ver, err)
 			}
-			assertSchemaV5ObjectsExist(t, ctx, st)
+			assertSchemaV6ObjectsExist(t, ctx, st)
 
 			// Verify prior schema_migrations records were untouched.
 			for v, origTS := range origAppliedAt {
@@ -413,15 +483,15 @@ func TestSchemaV1V2V3V4UpgradeToV5PreservesAllDataAndPrecheck(t *testing.T) {
 				t.Fatalf("v0.2 idempotency damaged after upgrade: brief=%+v found=%v err=%v", brief, found, err)
 			}
 
-			// Verify preserved v4 Telegram rows when upgrading v4 -> v5.
-			if startVer == 4 {
+			// Verify preserved v4 Telegram rows when upgrading v4/v5 -> v6.
+			if startVer >= 4 {
 				cur, curFound, err := st.GetTelegramBotCursor(ctx, v4BotHash)
 				if err != nil || !curFound || cur.NextOffset != 501 || cur.LastUpdateID != 500 {
-					t.Fatalf("v4 cursor damaged after v4->v5 upgrade: cur=%+v found=%v err=%v", cur, curFound, err)
+					t.Fatalf("v4 cursor damaged after v%d->v6 upgrade: cur=%+v found=%v err=%v", startVer, cur, curFound, err)
 				}
 				updRec, updFound, err := st.GetTelegramUpdateReceipt(ctx, v4BotHash, 500)
 				if err != nil || !updFound || updRec.Outcome != TelegramUpdateOutcomeCompleted || updRec.UpdateKind != "message" {
-					t.Fatalf("v4 update receipt damaged after v4->v5 upgrade: rec=%+v found=%v err=%v", updRec, updFound, err)
+					t.Fatalf("v4 update receipt damaged after v%d->v6 upgrade: rec=%+v found=%v err=%v", startVer, updRec, updFound, err)
 				}
 				insCB, err := st.RecordTelegramCallbackReceipt(ctx, TelegramCallbackReceipt{
 					BotKeyHash:     v4BotHash,
@@ -431,32 +501,51 @@ func TestSchemaV1V2V3V4UpgradeToV5PreservesAllDataAndPrecheck(t *testing.T) {
 					Outcome:        "dup",
 				})
 				if err != nil || insCB {
-					t.Fatalf("v4 callback receipt damaged after v4->v5 upgrade: ins=%v err=%v", insCB, err)
+					t.Fatalf("v4 callback receipt damaged after v%d->v6 upgrade: ins=%v err=%v", startVer, insCB, err)
 				}
 				sessRec, sessFound, err := st.GetTelegramSessionReceipt(ctx, v4BotHash, v4SessID)
 				if err != nil || !sessFound || sessRec.State != TelegramSessionStateConfirmedPreview || sessRec.LogicalKeyHash != "lkey_v4_1" {
-					t.Fatalf("v4 session receipt damaged after v4->v5 upgrade: rec=%+v found=%v err=%v", sessRec, sessFound, err)
+					t.Fatalf("v4 session receipt damaged after v%d->v6 upgrade: rec=%+v found=%v err=%v", startVer, sessRec, sessFound, err)
+				}
+			}
+
+			// Verify preserved v5 telegram_origin_receipts rows get retry_not_before=0 cleanly on v5 -> v6.
+			if startVer == 5 {
+				origConf, found, err := st.GetTelegramOriginReceipt(ctx, v4BotHash, v5OrigConf)
+				if err != nil || !found || origConf.State != TelegramSessionStateConfirmedPreview || origConf.LogicalKeyHash != "lkey_v4_1" || !origConf.RetryNotBefore.IsZero() {
+					t.Fatalf("v5 confirmed origin receipt damaged after v5->v6 upgrade: rec=%+v found=%v err=%v", origConf, found, err)
+				}
+				origAct, found, err := st.GetTelegramOriginReceipt(ctx, v4BotHash, v5OrigActive)
+				if err != nil || !found || origAct.State != TelegramSessionStateSelecting || origAct.DeliveryStatus != TelegramDeliveryFailed || !origAct.RetryNotBefore.IsZero() {
+					t.Fatalf("v5 active failed origin receipt damaged after v5->v6 upgrade: rec=%+v found=%v err=%v", origAct, found, err)
+				}
+				// Verify v6 CHECK(retry_not_before >= 0) enforces non-negative timestamps directly in SQLite.
+				if _, err := st.db.ExecContext(ctx,
+					`UPDATE telegram_origin_receipts SET retry_not_before = -1 WHERE bot_key_hash = ? AND origin_key_hash = ?`,
+					v4BotHash, v5OrigActive,
+				); err == nil {
+					t.Fatalf("expected SQLite CHECK(retry_not_before >= 0) to reject negative timestamp after v5->v6 upgrade")
 				}
 			}
 
 			// Verify preserved M06 identities/grants/private_rules and post-upgrade precheck.
 			if startVer >= 3 {
 				if err := st.VerifyCryptoKeyRing(ctx, kr); err != nil {
-					t.Fatalf("VerifyCryptoKeyRing after v%d->v5 failed: %v", startVer, err)
+					t.Fatalf("VerifyCryptoKeyRing after v%d->v6 failed: %v", startVer, err)
 				}
 				gs, err := st.LookupTelegramGrantState(ctx, kr, tgUID, now)
 				if err != nil || !gs.Exists || gs.IdentityID != identityID || gs.OwnerNamespaceID != ownerNS || gs.Revision != 2 || !gs.EffectiveUse {
-					t.Fatalf("M06 identity/grant damaged after v%d->v5: %+v err=%v", startVer, gs, err)
+					t.Fatalf("M06 identity/grant damaged after v%d->v6: %+v err=%v", startVer, gs, err)
 				}
 				rules, err := st.ListActivePrivateRulesByOwner(ctx, kr, identityID)
 				if err != nil || len(rules) != 1 || rules[0].Payload.Name != ruleName {
-					t.Fatalf("M06 private_rules damaged after v%d->v5: rules=%+v err=%v", startVer, rules, err)
+					t.Fatalf("M06 private_rules damaged after v%d->v6: rules=%+v err=%v", startVer, rules, err)
 				}
 				if err := st.Close(); err != nil {
 					t.Fatal(err)
 				}
 				if err := PrecheckInitializedTelegramDB(ctx, dbPath, kr); err != nil {
-					t.Fatalf("PrecheckInitializedTelegramDB on upgraded v5 DB failed: %v", err)
+					t.Fatalf("PrecheckInitializedTelegramDB on upgraded v6 DB failed: %v", err)
 				}
 			}
 		})
@@ -1906,32 +1995,38 @@ func TestTelegramOriginReceiptClaimReclaimRaceAndSessionSync(t *testing.T) {
 		}
 	}
 
-	// 8. Explicit pre-delivery failed active attempt CAN be reclaimed atomically.
+	// 8. Explicit rev-1 pre-delivery failed active attempt CAN be reclaimed atomically
+	// (returning the prior origin receipt in existing so callers can enforce RetryNotBefore),
+	// whereas a rev > 1 failed session MUST NOT be reclaimed (defense in depth).
+	oRev2Fail, sRev2Fail := makePair(botA, "orig_rev2_failed_no_reclaim", scope, "sess_rev2_fail_1", TelegramSessionStateSelecting, "", TelegramDeliveryFailed, 2, t2)
+	if claimed, _, err := st.TryClaimTelegramOriginReceipt(ctx, oRev2Fail, sRev2Fail); err != nil || !claimed {
+		t.Fatalf("seed rev-2 failed: claimed=%v err=%v", claimed, err)
+	}
+	oRev2Retry, sRev2Retry := makePair(botA, "orig_rev2_failed_no_reclaim", scope, "sess_rev2_fail_2", TelegramSessionStateSelecting, "", TelegramDeliveryPending, 1, t2.Add(time.Second))
+	if claimed, existing, err := st.TryClaimTelegramOriginReceipt(ctx, oRev2Retry, sRev2Retry); err != nil || claimed || existing.SessionID != "sess_rev2_fail_1" {
+		t.Fatalf("rev-2 failed active origin MUST NOT reclaim: claimed=%v existing=%+v err=%v", claimed, existing, err)
+	}
+
 	oFail, sFail := makePair(botA, "orig_explicit_failed", scope, "sess_fail_1", TelegramSessionStateSelecting, "", TelegramDeliveryPending, 1, t2)
 	if claimed, _, err := st.TryClaimTelegramOriginReceipt(ctx, oFail, sFail); err != nil || !claimed {
 		t.Fatalf("claim before explicit fail: claimed=%v err=%v", claimed, err)
 	}
-	// Mark explicit delivery failure via UpsertTelegramSessionReceipt (syncs origin!).
-	if err := st.UpsertTelegramSessionReceipt(ctx, TelegramSessionReceipt{
-		BotKeyHash:     botA,
-		SessionID:      "sess_fail_1",
-		OwnerID:        owner,
-		ScopeHash:      scope,
-		Revision:       2,
-		State:          TelegramSessionStateSelecting,
-		DeliveryStatus: TelegramDeliveryFailed,
-		UpdatedAt:      t2.Add(2 * time.Second),
-	}); err != nil {
+	// Mark explicit rev-1 pre-delivery failure with RetryNotBefore via RecordTelegramOriginPreDeliveryFailure.
+	retryDeadline := t2.Add(5 * time.Second)
+	if err := st.RecordTelegramOriginPreDeliveryFailure(ctx, botA, "orig_explicit_failed", "sess_fail_1", retryDeadline, t2.Add(2*time.Second)); err != nil {
 		t.Fatal(err)
 	}
 	tReclaim := t2.Add(3 * time.Second)
 	oReclaim, sReclaim := makePair(botA, "orig_explicit_failed", scope, "sess_fail_reclaim_2", TelegramSessionStateSelecting, "", TelegramDeliveryPending, 1, tReclaim)
 	claimed, existing, err = st.TryClaimTelegramOriginReceipt(ctx, oReclaim, sReclaim)
-	if err != nil || !claimed || existing.OriginKeyHash != "" {
-		t.Fatalf("explicit failed active origin MUST reclaim cleanly: claimed=%v existing=%+v err=%v", claimed, existing, err)
+	// R06-A: reclaiming an existing origin row returns claimed=true along with the prior origin
+	// receipt in existing (DeliveryStatus=failed, SessionID=prev, RetryNotBefore intact) so the
+	// caller can honor any remaining Telegram retry_after deadline before re-sending.
+	if err != nil || !claimed || existing.OriginKeyHash != "orig_explicit_failed" || existing.SessionID != "sess_fail_1" || existing.DeliveryStatus != TelegramDeliveryFailed || !existing.RetryNotBefore.Equal(retryDeadline) {
+		t.Fatalf("explicit failed active origin MUST reclaim cleanly returning prior receipt: claimed=%v existing=%+v err=%v", claimed, existing, err)
 	}
 	gotReclaimedOrig, found, err := st.GetTelegramOriginReceipt(ctx, botA, "orig_explicit_failed")
-	if err != nil || !found || gotReclaimedOrig.SessionID != "sess_fail_reclaim_2" || gotReclaimedOrig.DeliveryStatus != TelegramDeliveryPending {
+	if err != nil || !found || gotReclaimedOrig.SessionID != "sess_fail_reclaim_2" || gotReclaimedOrig.DeliveryStatus != TelegramDeliveryPending || !gotReclaimedOrig.RetryNotBefore.IsZero() {
 		t.Fatalf("reclaimed origin receipt mismatch: %+v found=%v err=%v", gotReclaimedOrig, found, err)
 	}
 	gotReclaimedSess, found, err := st.GetTelegramSessionReceipt(ctx, botA, "sess_fail_reclaim_2")
@@ -1944,9 +2039,13 @@ func TestTelegramOriginReceiptClaimReclaimRaceAndSessionSync(t *testing.T) {
 		t.Fatalf("duplicate after reclaim should fail: claimed=%v existing=%+v err=%v", claimed, existing, err)
 	}
 
-	// 9. InvalidateActiveTelegramSessionsOnStartup marks active origins restart_invalidated AND blocks reclaim!
+	// 9. InvalidateActiveTelegramSessionsOnStartup marks delivered/pending/rev>1 active origins
+	// restart_invalidated (blocking reclaim) while preserving provably undelivered rev-1 failed
+	// origins + retry_not_before so post-restart recovery can reclaim them (M12 R06-A).
 	oActSent, sActSent := makePair(botA, "orig_active_sent_pre_restart", scope, "sess_pre_sent", TelegramSessionStateAwaitingConfirm, "lk_pre", TelegramDeliverySent, 1, tReclaim)
 	oActFail, sActFail := makePair(botA, "orig_active_fail_pre_restart", scope, "sess_pre_fail", TelegramSessionStateSelecting, "", TelegramDeliveryFailed, 1, tReclaim)
+	preRestartRetry := tReclaim.Add(3 * time.Second)
+	oActFail.RetryNotBefore = preRestartRetry
 	oOtherBot, sOtherBot := makePair(botB, "orig_other_bot_active", scope, "sess_other_bot", TelegramSessionStateSelecting, "", TelegramDeliverySent, 1, tReclaim)
 	for _, pair := range []struct {
 		o TelegramOriginReceipt
@@ -1976,16 +2075,27 @@ func TestTelegramOriginReceiptClaimReclaimRaceAndSessionSync(t *testing.T) {
 	}
 	defer st2.Close()
 
-	// Active botA origins became restart_invalidated and MUST NOT be reclaimed (neither sent nor failed!).
-	for _, origKey := range []string{"orig_active_sent_pre_restart", "orig_active_fail_pre_restart", "orig_explicit_failed"} {
+	// Active sent, pending (orig_explicit_failed), and rev-2 failed botA origins became
+	// restart_invalidated and MUST NOT be reclaimed.
+	for _, origKey := range []string{"orig_active_sent_pre_restart", "orig_explicit_failed", "orig_rev2_failed_no_reclaim"} {
 		gotO, found, err := st2.GetTelegramOriginReceipt(ctx, botA, origKey)
-		if err != nil || !found || gotO.State != TelegramSessionStateRestartInvalidated || !gotO.UpdatedAt.Equal(tRestart) {
+		if err != nil || !found || gotO.State != TelegramSessionStateRestartInvalidated || !gotO.UpdatedAt.Equal(tRestart) || !gotO.RetryNotBefore.IsZero() {
 			t.Fatalf("origin %s not marked restart_invalidated across restart: %+v found=%v err=%v", origKey, gotO, found, err)
 		}
 		oRetry, sRetry := makePair(botA, origKey, scope, "sess_post_restart_"+origKey, TelegramSessionStateSelecting, "", TelegramDeliveryPending, 1, tRestart.Add(time.Second))
 		if claimed, existing, err := st2.TryClaimTelegramOriginReceipt(ctx, oRetry, sRetry); err != nil || claimed || existing.State != TelegramSessionStateRestartInvalidated {
 			t.Fatalf("restart_invalidated origin %s must NEVER auto-resurrect: claimed=%v existing=%+v err=%v", origKey, claimed, existing, err)
 		}
+	}
+	// Provably undelivered rev-1 pre-delivery failed origin survived startup invalidation with
+	// retry_not_before intact and reclaims cleanly across restart!
+	gotPreFail, found, err := st2.GetTelegramOriginReceipt(ctx, botA, "orig_active_fail_pre_restart")
+	if err != nil || !found || gotPreFail.State != TelegramSessionStateSelecting || gotPreFail.DeliveryStatus != TelegramDeliveryFailed || !gotPreFail.RetryNotBefore.Equal(preRestartRetry) {
+		t.Fatalf("rev-1 pre-delivery failed origin was unexpectedly invalidated across restart: %+v found=%v err=%v", gotPreFail, found, err)
+	}
+	oPreFailRetry, sPreFailRetry := makePair(botA, "orig_active_fail_pre_restart", scope, "sess_post_restart_reclaim_fail", TelegramSessionStateSelecting, "", TelegramDeliveryPending, 1, tRestart.Add(time.Second))
+	if claimed, existing, err := st2.TryClaimTelegramOriginReceipt(ctx, oPreFailRetry, sPreFailRetry); err != nil || !claimed || existing.SessionID != "sess_pre_fail" || existing.DeliveryStatus != TelegramDeliveryFailed || !existing.RetryNotBefore.Equal(preRestartRetry) {
+		t.Fatalf("rev-1 pre-delivery failed origin MUST reclaim across restart with RetryNotBefore intact: claimed=%v existing=%+v err=%v", claimed, existing, err)
 	}
 	// Confirmed origin and other bot's active origin remained untouched.
 	if gotConf, _, _ := st2.GetTelegramOriginReceipt(ctx, botA, "orig_confirmed_flow"); gotConf.State != TelegramSessionStateConfirmedPreview {
@@ -2547,17 +2657,17 @@ func TestTelegramOriginClaimLegacyV4UpgradeProtection(t *testing.T) {
 	}
 	_ = os.Chmod(dbPath, 0o600)
 
-	// 2. Upgrade v4 -> v5 via Open.
+	// 2. Upgrade v4 -> v6 via Open.
 	st, err := Open(ctx, dbPath)
 	if err != nil {
-		t.Fatalf("Open upgrading v4 -> v5: %v", err)
+		t.Fatalf("Open upgrading v4 -> v6: %v", err)
 	}
 	defer func() { _ = st.Close() }()
 	ver, err := st.SchemaVersion(ctx)
-	if err != nil || ver != 5 {
-		t.Fatalf("SchemaVersion = %d (err=%v), want 5", ver, err)
+	if err != nil || ver != CurrentSchemaVersion {
+		t.Fatalf("SchemaVersion = %d (err=%v), want %d", ver, err, CurrentSchemaVersion)
 	}
-	assertSchemaV5ObjectsExist(t, ctx, st)
+	assertSchemaV6ObjectsExist(t, ctx, st)
 
 	tClaim := t0.Add(30 * time.Minute)
 	makeClaimPair := func(bot, own, origKey, sc, sessID string) (TelegramOriginReceipt, TelegramSessionReceipt) {
@@ -2930,4 +3040,552 @@ func TestTelegramOriginClaimLegacyV4UpgradeProtection(t *testing.T) {
 		t.Fatal(err)
 	}
 	scanRawFiles("after-second-close")
+}
+
+func TestTelegramPreDeliveryFailureRetryNotBeforeAndStartupPreservation(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "tg_r06a", "koigo.db")
+	st, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, dk := mustRandomKeyB64(t, 32)
+	_, ik := mustRandomKeyB64(t, 32)
+	kr, err := NewCryptoKeyRing(dk, ik)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const (
+		canaryBotToken  = "900000003:CANARY_R06A_BOT_TOKEN_429"
+		canaryUID       = "9007199254740993"
+		canaryChatID    = "-100900719925479"
+		canarySubURL    = "https://sub.example.invalid/r06a?secret=CANARY_R06A_SECRET_URL"
+		canaryRuleName  = "CANARY_R06A_RULE"
+		canaryOriginRaw = "/test CANARY_R06A_CMD_TEXT"
+	)
+
+	botA := kr.IndexHMAC("tg:bot", canaryBotToken)
+	botB := kr.IndexHMAC("tg:bot", "other-r06a-bot")
+	owner := "tg:id_r06a_owner"
+	scopeFor := func(tag string) string {
+		return kr.IndexHMAC("tg:scope", botA, canaryUID, canaryChatID, tag)
+	}
+	originFor := func(tag string) string {
+		return kr.IndexHMAC("tg:origin", botA, canaryChatID, canaryUID, canaryOriginRaw, tag)
+	}
+	logicalFor := func(tag string) string {
+		return kr.IndexHMAC("tg:logical", botA, owner, canarySubURL, canaryRuleName, tag)
+	}
+
+	t0 := time.Date(2026, 12, 13, 3, 0, 0, 0, time.UTC)
+
+	claimPair := func(bot, origKey, sc, sessID, state, lk, deliv string, rev int64, retryAt, ts time.Time) {
+		t.Helper()
+		claimed, _, err := st.TryClaimTelegramOriginReceiptWithLegacyScopes(ctx, TelegramOriginReceipt{
+			BotKeyHash:     bot,
+			OriginKeyHash:  origKey,
+			OwnerID:        owner,
+			ScopeHash:      sc,
+			SessionID:      sessID,
+			State:          state,
+			LogicalKeyHash: lk,
+			DeliveryStatus: deliv,
+			RetryNotBefore: retryAt,
+			ExpiresAt:      ts.Add(10 * time.Minute),
+			CreatedAt:      ts,
+			UpdatedAt:      ts,
+		}, TelegramSessionReceipt{
+			BotKeyHash:     bot,
+			SessionID:      sessID,
+			OwnerID:        owner,
+			ScopeHash:      sc,
+			Revision:       rev,
+			State:          state,
+			LogicalKeyHash: lk,
+			DeliveryStatus: deliv,
+			ExpiresAt:      ts.Add(10 * time.Minute),
+			CreatedAt:      ts,
+			UpdatedAt:      ts,
+		}, nil)
+		if err != nil || !claimed {
+			t.Fatalf("seed claim %s/%s failed: claimed=%v err=%v", origKey, sessID, claimed, err)
+		}
+	}
+
+	// 1. Input validation on RecordTelegramOriginPreDeliveryFailure and TryClaimTelegramOriginReceipt.
+	negTime := time.UnixMilli(-1).UTC()
+	if err := st.RecordTelegramOriginPreDeliveryFailure(ctx, "/bot/"+canaryBotToken, originFor("v1"), "sess_v1", t0, t0); !errors.Is(err, ErrInvalidTelegramReceipt) {
+		t.Fatalf("expected ErrInvalidTelegramReceipt for bad bot_key_hash, got %v", err)
+	}
+	if err := st.RecordTelegramOriginPreDeliveryFailure(ctx, botA, canarySubURL, "sess_v1", t0, t0); !errors.Is(err, ErrInvalidTelegramReceipt) {
+		t.Fatalf("expected ErrInvalidTelegramReceipt for bad origin_key_hash, got %v", err)
+	}
+	if err := st.RecordTelegramOriginPreDeliveryFailure(ctx, botA, originFor("v1"), "bad session id", t0, t0); !errors.Is(err, ErrInvalidTelegramReceipt) {
+		t.Fatalf("expected ErrInvalidTelegramReceipt for bad session_id, got %v", err)
+	}
+	if err := st.RecordTelegramOriginPreDeliveryFailure(ctx, botA, originFor("v1"), "sess_v1", negTime, t0); !errors.Is(err, ErrInvalidTelegramReceipt) {
+		t.Fatalf("expected ErrInvalidTelegramReceipt for negative retry_not_before, got %v", err)
+	}
+	if _, _, err := st.TryClaimTelegramOriginReceipt(ctx, TelegramOriginReceipt{
+		BotKeyHash:     botA,
+		OriginKeyHash:  originFor("neg_retry"),
+		OwnerID:        owner,
+		ScopeHash:      scopeFor("neg_retry"),
+		SessionID:      "sess_neg_retry",
+		State:          TelegramSessionStateSelecting,
+		DeliveryStatus: TelegramDeliveryPending,
+		RetryNotBefore: negTime,
+		CreatedAt:      t0,
+		UpdatedAt:      t0,
+	}, TelegramSessionReceipt{
+		BotKeyHash:     botA,
+		SessionID:      "sess_neg_retry",
+		OwnerID:        owner,
+		ScopeHash:      scopeFor("neg_retry"),
+		Revision:       1,
+		State:          TelegramSessionStateSelecting,
+		DeliveryStatus: TelegramDeliveryPending,
+		CreatedAt:      t0,
+		UpdatedAt:      t0,
+	}); !errors.Is(err, ErrInvalidTelegramReceipt) {
+		t.Fatalf("expected ErrInvalidTelegramReceipt for negative origin.RetryNotBefore, got %v", err)
+	}
+
+	// 2. RecordTelegramOriginPreDeliveryFailure positive cases (with retry_not_before and zero retry_not_before).
+	orig930 := originFor("upd_930")
+	scope930 := scopeFor("upd_930")
+	claimPair(botA, orig930, scope930, "sess_930_a1", TelegramSessionStateSelecting, "", TelegramDeliveryPending, 1, time.Time{}, t0)
+
+	retry930 := t0.Add(3 * time.Second)
+	tFail930 := t0.Add(150 * time.Millisecond)
+	if err := st.RecordTelegramOriginPreDeliveryFailure(ctx, botA, orig930, "sess_930_a1", retry930, tFail930); err != nil {
+		t.Fatalf("RecordTelegramOriginPreDeliveryFailure(930): %v", err)
+	}
+	gotO930, found, err := st.GetTelegramOriginReceipt(ctx, botA, orig930)
+	if err != nil || !found || gotO930.DeliveryStatus != TelegramDeliveryFailed || !gotO930.RetryNotBefore.Equal(retry930) || !gotO930.UpdatedAt.Equal(tFail930) {
+		t.Fatalf("origin 930 after pre-delivery failure mismatch: %+v found=%v err=%v", gotO930, found, err)
+	}
+	gotS930, found, err := st.GetTelegramSessionReceipt(ctx, botA, "sess_930_a1")
+	if err != nil || !found || gotS930.DeliveryStatus != TelegramDeliveryFailed || gotS930.Revision != 1 || !gotS930.UpdatedAt.Equal(tFail930) {
+		t.Fatalf("session 930 after pre-delivery failure mismatch: %+v found=%v err=%v", gotS930, found, err)
+	}
+
+	// Calling RecordTelegramOriginPreDeliveryFailure again on an already rev-1 failed session updates retry_not_before cleanly.
+	retry930Updated := t0.Add(3500 * time.Millisecond)
+	tFail930Updated := t0.Add(200 * time.Millisecond)
+	if err := st.RecordTelegramOriginPreDeliveryFailure(ctx, botA, orig930, "sess_930_a1", retry930Updated, tFail930Updated); err != nil {
+		t.Fatalf("RecordTelegramOriginPreDeliveryFailure(930 update): %v", err)
+	}
+	gotO930, _, _ = st.GetTelegramOriginReceipt(ctx, botA, orig930)
+	if !gotO930.RetryNotBefore.Equal(retry930Updated) || !gotO930.UpdatedAt.Equal(tFail930Updated) {
+		t.Fatalf("origin 930 updated retry_not_before mismatch: %+v", gotO930)
+	}
+
+	// Active awaiting_confirm (with retry_not_before) and confirming (with zero retry_not_before).
+	origAwaitFail := originFor("await_fail")
+	claimPair(botA, origAwaitFail, scopeFor("await_fail"), "sess_await_fail", TelegramSessionStateAwaitingConfirm, "", TelegramDeliveryPending, 1, time.Time{}, t0)
+	retryAwait := t0.Add(5 * time.Second)
+	if err := st.RecordTelegramOriginPreDeliveryFailure(ctx, botA, origAwaitFail, "sess_await_fail", retryAwait, tFail930); err != nil {
+		t.Fatalf("RecordTelegramOriginPreDeliveryFailure(await_fail): %v", err)
+	}
+	origConfFail := originFor("conf_fail_zero")
+	claimPair(botA, origConfFail, scopeFor("conf_fail_zero"), "sess_conf_fail_zero", TelegramSessionStateConfirming, "", TelegramDeliveryPending, 1, time.Time{}, t0)
+	if err := st.RecordTelegramOriginPreDeliveryFailure(ctx, botA, origConfFail, "sess_conf_fail_zero", time.Time{}, tFail930); err != nil {
+		t.Fatalf("RecordTelegramOriginPreDeliveryFailure(conf_fail_zero): %v", err)
+	}
+	if gotZero, _, _ := st.GetTelegramOriginReceipt(ctx, botA, origConfFail); gotZero.DeliveryStatus != TelegramDeliveryFailed || !gotZero.RetryNotBefore.IsZero() {
+		t.Fatalf("zero retry_not_before pre-delivery failure mismatch: %+v", gotZero)
+	}
+
+	// 3. Downgrade protection: RecordTelegramOriginPreDeliveryFailure MUST refuse to downgrade
+	// sent, unknown, suppressed, rev>1, confirmed_preview, terminal/invalidated, or mismatched rows!
+	downgradeCases := []struct {
+		name     string
+		state    string
+		deliv    string
+		rev      int64
+		lk       string
+		sessID   string
+		origKey  string
+		callSess string
+	}{
+		{"rev1_sent", TelegramSessionStateSelecting, TelegramDeliverySent, 1, "", "sess_dg_sent", originFor("dg_sent"), "sess_dg_sent"},
+		{"rev1_unknown", TelegramSessionStateSelecting, TelegramDeliveryUnknown, 1, "", "sess_dg_unk", originFor("dg_unk"), "sess_dg_unk"},
+		{"rev1_suppressed", TelegramSessionStateSelecting, TelegramDeliverySuppressed, 1, "", "sess_dg_supp", originFor("dg_supp"), "sess_dg_supp"},
+		{"rev2_pending", TelegramSessionStateSelecting, TelegramDeliveryPending, 2, "", "sess_dg_rev2_pend", originFor("dg_rev2_pend"), "sess_dg_rev2_pend"},
+		{"rev2_failed", TelegramSessionStateSelecting, TelegramDeliveryFailed, 2, "", "sess_dg_rev2_fail", originFor("dg_rev2_fail"), "sess_dg_rev2_fail"},
+		{"confirmed_preview_rev1", TelegramSessionStateConfirmedPreview, TelegramDeliverySent, 1, logicalFor("dg_cp1"), "sess_dg_cp1", originFor("dg_cp1"), "sess_dg_cp1"},
+		{"confirmed_preview_rev2", TelegramSessionStateConfirmedPreview, TelegramDeliverySent, 2, logicalFor("dg_cp2"), "sess_dg_cp2", originFor("dg_cp2"), "sess_dg_cp2"},
+		{"cancelled", TelegramSessionStateCancelled, TelegramDeliveryPending, 1, "", "sess_dg_can", originFor("dg_can"), "sess_dg_can"},
+		{"expired", TelegramSessionStateExpired, TelegramDeliveryPending, 1, "", "sess_dg_exp", originFor("dg_exp"), "sess_dg_exp"},
+		{"superseded", TelegramSessionStateSuperseded, TelegramDeliveryPending, 1, "", "sess_dg_sup", originFor("dg_sup"), "sess_dg_sup"},
+		{"restart_invalidated", TelegramSessionStateRestartInvalidated, TelegramDeliveryPending, 2, "", "sess_dg_rst", originFor("dg_rst"), "sess_dg_rst"},
+		{"mismatched_session_id", TelegramSessionStateSelecting, TelegramDeliveryPending, 1, "", "sess_dg_real", originFor("dg_mismatch"), "sess_dg_wrong"},
+	}
+	for _, tc := range downgradeCases {
+		claimPair(botA, tc.origKey, scopeFor(tc.name), tc.sessID, tc.state, tc.lk, tc.deliv, tc.rev, time.Time{}, t0)
+		if err := st.RecordTelegramOriginPreDeliveryFailure(ctx, botA, tc.origKey, tc.callSess, t0.Add(9*time.Second), t0.Add(time.Second)); err != nil {
+			t.Fatalf("downgrade case %s returned unexpected err: %v", tc.name, err)
+		}
+		gotO, found, err := st.GetTelegramOriginReceipt(ctx, botA, tc.origKey)
+		if err != nil || !found {
+			t.Fatalf("downgrade case %s origin missing: found=%v err=%v", tc.name, found, err)
+		}
+		if gotO.DeliveryStatus != tc.deliv || gotO.State != tc.state || !gotO.RetryNotBefore.IsZero() || !gotO.UpdatedAt.Equal(t0) {
+			t.Fatalf("downgrade case %s mutated origin receipt: got=%+v want state=%s deliv=%s retry=0 updated=%v", tc.name, gotO, tc.state, tc.deliv, t0)
+		}
+		gotS, found, err := st.GetTelegramSessionReceipt(ctx, botA, tc.sessID)
+		if err != nil || !found {
+			t.Fatalf("downgrade case %s session missing: found=%v err=%v", tc.name, found, err)
+		}
+		if gotS.DeliveryStatus != tc.deliv || gotS.State != tc.state || gotS.Revision != tc.rev || !gotS.UpdatedAt.Equal(t0) {
+			t.Fatalf("downgrade case %s mutated session receipt: got=%+v want state=%s deliv=%s rev=%d updated=%v", tc.name, gotS, tc.state, tc.deliv, tc.rev, t0)
+		}
+	}
+
+	// Mismatched originKeyHash against a valid pending rev-1 session must NOT partially mutate session either!
+	origReal := originFor("dg_orig_real")
+	claimPair(botA, origReal, scopeFor("dg_orig_real"), "sess_dg_orig_real", TelegramSessionStateSelecting, "", TelegramDeliveryPending, 1, time.Time{}, t0)
+	if err := st.RecordTelegramOriginPreDeliveryFailure(ctx, botA, originFor("dg_orig_missing"), "sess_dg_orig_real", t0.Add(9*time.Second), t0.Add(time.Second)); err != nil {
+		t.Fatalf("mismatched origin_key_hash returned unexpected err: %v", err)
+	}
+	if gotS, _, _ := st.GetTelegramSessionReceipt(ctx, botA, "sess_dg_orig_real"); gotS.DeliveryStatus != TelegramDeliveryPending || !gotS.UpdatedAt.Equal(t0) {
+		t.Fatalf("mismatched origin_key_hash partially mutated session receipt: %+v", gotS)
+	}
+
+	// 4. InvalidateActiveTelegramSessionsOnStartup:
+	// Seed another bot's active row to verify strict bot isolation.
+	origBotB := originFor("botb_active")
+	claimPair(botB, origBotB, scopeFor("botb_active"), "sess_botb_active", TelegramSessionStateSelecting, "", TelegramDeliveryPending, 1, time.Time{}, t0)
+
+	// Active botA sessions that MUST be invalidated (7 total):
+	//   sess_dg_sent (rev1, sent), sess_dg_unk (rev1, unknown), sess_dg_supp (rev1, suppressed),
+	//   sess_dg_rev2_pend (rev2, pending), sess_dg_rev2_fail (rev2, failed),
+	//   sess_dg_real (rev1, pending), sess_dg_orig_real (rev1, pending).
+	// Preserved active botA rev-1 failed sessions (3 total):
+	//   sess_930_a1, sess_await_fail, sess_conf_fail_zero.
+	tRestart := t0.Add(400 * time.Millisecond)
+	affected, err := st.InvalidateActiveTelegramSessionsOnStartup(ctx, botA, tRestart)
+	if err != nil {
+		t.Fatalf("InvalidateActiveTelegramSessionsOnStartup: %v", err)
+	}
+	if affected != 7 {
+		t.Fatalf("InvalidateActiveTelegramSessionsOnStartup affected = %d, want 7", affected)
+	}
+	// Repeat call MUST be idempotent (0 affected) while still preserving rev-1 failed rows.
+	affected2, err := st.InvalidateActiveTelegramSessionsOnStartup(ctx, botA, tRestart.Add(100*time.Millisecond))
+	if err != nil || affected2 != 0 {
+		t.Fatalf("repeat InvalidateActiveTelegramSessionsOnStartup = %d (err=%v), want 0", affected2, err)
+	}
+
+	// Scan raw DB + WAL + SHM while open before restart.
+	forbidden := [][]byte{
+		[]byte(canaryBotToken),
+		[]byte("CANARY_R06A_BOT_TOKEN_429"),
+		[]byte(canaryUID),
+		[]byte(canaryChatID),
+		[]byte(canarySubURL),
+		[]byte("CANARY_R06A_SECRET_URL"),
+		[]byte(canaryRuleName),
+		[]byte(canaryOriginRaw),
+		[]byte("CANARY_R06A_CMD_TEXT"),
+	}
+	scanRaw := func(stage string) {
+		t.Helper()
+		for _, p := range []string{dbPath, dbPath + "-wal", dbPath + "-shm"} {
+			raw, rErr := os.ReadFile(p)
+			if rErr != nil {
+				continue
+			}
+			for _, marker := range forbidden {
+				if bytes.Contains(raw, marker) {
+					t.Fatalf("[%s] file %s leaked forbidden plaintext marker %q", stage, filepath.Base(p), string(marker))
+				}
+			}
+		}
+	}
+	scanRaw("while-open-wal-before-restart")
+
+	// 5. Simulate process restart: Close & reopen SQLite.
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	scanRaw("after-first-close")
+
+	// Closed store rejects RecordTelegramOriginPreDeliveryFailure cleanly.
+	if err := st.RecordTelegramOriginPreDeliveryFailure(ctx, botA, orig930, "sess_930_a1", retry930Updated, tRestart); !errors.Is(err, ErrStoreClosed) {
+		t.Fatalf("expected ErrStoreClosed on closed store, got %v", err)
+	}
+
+	st2, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("reopen store after restart: %v", err)
+	}
+	defer func() { _ = st2.Close() }()
+
+	// Verify all 7 invalidated origins & sessions are restart_invalidated and CANNOT be reclaimed.
+	for _, tc := range []struct {
+		origKey string
+		sessID  string
+		wantRev int64
+	}{
+		{originFor("dg_sent"), "sess_dg_sent", 2},
+		{originFor("dg_unk"), "sess_dg_unk", 2},
+		{originFor("dg_supp"), "sess_dg_supp", 2},
+		{originFor("dg_rev2_pend"), "sess_dg_rev2_pend", 3},
+		{originFor("dg_rev2_fail"), "sess_dg_rev2_fail", 3},
+		{originFor("dg_mismatch"), "sess_dg_real", 2},
+		{origReal, "sess_dg_orig_real", 2},
+	} {
+		gotS, found, err := st2.GetTelegramSessionReceipt(ctx, botA, tc.sessID)
+		if err != nil || !found || gotS.State != TelegramSessionStateRestartInvalidated || gotS.Revision != tc.wantRev {
+			t.Fatalf("expected %s to be restart_invalidated rev=%d: got=%+v found=%v err=%v", tc.sessID, tc.wantRev, gotS, found, err)
+		}
+		gotO, found, err := st2.GetTelegramOriginReceipt(ctx, botA, tc.origKey)
+		if err != nil || !found || gotO.State != TelegramSessionStateRestartInvalidated || !gotO.RetryNotBefore.IsZero() {
+			t.Fatalf("expected origin %s to be restart_invalidated retry=0: got=%+v found=%v err=%v", tc.origKey, gotO, found, err)
+		}
+		claimed, existing, err := st2.TryClaimTelegramOriginReceiptWithLegacyScopes(ctx, TelegramOriginReceipt{
+			BotKeyHash:     botA,
+			OriginKeyHash:  tc.origKey,
+			OwnerID:        owner,
+			ScopeHash:      gotO.ScopeHash,
+			SessionID:      "sess_retry_" + tc.sessID,
+			State:          TelegramSessionStateSelecting,
+			DeliveryStatus: TelegramDeliveryPending,
+			CreatedAt:      tRestart.Add(time.Second),
+			UpdatedAt:      tRestart.Add(time.Second),
+		}, TelegramSessionReceipt{
+			BotKeyHash:     botA,
+			SessionID:      "sess_retry_" + tc.sessID,
+			OwnerID:        owner,
+			ScopeHash:      gotO.ScopeHash,
+			Revision:       1,
+			State:          TelegramSessionStateSelecting,
+			DeliveryStatus: TelegramDeliveryPending,
+			CreatedAt:      tRestart.Add(time.Second),
+			UpdatedAt:      tRestart.Add(time.Second),
+		}, nil)
+		if err != nil || claimed || existing.State != TelegramSessionStateRestartInvalidated {
+			t.Fatalf("invalidated origin %s must NOT be reclaimed: claimed=%v existing=%+v err=%v", tc.origKey, claimed, existing, err)
+		}
+	}
+
+	// Verify botB active session was untouched.
+	if gotB, found, err := st2.GetTelegramOriginReceipt(ctx, botB, origBotB); err != nil || !found || gotB.State != TelegramSessionStateSelecting || gotB.DeliveryStatus != TelegramDeliveryPending {
+		t.Fatalf("botB active origin was unexpectedly altered: %+v found=%v err=%v", gotB, found, err)
+	}
+
+	// 6. Post-restart reclaim of update 930 returns claimed=true + existing.RetryNotBefore intact,
+	// resets stored retry_not_before to 0, and cleans up replaced session row!
+	tReclaim := tRestart.Add(100 * time.Millisecond)
+	claimed, existing, err := st2.TryClaimTelegramOriginReceiptWithLegacyScopes(ctx, TelegramOriginReceipt{
+		BotKeyHash:     botA,
+		OriginKeyHash:  orig930,
+		OwnerID:        owner,
+		ScopeHash:      scope930,
+		SessionID:      "sess_930_a2",
+		State:          TelegramSessionStateSelecting,
+		DeliveryStatus: TelegramDeliveryPending,
+		ExpiresAt:      tReclaim.Add(10 * time.Minute),
+		CreatedAt:      tReclaim,
+		UpdatedAt:      tReclaim,
+	}, TelegramSessionReceipt{
+		BotKeyHash:     botA,
+		SessionID:      "sess_930_a2",
+		OwnerID:        owner,
+		ScopeHash:      scope930,
+		Revision:       1,
+		State:          TelegramSessionStateSelecting,
+		DeliveryStatus: TelegramDeliveryPending,
+		ExpiresAt:      tReclaim.Add(10 * time.Minute),
+		CreatedAt:      tReclaim,
+		UpdatedAt:      tReclaim,
+	}, nil)
+	if err != nil || !claimed {
+		t.Fatalf("post-restart reclaim of 930 failed: claimed=%v existing=%+v err=%v", claimed, existing, err)
+	}
+	if existing.OriginKeyHash != orig930 ||
+		existing.SessionID != "sess_930_a1" ||
+		existing.DeliveryStatus != TelegramDeliveryFailed ||
+		existing.State != TelegramSessionStateSelecting ||
+		!existing.RetryNotBefore.Equal(retry930Updated) {
+		t.Fatalf("post-restart reclaim existing receipt mismatch: got=%+v want session=sess_930_a1 retry=%v", existing, retry930Updated)
+	}
+
+	gotO930After, found, err := st2.GetTelegramOriginReceipt(ctx, botA, orig930)
+	if err != nil || !found || gotO930After.SessionID != "sess_930_a2" || gotO930After.DeliveryStatus != TelegramDeliveryPending || !gotO930After.RetryNotBefore.IsZero() {
+		t.Fatalf("reclaimed origin 930 row mismatch: %+v found=%v err=%v", gotO930After, found, err)
+	}
+	if _, oldFound, err := st2.GetTelegramSessionReceipt(ctx, botA, "sess_930_a1"); err != nil || oldFound {
+		t.Fatalf("expected replaced pre-delivery failed session sess_930_a1 to be cleaned up: found=%v err=%v", oldFound, err)
+	}
+	if tot, conf, lk, err := st2.CountTelegramSessionsByScope(ctx, botA, scope930); err != nil || tot != 1 || conf != 0 || lk != 0 {
+		t.Fatalf("scope930 counts after reclaim = (%d,%d,%d,err=%v), want (1,0,0,nil)", tot, conf, lk, err)
+	}
+
+	// Brand-new claim (no prior row) still returns claimed=true and zero existing receipt.
+	origFresh := originFor("fresh_after_restart")
+	claimedFresh, existingFresh, err := st2.TryClaimTelegramOriginReceiptWithLegacyScopes(ctx, TelegramOriginReceipt{
+		BotKeyHash:     botA,
+		OriginKeyHash:  origFresh,
+		OwnerID:        owner,
+		ScopeHash:      scopeFor("fresh_after_restart"),
+		SessionID:      "sess_fresh_1",
+		State:          TelegramSessionStateSelecting,
+		DeliveryStatus: TelegramDeliveryPending,
+		CreatedAt:      tReclaim,
+		UpdatedAt:      tReclaim,
+	}, TelegramSessionReceipt{
+		BotKeyHash:     botA,
+		SessionID:      "sess_fresh_1",
+		OwnerID:        owner,
+		ScopeHash:      scopeFor("fresh_after_restart"),
+		Revision:       1,
+		State:          TelegramSessionStateSelecting,
+		DeliveryStatus: TelegramDeliveryPending,
+		CreatedAt:      tReclaim,
+		UpdatedAt:      tReclaim,
+	}, nil)
+	if err != nil || !claimedFresh || existingFresh != (TelegramOriginReceipt{}) {
+		t.Fatalf("brand-new claim mismatch: claimed=%v existing=%+v err=%v", claimedFresh, existingFresh, err)
+	}
+
+	// 7. Concurrent 12-way post-restart reclaim race on preserved origAwaitFail (with retryAwait):
+	// strictly 1 winner gets claimed=true + existing.RetryNotBefore==retryAwait; all 11 losers see claimed=false!
+	{
+		const racers = 12
+		startCh := make(chan struct{})
+		var wg sync.WaitGroup
+		type resT struct {
+			claimed  bool
+			existing TelegramOriginReceipt
+			sessID   string
+			err      error
+		}
+		res := make([]resT, racers)
+		for i := 0; i < racers; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				sid := "sess_await_reclaim_" + strconv.Itoa(idx)
+				<-startCh
+				c, ex, rErr := st2.TryClaimTelegramOriginReceiptWithLegacyScopes(ctx, TelegramOriginReceipt{
+					BotKeyHash:     botA,
+					OriginKeyHash:  origAwaitFail,
+					OwnerID:        owner,
+					ScopeHash:      scopeFor("await_fail"),
+					SessionID:      sid,
+					State:          TelegramSessionStateAwaitingConfirm,
+					DeliveryStatus: TelegramDeliveryPending,
+					CreatedAt:      tReclaim,
+					UpdatedAt:      tReclaim,
+				}, TelegramSessionReceipt{
+					BotKeyHash:     botA,
+					SessionID:      sid,
+					OwnerID:        owner,
+					ScopeHash:      scopeFor("await_fail"),
+					Revision:       1,
+					State:          TelegramSessionStateAwaitingConfirm,
+					DeliveryStatus: TelegramDeliveryPending,
+					CreatedAt:      tReclaim,
+					UpdatedAt:      tReclaim,
+				}, nil)
+				res[idx] = resT{claimed: c, existing: ex, sessID: sid, err: rErr}
+			}(i)
+		}
+		close(startCh)
+		wg.Wait()
+
+		winners := 0
+		var winSess string
+		for i, r := range res {
+			if r.err != nil {
+				t.Fatalf("reclaim race[%d] unexpected error: %v", i, r.err)
+			}
+			if r.claimed {
+				winners++
+				winSess = r.sessID
+				if r.existing.SessionID != "sess_await_fail" || r.existing.DeliveryStatus != TelegramDeliveryFailed || !r.existing.RetryNotBefore.Equal(retryAwait) {
+					t.Fatalf("reclaim race winner[%d] wrong prior receipt: %+v", i, r.existing)
+				}
+			}
+		}
+		if winners != 1 {
+			t.Fatalf("concurrent reclaim winners = %d, want strictly 1", winners)
+		}
+		for i, r := range res {
+			if !r.claimed && r.existing.SessionID != winSess {
+				t.Fatalf("reclaim race loser[%d] saw session %q, want %q", i, r.existing.SessionID, winSess)
+			}
+		}
+	}
+
+	// 8. Defense-in-depth reclaim check when origin row has no companion session row:
+	// orphan origin with selecting + failed is allowed to reclaim cleanly returning prior RetryNotBefore.
+	origOrphan := originFor("orphan_failed_origin")
+	orphanRetry := t0.Add(7 * time.Second)
+	if _, err := st2.db.ExecContext(ctx,
+		`INSERT INTO telegram_origin_receipts(
+		     bot_key_hash, origin_key_hash, owner_id, scope_hash, session_id, state,
+		     logical_key_hash, delivery_status, retry_not_before, expires_at, created_at, updated_at
+		 ) VALUES(?, ?, ?, ?, 'sess_missing_orphan', 'selecting', '', 'failed', ?, ?, ?, ?)`,
+		botA, origOrphan, owner, scopeFor("orphan_failed_origin"),
+		orphanRetry.UTC().UnixMilli(), t0.Add(10*time.Minute).UTC().UnixMilli(), t0.UTC().UnixMilli(), t0.UTC().UnixMilli(),
+	); err != nil {
+		t.Fatalf("seed orphan failed origin: %v", err)
+	}
+	claimedOrp, existingOrp, err := st2.TryClaimTelegramOriginReceiptWithLegacyScopes(ctx, TelegramOriginReceipt{
+		BotKeyHash:     botA,
+		OriginKeyHash:  origOrphan,
+		OwnerID:        owner,
+		ScopeHash:      scopeFor("orphan_failed_origin"),
+		SessionID:      "sess_orphan_reclaimed",
+		State:          TelegramSessionStateSelecting,
+		DeliveryStatus: TelegramDeliveryPending,
+		CreatedAt:      tReclaim,
+		UpdatedAt:      tReclaim,
+	}, TelegramSessionReceipt{
+		BotKeyHash:     botA,
+		SessionID:      "sess_orphan_reclaimed",
+		OwnerID:        owner,
+		ScopeHash:      scopeFor("orphan_failed_origin"),
+		Revision:       1,
+		State:          TelegramSessionStateSelecting,
+		DeliveryStatus: TelegramDeliveryPending,
+		CreatedAt:      tReclaim,
+		UpdatedAt:      tReclaim,
+	}, nil)
+	if err != nil || !claimedOrp || existingOrp.SessionID != "sess_missing_orphan" || !existingOrp.RetryNotBefore.Equal(orphanRetry) {
+		t.Fatalf("orphan failed origin reclaim mismatch: claimed=%v existing=%+v err=%v", claimedOrp, existingOrp, err)
+	}
+
+	// UpsertTelegramSessionReceipt transitioning away from rev-1 failed clears retry_not_before to 0.
+	if err := st2.RecordTelegramOriginPreDeliveryFailure(ctx, botA, origOrphan, "sess_orphan_reclaimed", tReclaim.Add(4*time.Second), tReclaim.Add(time.Second)); err != nil {
+		t.Fatalf("RecordTelegramOriginPreDeliveryFailure(orphan_reclaimed): %v", err)
+	}
+	if err := st2.UpsertTelegramSessionReceipt(ctx, TelegramSessionReceipt{
+		BotKeyHash:     botA,
+		SessionID:      "sess_orphan_reclaimed",
+		OwnerID:        owner,
+		ScopeHash:      scopeFor("orphan_failed_origin"),
+		Revision:       1,
+		State:          TelegramSessionStateSelecting,
+		DeliveryStatus: TelegramDeliverySent,
+		UpdatedAt:      tReclaim.Add(2 * time.Second),
+	}); err != nil {
+		t.Fatalf("UpsertTelegramSessionReceipt -> sent: %v", err)
+	}
+	if gotSent, _, _ := st2.GetTelegramOriginReceipt(ctx, botA, origOrphan); gotSent.DeliveryStatus != TelegramDeliverySent || !gotSent.RetryNotBefore.IsZero() {
+		t.Fatalf("UpsertTelegramSessionReceipt -> sent did not clear retry_not_before: %+v", gotSent)
+	}
+
+	// Final raw DB + WAL + SHM byte scan both while open and after closing st2.
+	scanRaw("while-open-wal-after-reclaim")
+	if err := st2.Close(); err != nil {
+		t.Fatal(err)
+	}
+	scanRaw("after-second-close")
 }

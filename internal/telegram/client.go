@@ -374,6 +374,18 @@ func (c *HTTPClient) SendMessage(ctx context.Context, params SendMessageParams) 
 	if err := c.doMethod(ctx, "sendMessage", reqParams, &out, c.requestTimeout); err != nil {
 		return Message{}, err
 	}
+	if out.MessageID <= 0 {
+		return Message{}, &redactedError{
+			msg:   "telegram sendMessage: response missing valid message_id",
+			cause: ErrUncertainResponse,
+		}
+	}
+	if out.Chat.ID != params.ChatID {
+		return Message{}, &redactedError{
+			msg:   "telegram sendMessage: response chat_id missing or mismatched",
+			cause: ErrUncertainResponse,
+		}
+	}
 	return out, nil
 }
 
@@ -398,6 +410,18 @@ func (c *HTTPClient) EditMessageText(ctx context.Context, params EditMessageText
 	var out Message
 	if err := c.doMethod(ctx, "editMessageText", reqParams, &out, c.requestTimeout); err != nil {
 		return Message{}, err
+	}
+	if out.MessageID <= 0 || out.MessageID != params.MessageID {
+		return Message{}, &redactedError{
+			msg:   "telegram editMessageText: response message_id missing or mismatched",
+			cause: ErrUncertainResponse,
+		}
+	}
+	if out.Chat.ID != params.ChatID {
+		return Message{}, &redactedError{
+			msg:   "telegram editMessageText: response chat_id missing or mismatched",
+			cause: ErrUncertainResponse,
+		}
 	}
 	return out, nil
 }

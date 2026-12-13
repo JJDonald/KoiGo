@@ -112,6 +112,32 @@ func FaultOKTrueNullResult() Fault {
 	}
 }
 
+// FaultOKTrueEmptyObject returns an HTTP 200 response carrying {"ok":true,"result":{}}
+// to verify empty/zero-value result objects are treated as uncertain delivery outcomes.
+func FaultOKTrueEmptyObject() Fault {
+	return Fault{
+		HTTPStatus:  http.StatusOK,
+		OK:          true,
+		RawBody:     `{"ok":true,"result":{}}`,
+		ContentType: "application/json",
+	}
+}
+
+// FaultOKTrueRawResult returns an HTTP 200 response carrying {"ok":true,"result":<rawResultJSON>}
+// so tests can inject zero-ID, missing-chat, or mismatched message/chat identity payloads cleanly.
+func FaultOKTrueRawResult(rawResultJSON string) Fault {
+	raw := strings.TrimSpace(rawResultJSON)
+	if raw == "" {
+		raw = "null"
+	}
+	return Fault{
+		HTTPStatus:  http.StatusOK,
+		OK:          true,
+		RawBody:     fmt.Sprintf(`{"ok":true,"result":%s}`, raw),
+		ContentType: "application/json",
+	}
+}
+
 // FaultBadGateway returns a non-JSON 502 Bad Gateway response.
 func FaultBadGateway() Fault {
 	return Fault{

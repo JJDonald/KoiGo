@@ -996,38 +996,49 @@ func (s *Service) createPreviewSession(
 			ComputeScopeHash(s.sessionSecret, s.botID, actor.Identity.UserID, actor.Scope.ChatID, 0, actor.Scope.MessageID),
 		)
 	}
-	claimed, existing, claimErr := s.store.TryClaimTelegramOriginReceiptWithLegacyScopes(ctx, originRec, sessionRec, legacyScopeHashes)
+	claimed, priorOrigin, claimErr := s.store.TryClaimTelegramOriginReceiptWithLegacyScopes(ctx, originRec, sessionRec, legacyScopeHashes)
 	if claimErr != nil {
 		return false, false, claimErr
 	}
 	if !claimed {
 		s.stats.updatesDeduped.Add(1)
-		s.logf("origin receipt deduplicated (state=%s delivery=%s)", existing.State, existing.DeliveryStatus)
+		s.logf("origin receipt deduplicated (state=%s delivery=%s)", priorOrigin.State, priorOrigin.DeliveryStatus)
 		return false, true, nil
 	}
 
 	s.sessions.pruneExpired(now)
 	s.sessions.registerClaimed(originKey, ps)
 
-	failPreDelivery := func(deliveryStatus string, releaseOrigin bool) {
+	failPreDelivery := func(deliveryStatus string, releaseOrigin bool, retryNotBefore time.Time) {
 		ps.mu.Lock()
 		ps.sendFailed = true
 		ps.lastDeliveryStatus = deliveryStatus
 		ps.mu.Unlock()
 		s.sessions.removeActive(ps.id, releaseOrigin)
 		ps.persistMu.Lock()
-		_ = s.store.UpsertTelegramSessionReceipt(s.outboundCtx, store.TelegramSessionReceipt{
-			BotKeyHash:     s.botKeyHash,
-			SessionID:      ps.id,
-			OwnerID:        ps.ownerID,
-			ScopeHash:      ps.scopeHash,
-			Revision:       1,
-			State:          initialState,
-			DeliveryStatus: deliveryStatus,
-			ExpiresAt:      ps.expiresAt,
-			CreatedAt:      now,
-			UpdatedAt:      s.now(),
-		})
+		if deliveryStatus == store.TelegramDeliveryFailed {
+			_ = s.store.RecordTelegramOriginPreDeliveryFailure(
+				s.outboundCtx,
+				s.botKeyHash,
+				originKey,
+				ps.id,
+				retryNotBefore,
+				s.now(),
+			)
+		} else {
+			_ = s.store.UpsertTelegramSessionReceipt(s.outboundCtx, store.TelegramSessionReceipt{
+				BotKeyHash:     s.botKeyHash,
+				SessionID:      ps.id,
+				OwnerID:        ps.ownerID,
+				ScopeHash:      ps.scopeHash,
+				Revision:       1,
+				State:          initialState,
+				DeliveryStatus: deliveryStatus,
+				ExpiresAt:      ps.expiresAt,
+				CreatedAt:      now,
+				UpdatedAt:      s.now(),
+			})
+		}
 		ps.persistMu.Unlock()
 		close(ps.readyCh)
 	}
@@ -1063,68 +1074,52 @@ func (s *Service) createPreviewSession(
 		close(ps.readyCh)
 	}
 
-	sentMsg, sendErr := s.sendTextMessage(ctx, actor.Scope, text, markup, true)
-	for retries := 0; sendErr != nil && isExplicitRateLimit(sendErr) && retries < maxSendRateLimitRetries; retries++ {
-		wait := extractRetryAfter(sendErr)
-		s.logf("preview sendMessage rate limited (attempt=%d/%d retry_after=%s): %s", retries+1, maxSendRateLimitRetries, wait, s.redactErr(sendErr))
-		if !s.sleepRetryWait(ctx, wait) {
-			// Prior sendMessage returned an explicit Telegram 429 rejection (no message delivered)
-			// and we aborted before issuing another attempt.
-			failPreDelivery(store.TelegramDeliveryFailed, true)
-			if s.isShuttingDown() {
-				return false, false, ErrServiceClosed
-			}
-			if ctx.Err() != nil {
-				return false, false, ctx.Err()
-			}
-			return false, false, ErrServiceClosed
-		}
-
+	verifyPreSendLiveGuards := func(preservedRetryNotBefore time.Time) (bool, error) {
 		// Live guard 1: shutdown, context cancellation, or cleared session.
 		ps.mu.Lock()
 		cleared := ps.cleared
 		ps.mu.Unlock()
 		if s.isShuttingDown() || ctx.Err() != nil || cleared {
-			failPreDelivery(store.TelegramDeliveryFailed, true)
+			failPreDelivery(store.TelegramDeliveryFailed, true, preservedRetryNotBefore)
 			if s.isShuttingDown() || cleared {
-				return false, false, ErrServiceClosed
+				return false, ErrServiceClosed
 			}
-			return false, false, ctx.Err()
+			return false, ctx.Err()
 		}
 
 		// Live guard 2: zero-time M07 authorization (ALWAYS time.Time{}!).
 		if actor.Scope.IsGroup() && !s.cfg.IsGroupAllowed(actor.Scope.ChatID) {
 			suppressTerminal(false)
-			return false, false, errSendSuppressed
+			return false, errSendSuppressed
 		}
 		subj, aErr := s.authorizer.ResolveSubject(ctx, actor.Identity, time.Time{})
 		if aErr != nil && (errors.Is(aErr, context.Canceled) || s.isShuttingDown()) {
-			failPreDelivery(store.TelegramDeliveryFailed, true)
+			failPreDelivery(store.TelegramDeliveryFailed, true, preservedRetryNotBefore)
 			if s.isShuttingDown() {
-				return false, false, ErrServiceClosed
+				return false, ErrServiceClosed
 			}
-			return false, false, aErr
+			return false, aErr
 		}
 		if aErr != nil || !subj.Exists || !subj.EffectiveUse || subj.OwnerID != ps.ownerID {
 			suppressTerminal(false)
-			return false, false, errSendSuppressed
+			return false, errSendSuppressed
 		}
 
 		// Live guard 3: real-clock session TTL.
 		nowRetry := s.now()
 		if !nowRetry.Before(ps.expiresAt) || !nowRetry.Before(ps.hardExpiresAt) {
 			suppressTerminal(true)
-			return false, false, errSendSuppressed
+			return false, errSendSuppressed
 		}
 
 		// Live guard 4: persisted SQLite origin claim state must still match this pending session.
 		orig, found, oErr := s.store.GetTelegramOriginReceipt(ctx, s.botKeyHash, originKey)
 		if oErr != nil {
-			failPreDelivery(store.TelegramDeliveryFailed, true)
+			failPreDelivery(store.TelegramDeliveryFailed, true, preservedRetryNotBefore)
 			if s.isShuttingDown() {
-				return false, false, ErrServiceClosed
+				return false, ErrServiceClosed
 			}
-			return false, false, oErr
+			return false, oErr
 		}
 		if !found || orig.SessionID != ps.id || orig.State != initialState || orig.DeliveryStatus != store.TelegramDeliveryPending {
 			ps.mu.Lock()
@@ -1133,31 +1128,88 @@ func (s *Service) createPreviewSession(
 			ps.mu.Unlock()
 			s.sessions.removeActive(ps.id, false)
 			close(ps.readyCh)
-			return false, false, errSendSuppressed
+			return false, errSendSuppressed
 		}
+		return true, nil
+	}
 
+	// R06-A: Honor any persisted retry_not_before deadline carried over from an interrupted
+	// pre-delivery 429 attempt before restart, preserving the exact deadline if interrupted again.
+	pendingRetryNotBefore := priorOrigin.RetryNotBefore
+	if !pendingRetryNotBefore.IsZero() {
+		remaining := pendingRetryNotBefore.Sub(time.Now().UTC())
+		if remaining > 0 {
+			s.logf("preview sendMessage honoring persisted retry_not_before (remaining=%s)", remaining)
+			if !s.sleepRetryWait(ctx, remaining) {
+				failPreDelivery(store.TelegramDeliveryFailed, true, pendingRetryNotBefore)
+				if s.isShuttingDown() {
+					return false, false, ErrServiceClosed
+				}
+				if ctx.Err() != nil {
+					return false, false, ctx.Err()
+				}
+				return false, false, ErrServiceClosed
+			}
+			if ok, guardErr := verifyPreSendLiveGuards(pendingRetryNotBefore); !ok {
+				return false, false, guardErr
+			}
+		}
+	}
+
+	sentMsg, sendErr := s.sendTextMessage(ctx, actor.Scope, text, markup, true)
+	for retries := 0; sendErr != nil && isExplicitRateLimit(sendErr) && retries < maxSendRateLimitRetries; retries++ {
+		wait := extractRetryAfter(sendErr)
+		retryNotBefore := time.Now().UTC().Add(wait)
+		s.logf("preview sendMessage rate limited (attempt=%d/%d retry_after=%s): %s", retries+1, maxSendRateLimitRetries, wait, s.redactErr(sendErr))
+		if !s.sleepRetryWait(ctx, wait) {
+			// Prior sendMessage returned an explicit Telegram 429 rejection (no message delivered)
+			// and we aborted before issuing another attempt. Persist retry_not_before atomically
+			// so restart recovery respects the remaining rate-limit window (M12 R06-A).
+			failPreDelivery(store.TelegramDeliveryFailed, true, retryNotBefore)
+			if s.isShuttingDown() {
+				return false, false, ErrServiceClosed
+			}
+			if ctx.Err() != nil {
+				return false, false, ctx.Err()
+			}
+			return false, false, ErrServiceClosed
+		}
+		if ok, guardErr := verifyPreSendLiveGuards(retryNotBefore); !ok {
+			return false, false, guardErr
+		}
 		sentMsg, sendErr = s.sendTextMessage(ctx, actor.Scope, text, markup, true)
 	}
 
 	if sendErr != nil {
+		if isExplicitRateLimit(sendErr) {
+			retryAfter := extractRetryAfter(sendErr)
+			retryNotBefore := time.Now().UTC().Add(retryAfter)
+			failPreDelivery(store.TelegramDeliveryFailed, true, retryNotBefore)
+			if s.isShuttingDown() {
+				return false, false, ErrServiceClosed
+			}
+			return false, false, &panelSendError{err: sendErr, retryAfter: retryAfter}
+		}
 		if errors.Is(sendErr, ErrServiceClosed) || errors.Is(sendErr, context.Canceled) || s.isShuttingDown() {
 			deliveryStatus := classifySendErrorDeliveryStatus(sendErr)
 			releaseOrigin := deliveryStatus != store.TelegramDeliveryUnknown
-			failPreDelivery(deliveryStatus, releaseOrigin)
+			failPreDelivery(deliveryStatus, releaseOrigin, time.Time{})
 			if s.isShuttingDown() {
 				return false, false, ErrServiceClosed
 			}
 			return false, false, sendErr
 		}
-		if isExplicitRateLimit(sendErr) {
-			retryAfter := extractRetryAfter(sendErr)
-			failPreDelivery(store.TelegramDeliveryFailed, true)
-			return false, false, &panelSendError{err: sendErr, retryAfter: retryAfter}
-		}
 		deliveryStatus := classifySendErrorDeliveryStatus(sendErr)
 		releaseOrigin := deliveryStatus != store.TelegramDeliveryUnknown
-		failPreDelivery(deliveryStatus, releaseOrigin)
+		failPreDelivery(deliveryStatus, releaseOrigin, time.Time{})
 		return false, false, &panelSendError{err: sendErr}
+	}
+
+	// R04-B defense-in-depth: never accept a missing/zero message_id or mismatched chat_id as delivered.
+	if sentMsg.MessageID <= 0 || sentMsg.Chat.ID != actor.Scope.ChatID {
+		s.logf("preview sendMessage returned invalid or mismatched message identity")
+		failPreDelivery(store.TelegramDeliveryUnknown, false, time.Time{})
+		return false, false, &panelSendError{err: ErrUncertainResponse}
 	}
 
 	ps.mu.Lock()
@@ -1864,13 +1916,22 @@ func (s *Service) tryEditPanelOnce(ps *panelSession, targetRev int64, text strin
 	panelMsgID := ps.panelMessageID
 	ps.mu.Unlock()
 
-	_, err := s.client.EditMessageText(s.outboundCtx, EditMessageTextParams{
+	editedMsg, err := s.client.EditMessageText(s.outboundCtx, EditMessageTextParams{
 		ChatID:      chatID,
 		MessageID:   panelMsgID,
 		Text:        text,
 		ReplyMarkup: markup,
 	})
 	if err == nil {
+		// R04-B defense-in-depth: confirm returned message identity matches the edited panel.
+		if editedMsg.MessageID <= 0 || editedMsg.MessageID != panelMsgID || editedMsg.Chat.ID != chatID {
+			ps.mu.Lock()
+			ps.editDeliveryUnknown = true
+			ps.lastDeliveryStatus = store.TelegramDeliveryUnknown
+			ps.mu.Unlock()
+			s.logf("panel edit returned invalid or mismatched message identity")
+			return panelEditOutcome{status: store.TelegramDeliveryUnknown}
+		}
 		s.stats.messagesEdited.Add(1)
 		ps.mu.Lock()
 		if targetRev > ps.deliveredRev {
@@ -2230,6 +2291,9 @@ func (s *Service) recoverPanelEditFailure(ps *panelSession, failedRev int64) str
 	}
 
 	sentMsg, sendErr := s.sendTextMessage(s.outboundCtx, scope, text, markup, true)
+	if sendErr == nil && (sentMsg.MessageID <= 0 || sentMsg.Chat.ID != scope.ChatID) {
+		sendErr = ErrUncertainResponse
+	}
 	if sendErr != nil {
 		if errors.Is(sendErr, context.Canceled) || s.isShuttingDown() {
 			return store.TelegramDeliverySuppressed
