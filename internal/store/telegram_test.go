@@ -4812,3 +4812,536 @@ func TestTelegramSendBackoffsCRUDPruneAndZeroLeak(t *testing.T) {
 	}
 	scanRaw("after-final-close")
 }
+
+func TestTelegramUnifiedOriginSendBackoffR06A3(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "tg_r06a3", "koigo.db")
+	st, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, dk := mustRandomKeyB64(t, 32)
+	_, ik := mustRandomKeyB64(t, 32)
+	kr, err := NewCryptoKeyRing(dk, ik)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const (
+		canaryBotToken = "900000006:CANARY_R06A3_BOT_TOKEN_UNIFIED"
+		canaryUID      = "9007199254740997"
+		canaryChatID   = "-100900719925482"
+		canarySubURL   = "https://sub.example.invalid/r06a3?secret=CANARY_R06A3_URL"
+		canaryText     = "/test CANARY_R06A3_RAW_COMMAND_TEXT"
+	)
+
+	botA := kr.IndexHMAC("tg:bot", canaryBotToken)
+	botB := kr.IndexHMAC("tg:bot", "other-r06a3-bot")
+	owner := "tg:id_r06a3_owner"
+	originFor := func(tag string) string {
+		return kr.IndexHMAC("tg:origin", botA, canaryChatID, canaryUID, canarySubURL, canaryText, tag)
+	}
+	scopeFor := func(tag string) string {
+		return kr.IndexHMAC("tg:scope", botA, canaryChatID, canaryUID, tag)
+	}
+
+	claimPair := func(target *Store, bot, origKey, sc, sessID, state, lk, deliv string, rev int64, retryUntil, ts time.Time) {
+		t.Helper()
+		claimed, _, cErr := target.TryClaimTelegramOriginReceiptWithLegacyScopes(ctx, TelegramOriginReceipt{
+			BotKeyHash:     bot,
+			OriginKeyHash:  origKey,
+			OwnerID:        owner,
+			ScopeHash:      sc,
+			SessionID:      sessID,
+			State:          state,
+			LogicalKeyHash: lk,
+			DeliveryStatus: deliv,
+			RetryNotBefore: retryUntil,
+			ExpiresAt:      ts.Add(10 * time.Minute),
+			CreatedAt:      ts,
+			UpdatedAt:      ts,
+		}, TelegramSessionReceipt{
+			BotKeyHash:     bot,
+			SessionID:      sessID,
+			OwnerID:        owner,
+			ScopeHash:      sc,
+			Revision:       rev,
+			State:          state,
+			LogicalKeyHash: lk,
+			DeliveryStatus: deliv,
+			ExpiresAt:      ts.Add(10 * time.Minute),
+			CreatedAt:      ts,
+			UpdatedAt:      ts,
+		}, nil)
+		if cErr != nil || !claimed {
+			t.Fatalf("seed claim %s/%s failed: claimed=%v err=%v", origKey, sessID, claimed, cErr)
+		}
+	}
+
+	countRows := func(target *Store, table, bot string) int {
+		t.Helper()
+		var n int
+		if qErr := target.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+table+" WHERE bot_key_hash = ?", bot).Scan(&n); qErr != nil {
+			t.Fatalf("count %s: %v", table, qErr)
+		}
+		return n
+	}
+
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	d2s := now.Add(2 * time.Second)
+	d5s := now.Add(5 * time.Second)
+	d8s := now.Add(8 * time.Second)
+	d12s := now.Add(12 * time.Second)
+	dPast := now.Add(-5 * time.Second)
+
+	// 1. Input validation on GetEffectiveTelegramSendBackoff and ClearTelegramOriginSendBackoff.
+	if _, _, err := st.GetEffectiveTelegramSendBackoff(ctx, "/bot/"+canaryBotToken, originFor("val")); !errors.Is(err, ErrInvalidTelegramReceipt) {
+		t.Fatalf("GetEffective bad bot = %v, want ErrInvalidTelegramReceipt", err)
+	}
+	if _, _, err := st.GetEffectiveTelegramSendBackoff(ctx, botA, canarySubURL); !errors.Is(err, ErrInvalidTelegramReceipt) {
+		t.Fatalf("GetEffective bad origin = %v, want ErrInvalidTelegramReceipt", err)
+	}
+	if err := st.ClearTelegramOriginSendBackoff(ctx, "/bot/"+canaryBotToken, originFor("val"), now); !errors.Is(err, ErrInvalidTelegramReceipt) {
+		t.Fatalf("ClearOrigin bad bot = %v, want ErrInvalidTelegramReceipt", err)
+	}
+	if err := st.ClearTelegramOriginSendBackoff(ctx, botA, canaryText, now); !errors.Is(err, ErrInvalidTelegramReceipt) {
+		t.Fatalf("ClearOrigin bad origin = %v, want ErrInvalidTelegramReceipt", err)
+	}
+
+	// 2. GetEffectiveTelegramSendBackoff: absent, single-table, MAX across both tables, and ineligible filtering.
+	origEmpty := originFor("empty")
+	if until, found, err := st.GetEffectiveTelegramSendBackoff(ctx, botA, origEmpty); err != nil || found || !until.IsZero() {
+		t.Fatalf("empty GetEffective = (%v, %v, %v), want (zero, false, nil)", until, found, err)
+	}
+	if countRows(st, "telegram_origin_receipts", botA) != 0 || countRows(st, "telegram_session_receipts", botA) != 0 || countRows(st, "telegram_send_backoffs", botA) != 0 {
+		t.Fatalf("GetEffective mutated tables on empty lookup")
+	}
+
+	// Only telegram_send_backoffs.
+	origBackoffOnly := originFor("backoff_only")
+	if err := st.UpsertTelegramSendBackoff(ctx, botA, origBackoffOnly, d5s, now); err != nil {
+		t.Fatal(err)
+	}
+	if until, found, err := st.GetEffectiveTelegramSendBackoff(ctx, botA, origBackoffOnly); err != nil || !found || !until.Equal(d5s) {
+		t.Fatalf("backoff-only GetEffective = (%v, %v, %v), want (%v, true, nil)", until, found, err, d5s)
+	}
+	// Bot isolation.
+	if until, found, err := st.GetEffectiveTelegramSendBackoff(ctx, botB, origBackoffOnly); err != nil || found || !until.IsZero() {
+		t.Fatalf("botB leaked botA backoff: (%v, %v, %v)", until, found, err)
+	}
+
+	// Only telegram_origin_receipts: rev-1 active failed & rate_limited across all 3 active states.
+	for _, tc := range []struct {
+		tag   string
+		state string
+		deliv string
+		until time.Time
+	}{
+		{"orig_only_sel_fail", TelegramSessionStateSelecting, TelegramDeliveryFailed, d5s},
+		{"orig_only_await_rl", TelegramSessionStateAwaitingConfirm, TelegramDeliveryRateLimited, d8s},
+		{"orig_only_conf_fail", TelegramSessionStateConfirming, TelegramDeliveryFailed, d2s},
+	} {
+		okKey := originFor(tc.tag)
+		claimPair(st, botA, okKey, scopeFor(tc.tag), "sess_"+tc.tag, tc.state, "", tc.deliv, 1, tc.until, now)
+		if got, found, err := st.GetEffectiveTelegramSendBackoff(ctx, botA, okKey); err != nil || !found || !got.Equal(tc.until) {
+			t.Fatalf("origin-only %s GetEffective = (%v, %v, %v), want (%v, true, nil)", tc.tag, got, found, err, tc.until)
+		}
+	}
+
+	// Both tables present: backoff > origin AND origin > backoff.
+	origBothBO := originFor("both_backoff_gt_origin")
+	claimPair(st, botA, origBothBO, scopeFor("both_bo"), "sess_both_bo", TelegramSessionStateSelecting, "", TelegramDeliveryFailed, 1, d2s, now)
+	if err := st.UpsertTelegramSendBackoff(ctx, botA, origBothBO, d8s, now); err != nil {
+		t.Fatal(err)
+	}
+	if got, found, err := st.GetEffectiveTelegramSendBackoff(ctx, botA, origBothBO); err != nil || !found || !got.Equal(d8s) {
+		t.Fatalf("both (backoff > origin) GetEffective = (%v, %v, %v), want %v", got, found, err, d8s)
+	}
+
+	origBothOG := originFor("both_origin_gt_backoff")
+	claimPair(st, botA, origBothOG, scopeFor("both_og"), "sess_both_og", TelegramSessionStateSelecting, "", TelegramDeliveryFailed, 1, d8s, now)
+	// Insert a shorter backoff directly via SQL to verify GetEffective still picks MAX (origin > backoff).
+	if _, err := st.db.ExecContext(ctx,
+		`INSERT INTO telegram_send_backoffs(bot_key_hash, origin_key_hash, retry_not_before, updated_at) VALUES(?, ?, ?, ?)`,
+		botA, origBothOG, d2s.UnixMilli(), now.UnixMilli(),
+	); err != nil {
+		t.Fatal(err)
+	}
+	if got, found, err := st.GetEffectiveTelegramSendBackoff(ctx, botA, origBothOG); err != nil || !found || !got.Equal(d8s) {
+		t.Fatalf("both (origin > backoff) GetEffective = (%v, %v, %v), want %v", got, found, err, d8s)
+	}
+
+	// Ineligible origin rows MUST be ignored by GetEffectiveTelegramSendBackoff (even if retry_not_before > 0!).
+	for _, tc := range []struct {
+		tag   string
+		state string
+		deliv string
+		rev   int64
+	}{
+		{"inelig_sent", TelegramSessionStateSelecting, TelegramDeliverySent, 1},
+		{"inelig_pending", TelegramSessionStateSelecting, TelegramDeliveryPending, 1},
+		{"inelig_unknown", TelegramSessionStateSelecting, TelegramDeliveryUnknown, 1},
+		{"inelig_suppressed", TelegramSessionStateSelecting, TelegramDeliverySuppressed, 1},
+		{"inelig_restart_inv", TelegramSessionStateRestartInvalidated, TelegramDeliveryFailed, 2},
+		{"inelig_expired", TelegramSessionStateExpired, TelegramDeliveryFailed, 2},
+		{"inelig_cancelled", TelegramSessionStateCancelled, TelegramDeliveryFailed, 2},
+		{"inelig_confirmed", TelegramSessionStateConfirmedPreview, TelegramDeliverySent, 2},
+		{"inelig_rev2_fail", TelegramSessionStateSelecting, TelegramDeliveryFailed, 2},
+		{"inelig_rev2_rl", TelegramSessionStateSelecting, TelegramDeliveryRateLimited, 2},
+	} {
+		oKey := originFor(tc.tag)
+		claimPair(st, botA, oKey, scopeFor(tc.tag), "sess_"+tc.tag, tc.state, "", tc.deliv, tc.rev, d8s, now)
+		if got, found, err := st.GetEffectiveTelegramSendBackoff(ctx, botA, oKey); err != nil || found || !got.IsZero() {
+			t.Fatalf("ineligible %s leaked into GetEffective: (%v, %v, %v)", tc.tag, got, found, err)
+		}
+	}
+	// Orphan origin (no session) and mismatched delivery_status (origin=failed, session=pending) MUST be ignored!
+	origOrphan := originFor("inelig_orphan")
+	if _, err := st.db.ExecContext(ctx,
+		`INSERT INTO telegram_origin_receipts(
+		     bot_key_hash, origin_key_hash, owner_id, scope_hash, session_id, state,
+		     logical_key_hash, delivery_status, retry_not_before, expires_at, created_at, updated_at
+		 ) VALUES(?, ?, ?, ?, 'sess_no_row', 'selecting', '', 'failed', ?, ?, ?, ?)`,
+		botA, origOrphan, owner, scopeFor("inelig_orphan"), d8s.UnixMilli(), now.Add(time.Hour).UnixMilli(), now.UnixMilli(), now.UnixMilli(),
+	); err != nil {
+		t.Fatal(err)
+	}
+	if got, found, err := st.GetEffectiveTelegramSendBackoff(ctx, botA, origOrphan); err != nil || found || !got.IsZero() {
+		t.Fatalf("orphan origin leaked into GetEffective: (%v, %v, %v)", got, found, err)
+	}
+	origMismatch := originFor("inelig_mismatch")
+	claimPair(st, botA, origMismatch, scopeFor("inelig_mismatch"), "sess_inelig_mismatch", TelegramSessionStateSelecting, "", TelegramDeliveryFailed, 1, d8s, now)
+	if _, err := st.db.ExecContext(ctx,
+		`UPDATE telegram_session_receipts SET delivery_status = 'pending' WHERE bot_key_hash = ? AND session_id = 'sess_inelig_mismatch'`,
+		botA,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if got, found, err := st.GetEffectiveTelegramSendBackoff(ctx, botA, origMismatch); err != nil || found || !got.IsZero() {
+		t.Fatalf("mismatched session leaked into GetEffective: (%v, %v, %v)", got, found, err)
+	}
+
+	// 3. ClearTelegramOriginSendBackoff: deletes backoff, retires ONLY rev-1 active failed pairs,
+	// NEVER creates origin/session rows for plain replies, NEVER touches protected states!
+	tClear := now.Add(300 * time.Millisecond)
+	origPlain := originFor("clear_plain_only")
+	if err := st.UpsertTelegramSendBackoff(ctx, botA, origPlain, d5s, now); err != nil {
+		t.Fatal(err)
+	}
+	origBefore := countRows(st, "telegram_origin_receipts", botA)
+	sessBefore := countRows(st, "telegram_session_receipts", botA)
+	if err := st.ClearTelegramOriginSendBackoff(ctx, botA, origPlain, tClear); err != nil {
+		t.Fatalf("ClearTelegramOriginSendBackoff(plain): %v", err)
+	}
+	if _, found, err := st.GetTelegramSendBackoff(ctx, botA, origPlain); err != nil || found {
+		t.Fatalf("plain backoff was not deleted: found=%v err=%v", found, err)
+	}
+	if countRows(st, "telegram_origin_receipts", botA) != origBefore || countRows(st, "telegram_session_receipts", botA) != sessBefore {
+		t.Fatalf("ClearTelegramOriginSendBackoff(plain) created unexpected origin/session rows")
+	}
+
+	// Direction 1 cleanup: retires rev-1 active failed pair (and deletes backoff) -> rev=2, expired, suppressed, retry=0!
+	if err := st.ClearTelegramOriginSendBackoff(ctx, botA, origBothBO, tClear); err != nil {
+		t.Fatalf("ClearTelegramOriginSendBackoff(origBothBO): %v", err)
+	}
+	if _, found, err := st.GetTelegramSendBackoff(ctx, botA, origBothBO); err != nil || found {
+		t.Fatalf("origBothBO backoff still present: found=%v err=%v", found, err)
+	}
+	if _, found, err := st.GetEffectiveTelegramSendBackoff(ctx, botA, origBothBO); err != nil || found {
+		t.Fatalf("origBothBO effective backoff still present: found=%v err=%v", found, err)
+	}
+	gotOrigRetired, found, err := st.GetTelegramOriginReceipt(ctx, botA, origBothBO)
+	if err != nil || !found || gotOrigRetired.State != TelegramSessionStateExpired || gotOrigRetired.DeliveryStatus != TelegramDeliverySuppressed || !gotOrigRetired.RetryNotBefore.IsZero() || !gotOrigRetired.UpdatedAt.Equal(tClear) {
+		t.Fatalf("retired origin mismatch: %+v found=%v err=%v", gotOrigRetired, found, err)
+	}
+	gotSessRetired, found, err := st.GetTelegramSessionReceipt(ctx, botA, "sess_both_bo")
+	if err != nil || !found || gotSessRetired.Revision != 2 || gotSessRetired.State != TelegramSessionStateExpired || gotSessRetired.DeliveryStatus != TelegramDeliverySuppressed || !gotSessRetired.UpdatedAt.Equal(tClear) {
+		t.Fatalf("retired session mismatch: %+v found=%v err=%v", gotSessRetired, found, err)
+	}
+	// Retired origin MUST NOT be reclaimable!
+	if claimed, existing, err := st.TryClaimTelegramOriginReceiptWithLegacyScopes(ctx, TelegramOriginReceipt{
+		BotKeyHash: botA, OriginKeyHash: origBothBO, OwnerID: owner, ScopeHash: scopeFor("both_bo"),
+		SessionID: "sess_both_bo_resurrect", State: TelegramSessionStateSelecting, DeliveryStatus: TelegramDeliveryPending,
+		CreatedAt: tClear, UpdatedAt: tClear,
+	}, TelegramSessionReceipt{
+		BotKeyHash: botA, SessionID: "sess_both_bo_resurrect", OwnerID: owner, ScopeHash: scopeFor("both_bo"),
+		Revision: 1, State: TelegramSessionStateSelecting, DeliveryStatus: TelegramDeliveryPending,
+		CreatedAt: tClear, UpdatedAt: tClear,
+	}, nil); err != nil || claimed || existing.State != TelegramSessionStateExpired || existing.DeliveryStatus != TelegramDeliverySuppressed {
+		t.Fatalf("retired origin must NOT be reclaimable: claimed=%v existing=%+v err=%v", claimed, existing, err)
+	}
+
+	// Protected origin rows MUST NOT be modified by ClearTelegramOriginSendBackoff (sent, pending,
+	// rate_limited, unknown, confirmed_preview, cancelled, expired, restart_invalidated, rev>1, orphan, mismatch).
+	for _, tc := range []struct {
+		origKey  string
+		sessID   string
+		wantStat string
+		wantDel  string
+		wantRev  int64
+	}{
+		{originFor("orig_only_await_rl"), "sess_orig_only_await_rl", TelegramSessionStateAwaitingConfirm, TelegramDeliveryRateLimited, 1},
+		{originFor("inelig_sent"), "sess_inelig_sent", TelegramSessionStateSelecting, TelegramDeliverySent, 1},
+		{originFor("inelig_pending"), "sess_inelig_pending", TelegramSessionStateSelecting, TelegramDeliveryPending, 1},
+		{originFor("inelig_unknown"), "sess_inelig_unknown", TelegramSessionStateSelecting, TelegramDeliveryUnknown, 1},
+		{originFor("inelig_confirmed"), "sess_inelig_confirmed", TelegramSessionStateConfirmedPreview, TelegramDeliverySent, 2},
+		{originFor("inelig_cancelled"), "sess_inelig_cancelled", TelegramSessionStateCancelled, TelegramDeliveryFailed, 2},
+		{originFor("inelig_restart_inv"), "sess_inelig_restart_inv", TelegramSessionStateRestartInvalidated, TelegramDeliveryFailed, 2},
+		{originFor("inelig_rev2_fail"), "sess_inelig_rev2_fail", TelegramSessionStateSelecting, TelegramDeliveryFailed, 2},
+	} {
+		if err := st.ClearTelegramOriginSendBackoff(ctx, botA, tc.origKey, tClear); err != nil {
+			t.Fatalf("ClearTelegramOriginSendBackoff(%s): %v", tc.sessID, err)
+		}
+		gotO, _, _ := st.GetTelegramOriginReceipt(ctx, botA, tc.origKey)
+		gotS, _, _ := st.GetTelegramSessionReceipt(ctx, botA, tc.sessID)
+		if gotO.State != tc.wantStat || gotO.DeliveryStatus != tc.wantDel || gotS.Revision != tc.wantRev || gotS.State != tc.wantStat || gotS.DeliveryStatus != tc.wantDel {
+			t.Fatalf("ClearTelegramOriginSendBackoff mutated protected %s: orig=%+v sess=%+v", tc.sessID, gotO, gotS)
+		}
+	}
+	// Orphan & mismatched failed rows are also untouched by ClearTelegramOriginSendBackoff.
+	if err := st.ClearTelegramOriginSendBackoff(ctx, botA, origOrphan, tClear); err != nil {
+		t.Fatal(err)
+	}
+	if gotO, _, _ := st.GetTelegramOriginReceipt(ctx, botA, origOrphan); gotO.State != TelegramSessionStateSelecting || gotO.DeliveryStatus != TelegramDeliveryFailed {
+		t.Fatalf("ClearTelegramOriginSendBackoff mutated orphan origin: %+v", gotO)
+	}
+	if err := st.ClearTelegramOriginSendBackoff(ctx, botA, origMismatch, tClear); err != nil {
+		t.Fatal(err)
+	}
+	if gotO, _, _ := st.GetTelegramOriginReceipt(ctx, botA, origMismatch); gotO.State != TelegramSessionStateSelecting || gotO.DeliveryStatus != TelegramDeliveryFailed {
+		t.Fatalf("ClearTelegramOriginSendBackoff mutated mismatched origin: %+v", gotO)
+	}
+
+	// 4. TryClaimTelegramOriginReceiptWithLegacyScopes: Direction 2 migration, reclaim MAX, and !claimed preservation.
+	// 4a. Brand-new claim migrating future telegram_send_backoffs -> rate_limited + deleted backoff!
+	origMigFuture := originFor("mig_future")
+	if err := st.UpsertTelegramSendBackoff(ctx, botA, origMigFuture, d8s, now); err != nil {
+		t.Fatal(err)
+	}
+	claimedMig, existingMig, err := st.TryClaimTelegramOriginReceiptWithLegacyScopes(ctx, TelegramOriginReceipt{
+		BotKeyHash: botA, OriginKeyHash: origMigFuture, OwnerID: owner, ScopeHash: scopeFor("mig_future"),
+		SessionID: "sess_mig_future", State: TelegramSessionStateSelecting, DeliveryStatus: TelegramDeliveryPending,
+		ExpiresAt: now.Add(10 * time.Minute), CreatedAt: now, UpdatedAt: now,
+	}, TelegramSessionReceipt{
+		BotKeyHash: botA, SessionID: "sess_mig_future", OwnerID: owner, ScopeHash: scopeFor("mig_future"),
+		Revision: 1, State: TelegramSessionStateSelecting, DeliveryStatus: TelegramDeliveryPending,
+		ExpiresAt: now.Add(10 * time.Minute), CreatedAt: now, UpdatedAt: now,
+	}, nil)
+	if err != nil || !claimedMig || !existingMig.RetryNotBefore.Equal(d8s) {
+		t.Fatalf("Direction 2 future migration claim = (%v, %+v, %v), want (true, RetryNotBefore=%v, nil)", claimedMig, existingMig, err, d8s)
+	}
+	if _, found, err := st.GetTelegramSendBackoff(ctx, botA, origMigFuture); err != nil || found {
+		t.Fatalf("migrated telegram_send_backoffs row was not atomically deleted: found=%v err=%v", found, err)
+	}
+	if gotO, found, err := st.GetTelegramOriginReceipt(ctx, botA, origMigFuture); err != nil || !found || gotO.DeliveryStatus != TelegramDeliveryRateLimited || !gotO.RetryNotBefore.Equal(d8s) {
+		t.Fatalf("migrated origin must be rate_limited + %v: %+v found=%v err=%v", d8s, gotO, found, err)
+	}
+	if gotS, found, err := st.GetTelegramSessionReceipt(ctx, botA, "sess_mig_future"); err != nil || !found || gotS.DeliveryStatus != TelegramDeliveryRateLimited || gotS.Revision != 1 {
+		t.Fatalf("migrated session must be rev-1 rate_limited: %+v found=%v err=%v", gotS, found, err)
+	}
+
+	// 4b. Brand-new claim migrating elapsed (<= now) telegram_send_backoffs -> pending + retry=0 + deleted backoff + returns prior deadline.
+	origMigPast := originFor("mig_past")
+	if err := st.UpsertTelegramSendBackoff(ctx, botA, origMigPast, dPast, now); err != nil {
+		t.Fatal(err)
+	}
+	claimedPast, existingPast, err := st.TryClaimTelegramOriginReceiptWithLegacyScopes(ctx, TelegramOriginReceipt{
+		BotKeyHash: botA, OriginKeyHash: origMigPast, OwnerID: owner, ScopeHash: scopeFor("mig_past"),
+		SessionID: "sess_mig_past", State: TelegramSessionStateSelecting, DeliveryStatus: TelegramDeliveryPending,
+		ExpiresAt: now.Add(10 * time.Minute), CreatedAt: now, UpdatedAt: now,
+	}, TelegramSessionReceipt{
+		BotKeyHash: botA, SessionID: "sess_mig_past", OwnerID: owner, ScopeHash: scopeFor("mig_past"),
+		Revision: 1, State: TelegramSessionStateSelecting, DeliveryStatus: TelegramDeliveryPending,
+		ExpiresAt: now.Add(10 * time.Minute), CreatedAt: now, UpdatedAt: now,
+	}, nil)
+	if err != nil || !claimedPast || !existingPast.RetryNotBefore.Equal(dPast) {
+		t.Fatalf("elapsed backoff migration = (%v, %+v, %v), want (true, RetryNotBefore=%v, nil)", claimedPast, existingPast, err, dPast)
+	}
+	if _, found, err := st.GetTelegramSendBackoff(ctx, botA, origMigPast); err != nil || found {
+		t.Fatalf("elapsed migrated backoff was not deleted: found=%v err=%v", found, err)
+	}
+	if gotO, _, _ := st.GetTelegramOriginReceipt(ctx, botA, origMigPast); gotO.DeliveryStatus != TelegramDeliveryPending || !gotO.RetryNotBefore.IsZero() {
+		t.Fatalf("elapsed migrated origin should be pending + retry=0: %+v", gotO)
+	}
+
+	// 4c. Reclaim of rev-1 failed origin with LONGER backoff -> MAX(cur, backoff) = backoff, deletes backoff!
+	origReclaimMax1 := originFor("reclaim_max_backoff_wins")
+	claimPair(st, botA, origReclaimMax1, scopeFor("rm1"), "sess_rm1_old", TelegramSessionStateSelecting, "", TelegramDeliveryFailed, 1, d2s, now)
+	if err := st.UpsertTelegramSendBackoff(ctx, botA, origReclaimMax1, d12s, now); err != nil {
+		t.Fatal(err)
+	}
+	claimedRM1, existingRM1, err := st.TryClaimTelegramOriginReceiptWithLegacyScopes(ctx, TelegramOriginReceipt{
+		BotKeyHash: botA, OriginKeyHash: origReclaimMax1, OwnerID: owner, ScopeHash: scopeFor("rm1"),
+		SessionID: "sess_rm1_new", State: TelegramSessionStateSelecting, DeliveryStatus: TelegramDeliveryPending,
+		CreatedAt: now, UpdatedAt: now,
+	}, TelegramSessionReceipt{
+		BotKeyHash: botA, SessionID: "sess_rm1_new", OwnerID: owner, ScopeHash: scopeFor("rm1"),
+		Revision: 1, State: TelegramSessionStateSelecting, DeliveryStatus: TelegramDeliveryPending,
+		CreatedAt: now, UpdatedAt: now,
+	}, nil)
+	if err != nil || !claimedRM1 || !existingRM1.RetryNotBefore.Equal(d12s) {
+		t.Fatalf("reclaim MAX (backoff wins) = (%v, %+v, %v), want %v", claimedRM1, existingRM1, err, d12s)
+	}
+	if _, found, _ := st.GetTelegramSendBackoff(ctx, botA, origReclaimMax1); found {
+		t.Fatalf("reclaim MAX (backoff wins) left backoff row behind")
+	}
+	if gotO, _, _ := st.GetTelegramOriginReceipt(ctx, botA, origReclaimMax1); gotO.DeliveryStatus != TelegramDeliveryRateLimited || !gotO.RetryNotBefore.Equal(d12s) {
+		t.Fatalf("reclaim MAX (backoff wins) stored wrong origin: %+v", gotO)
+	}
+
+	// 4d. Reclaim of rev-1 failed origin with SHORTER backoff -> MAX(cur, backoff) = cur (NEVER shortens!), deletes backoff!
+	origReclaimMax2 := originFor("reclaim_max_origin_wins")
+	claimPair(st, botA, origReclaimMax2, scopeFor("rm2"), "sess_rm2_old", TelegramSessionStateSelecting, "", TelegramDeliveryFailed, 1, d12s, now)
+	if _, err := st.db.ExecContext(ctx,
+		`INSERT INTO telegram_send_backoffs(bot_key_hash, origin_key_hash, retry_not_before, updated_at) VALUES(?, ?, ?, ?)`,
+		botA, origReclaimMax2, d5s.UnixMilli(), now.UnixMilli(),
+	); err != nil {
+		t.Fatal(err)
+	}
+	claimedRM2, existingRM2, err := st.TryClaimTelegramOriginReceiptWithLegacyScopes(ctx, TelegramOriginReceipt{
+		BotKeyHash: botA, OriginKeyHash: origReclaimMax2, OwnerID: owner, ScopeHash: scopeFor("rm2"),
+		SessionID: "sess_rm2_new", State: TelegramSessionStateSelecting, DeliveryStatus: TelegramDeliveryPending,
+		CreatedAt: now, UpdatedAt: now,
+	}, TelegramSessionReceipt{
+		BotKeyHash: botA, SessionID: "sess_rm2_new", OwnerID: owner, ScopeHash: scopeFor("rm2"),
+		Revision: 1, State: TelegramSessionStateSelecting, DeliveryStatus: TelegramDeliveryPending,
+		CreatedAt: now, UpdatedAt: now,
+	}, nil)
+	if err != nil || !claimedRM2 || !existingRM2.RetryNotBefore.Equal(d12s) {
+		t.Fatalf("reclaim MAX (origin wins) = (%v, %+v, %v), want %v", claimedRM2, existingRM2, err, d12s)
+	}
+	if _, found, _ := st.GetTelegramSendBackoff(ctx, botA, origReclaimMax2); found {
+		t.Fatalf("reclaim MAX (origin wins) left backoff row behind")
+	}
+	if gotO, _, _ := st.GetTelegramOriginReceipt(ctx, botA, origReclaimMax2); gotO.DeliveryStatus != TelegramDeliveryRateLimited || !gotO.RetryNotBefore.Equal(d12s) {
+		t.Fatalf("reclaim MAX (origin wins) shortened deadline: %+v", gotO)
+	}
+
+	// 4e. !claimed MUST NOT delete or modify telegram_send_backoffs!
+	origNoClaim := originFor("no_claim_keeps_backoff")
+	claimPair(st, botA, origNoClaim, scopeFor("nc"), "sess_nc", TelegramSessionStateSelecting, "", TelegramDeliverySent, 1, time.Time{}, now)
+	if err := st.UpsertTelegramSendBackoff(ctx, botA, origNoClaim, d8s, now); err != nil {
+		t.Fatal(err)
+	}
+	if claimed, _, err := st.TryClaimTelegramOriginReceiptWithLegacyScopes(ctx, TelegramOriginReceipt{
+		BotKeyHash: botA, OriginKeyHash: origNoClaim, OwnerID: owner, ScopeHash: scopeFor("nc"),
+		SessionID: "sess_nc_dup", State: TelegramSessionStateSelecting, DeliveryStatus: TelegramDeliveryPending,
+		CreatedAt: now, UpdatedAt: now,
+	}, TelegramSessionReceipt{
+		BotKeyHash: botA, SessionID: "sess_nc_dup", OwnerID: owner, ScopeHash: scopeFor("nc"),
+		Revision: 1, State: TelegramSessionStateSelecting, DeliveryStatus: TelegramDeliveryPending,
+		CreatedAt: now, UpdatedAt: now,
+	}, nil); err != nil || claimed {
+		t.Fatalf("expected !claimed for sent origin, got claimed=%v err=%v", claimed, err)
+	}
+	if gotBO, found, err := st.GetTelegramSendBackoff(ctx, botA, origNoClaim); err != nil || !found || !gotBO.Equal(d8s) {
+		t.Fatalf("!claimed disturbed telegram_send_backoffs: (%v, %v, %v)", gotBO, found, err)
+	}
+
+	// 5. Defense-in-depth monotonic MAX in UpsertTelegramSendBackoff, RecordTelegramOriginRateLimited,
+	// RecordTelegramOriginPreDeliveryFailure, and cleanup in TransitionTelegramOriginToInFlight + CAS!
+	// 5a. UpsertTelegramSendBackoff never stores shorter deadline than active rev-1 origin.
+	origUpsertMax := originFor("upsert_max_origin")
+	claimPair(st, botA, origUpsertMax, scopeFor("um"), "sess_um", TelegramSessionStateSelecting, "", TelegramDeliveryFailed, 1, d12s, now)
+	if err := st.UpsertTelegramSendBackoff(ctx, botA, origUpsertMax, d2s, now.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if gotBO, found, err := st.GetTelegramSendBackoff(ctx, botA, origUpsertMax); err != nil || !found || !gotBO.Equal(d12s) {
+		t.Fatalf("UpsertTelegramSendBackoff shortened active origin deadline: (%v, %v, %v), want %v", gotBO, found, err, d12s)
+	}
+
+	// 5b. RecordTelegramOriginRateLimited & RecordTelegramOriginPreDeliveryFailure take MAX with telegram_send_backoffs.
+	origRLMax := originFor("rl_max_backoff")
+	claimPair(st, botA, origRLMax, scopeFor("rlm"), "sess_rlm", TelegramSessionStateSelecting, "", TelegramDeliveryPending, 1, time.Time{}, now)
+	if err := st.UpsertTelegramSendBackoff(ctx, botA, origRLMax, d12s, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RecordTelegramOriginRateLimited(ctx, botA, origRLMax, "sess_rlm", d2s, now.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if gotO, _, _ := st.GetTelegramOriginReceipt(ctx, botA, origRLMax); gotO.DeliveryStatus != TelegramDeliveryRateLimited || !gotO.RetryNotBefore.Equal(d12s) {
+		t.Fatalf("RecordTelegramOriginRateLimited did not take MAX with backoff: %+v (want %v)", gotO, d12s)
+	}
+	// TransitionTelegramOriginToInFlight clears retry_not_before=0 AND deletes telegram_send_backoffs!
+	if ok, err := st.TransitionTelegramOriginToInFlight(ctx, botA, origRLMax, "sess_wrong", now.Add(2*time.Second)); err != nil || ok {
+		t.Fatalf("wrong owner transition should fail: (%v, %v)", ok, err)
+	}
+	if _, found, _ := st.GetTelegramSendBackoff(ctx, botA, origRLMax); !found {
+		t.Fatalf("rejected TransitionTelegramOriginToInFlight deleted backoff!")
+	}
+	if ok, err := st.TransitionTelegramOriginToInFlight(ctx, botA, origRLMax, "sess_rlm", now.Add(2*time.Second)); err != nil || !ok {
+		t.Fatalf("owning TransitionTelegramOriginToInFlight failed: (%v, %v)", ok, err)
+	}
+	if _, found, _ := st.GetTelegramSendBackoff(ctx, botA, origRLMax); found {
+		t.Fatalf("TransitionTelegramOriginToInFlight did not delete telegram_send_backoffs row")
+	}
+	if gotO, _, _ := st.GetTelegramOriginReceipt(ctx, botA, origRLMax); gotO.DeliveryStatus != TelegramDeliveryPending || !gotO.RetryNotBefore.IsZero() {
+		t.Fatalf("TransitionTelegramOriginToInFlight origin mismatch: %+v", gotO)
+	}
+
+	// 5c. RecordTelegramOriginPreDeliveryFailure takes MAX with telegram_send_backoffs AND CAS (suppressTerminal) clears both!
+	origFailMax := originFor("fail_max_backoff")
+	claimPair(st, botA, origFailMax, scopeFor("fm"), "sess_fm", TelegramSessionStateSelecting, "", TelegramDeliveryPending, 1, time.Time{}, now)
+	if err := st.UpsertTelegramSendBackoff(ctx, botA, origFailMax, d12s, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RecordTelegramOriginPreDeliveryFailure(ctx, botA, origFailMax, "sess_fm", d2s, now.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if gotO, _, _ := st.GetTelegramOriginReceipt(ctx, botA, origFailMax); gotO.DeliveryStatus != TelegramDeliveryFailed || !gotO.RetryNotBefore.Equal(d12s) {
+		t.Fatalf("RecordTelegramOriginPreDeliveryFailure did not take MAX with backoff: %+v (want %v)", gotO, d12s)
+	}
+	swapped, _, err := st.CompareAndSwapTelegramSessionReceipt(ctx, botA, "sess_fm", 1, TelegramSessionReceipt{
+		Revision:       2,
+		State:          TelegramSessionStateExpired,
+		DeliveryStatus: TelegramDeliverySuppressed,
+		UpdatedAt:      now.Add(2 * time.Second),
+	})
+	if err != nil || !swapped {
+		t.Fatalf("CAS suppressTerminal failed: swapped=%v err=%v", swapped, err)
+	}
+	if gotO, _, _ := st.GetTelegramOriginReceipt(ctx, botA, origFailMax); gotO.State != TelegramSessionStateExpired || gotO.DeliveryStatus != TelegramDeliverySuppressed || !gotO.RetryNotBefore.IsZero() {
+		t.Fatalf("CAS suppressTerminal did not clear retry_not_before: %+v", gotO)
+	}
+	if _, found, _ := st.GetTelegramSendBackoff(ctx, botA, origFailMax); found {
+		t.Fatalf("CAS suppressTerminal left telegram_send_backoffs row behind")
+	}
+
+	// 6. Zero plaintext/canary leak + closed-store errors.
+	forbidden := [][]byte{
+		[]byte(canaryBotToken),
+		[]byte("CANARY_R06A3_BOT_TOKEN_UNIFIED"),
+		[]byte(canaryUID),
+		[]byte(canaryChatID),
+		[]byte(canarySubURL),
+		[]byte("CANARY_R06A3_URL"),
+		[]byte(canaryText),
+		[]byte("CANARY_R06A3_RAW_COMMAND_TEXT"),
+	}
+	scanRaw := func(stage string) {
+		t.Helper()
+		for _, p := range []string{dbPath, dbPath + "-wal", dbPath + "-shm"} {
+			raw, rErr := os.ReadFile(p)
+			if rErr != nil {
+				continue
+			}
+			for _, marker := range forbidden {
+				if bytes.Contains(raw, marker) {
+					t.Fatalf("[%s] file %s leaked forbidden plaintext marker %q", stage, filepath.Base(p), string(marker))
+				}
+			}
+		}
+	}
+	scanRaw("while-open")
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	scanRaw("after-close")
+	if _, _, err := st.GetEffectiveTelegramSendBackoff(ctx, botA, origEmpty); !errors.Is(err, ErrStoreClosed) {
+		t.Fatalf("closed GetEffective = %v, want ErrStoreClosed", err)
+	}
+	if err := st.ClearTelegramOriginSendBackoff(ctx, botA, origEmpty, now); !errors.Is(err, ErrStoreClosed) {
+		t.Fatalf("closed ClearOrigin = %v, want ErrStoreClosed", err)
+	}
+}

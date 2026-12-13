@@ -1199,10 +1199,12 @@ func (s *Service) createPreviewSession(
 		return true, nil
 	}
 
-	// R06-A1: Honor any persisted retry_not_before deadline carried over from an interrupted
-	// pre-delivery 429 attempt before restart, keeping SQLite in exclusive 'rate_limited' state
-	// during the remaining wait (double-crash safe) and atomically transitioning to in-flight
-	// 'pending' (clearing retry_not_before=0) right before sendMessage even when remaining <= 0.
+	// R06-A1/A3: Honor any persisted retry_not_before deadline carried over from either an
+	// interrupted pre-delivery panel 429 attempt (telegram_origin_receipts) or a migrated
+	// plain-reply 429 backoff (telegram_send_backoffs) before restart, keeping SQLite in
+	// exclusive 'rate_limited' state during the remaining wait (double-crash safe) and
+	// atomically transitioning to in-flight 'pending' (clearing retry_not_before=0) right
+	// before sendMessage even when remaining <= 0.
 	pendingRetryNotBefore := priorOrigin.RetryNotBefore
 	if !pendingRetryNotBefore.IsZero() {
 		ps.mu.Lock()

@@ -638,16 +638,17 @@ func (s *Service) sendTextMessageWithRateLimitRetry(
 		if s.store == nil || originKey == "" || (!hadBackoff && !recordedBackoff) {
 			return
 		}
-		if dErr := s.store.DeleteTelegramSendBackoff(s.outboundCtx, s.botKeyHash, originKey); dErr != nil && !s.isShuttingDown() {
-			s.logf("delete sendMessage backoff failed: %s", s.redactErr(dErr))
+		if dErr := s.store.ClearTelegramOriginSendBackoff(s.outboundCtx, s.botKeyHash, originKey, s.now()); dErr != nil && !s.isShuttingDown() {
+			s.logf("clear sendMessage backoff failed: %s", s.redactErr(dErr))
 		}
 	}
 
-	// R06-A2: Honor any persisted cross-restart sendMessage 429 retry_not_before deadline
-	// for this origin message without deleting the row before sleeping (double-crash safe)
-	// and without touching telegram_origin_receipts or telegram_session_receipts.
+	// R06-A2/A3: Honor any persisted cross-restart sendMessage 429 retry_not_before deadline
+	// for this origin message across BOTH telegram_send_backoffs and active pre-delivery
+	// telegram_origin_receipts without deleting or retiring any row before sleeping
+	// (double-crash safe) and without creating origin/session rows for plain replies.
 	if s.store != nil && originKey != "" {
-		retryNotBefore, found, bErr := s.store.GetTelegramSendBackoff(ctx, s.botKeyHash, originKey)
+		retryNotBefore, found, bErr := s.store.GetEffectiveTelegramSendBackoff(ctx, s.botKeyHash, originKey)
 		if bErr != nil {
 			if s.isShuttingDown() {
 				return Message{}, ErrServiceClosed, 0
