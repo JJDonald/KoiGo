@@ -1237,6 +1237,7 @@ func (s *Service) deliverTaskTextResults(
 	// read-only UnitResultView across PNG rendering and safe text fallback (§4.1, §4.2, A22-A23).
 	remainingAutoPages := maxPages
 	var overflowUnits []*resultPagerUnit
+	var autoUnknownPages []string
 	for uIdx, u := range snap.Units {
 		var upPtr *command.UnitPlanSummary
 		if up, hasPlan := planByBackend[u.BackendID]; hasPlan {
@@ -1244,18 +1245,40 @@ func (s *Service) deliverTaskTextResults(
 			upPtr = &cp
 		}
 		view := s.buildUnitResultView(snap, u, costSum, upPtr, sortMode, sortProven, provenOriginalByInput)
-		suppressed, destBroken, overflow := s.deliverUnitResultDM(
+		res := s.deliverUnitResultDM(
 			ctx, ownerID, actor, scope, destHash, snap, u, uIdx+1, view, suppressRemaining, &remainingAutoPages,
 		)
-		if suppressed || destBroken {
+		if len(res.UnknownPages) > 0 {
+			autoUnknownPages = append(autoUnknownPages, res.UnknownPages...)
+		}
+		// M14-R02-B: Propagate exhausted rate_limited to the outer unit loop so later backends
+		// (and overflow pager sends) NEVER bypass an active retry_after backoff window!
+		if res.Suppressed || res.DestBroken || res.RateLimited {
 			return
 		}
-		if overflow != nil {
-			overflowUnits = append(overflowUnits, overflow)
+		if res.Overflow != nil {
+			overflowUnits = append(overflowUnits, res.Overflow)
 		}
 	}
+	var unknownNotice string
+	if len(autoUnknownPages) > 0 {
+		unknownNotice = fmt.Sprintf(
+			"注意：自动投递页（%s）投递结果未确认（unknown），已计入单次自动发送上限，为避免重复发送不再重发；如需核对完整结果请私聊发送 /status（不会重新测速）。",
+			strings.Join(autoUnknownPages, "、"),
+		)
+	}
 	if len(overflowUnits) > 0 {
-		s.sendResultOverflowPager(ctx, ownerID, actor, scope, snap, maxPages, overflowUnits)
+		s.sendResultOverflowPager(ctx, ownerID, actor, scope, snap, maxPages, overflowUnits, unknownNotice)
+	} else if unknownNotice != "" && s.recheckResultReadAuth(ctx, scope, actor, ownerID) {
+		noticeScope := scope
+		noticeScope.MessageID = 0
+		noticeText := fmt.Sprintf("【投递状态提示】任务 %s\n%s", snap.ID, unknownNotice)
+		recheck := func(rc context.Context) bool {
+			return actor.IsPrivateDM() && s.recheckResultReadAuth(rc, scope, actor, ownerID)
+		}
+		_, _, _ = s.sendDynamicTextMessageWithRateLimitRetry(ctx, noticeScope, false, recheck, func(context.Context, int) (dynamicSendPayload, error) {
+			return dynamicSendPayload{Text: noticeText}, nil
+		})
 	}
 }
 

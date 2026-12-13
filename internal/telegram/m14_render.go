@@ -154,6 +154,12 @@ func isDestinationBrokenError(err error) bool {
 		"bot was blocked",
 		"bot was kicked",
 		"chat_write_forbidden",
+		"chat_restricted",
+		"chat restricted",
+		"user_banned_in_channel",
+		"channel_private",
+		"have no rights to send",
+		"need administrator rights",
 		"message thread not found",
 		"topic_deleted",
 		"topic_closed",
@@ -168,8 +174,9 @@ func isDestinationBrokenError(err error) bool {
 }
 
 // isExplicitPhotoFormatRejection reports whether err is a definitive Telegram 400 Bad Request
-// rejecting the photo payload/dimensions/size (and NEVER a 429 rate limit, 403/401/404/409,
-// broken chat/topic destination, or uncertain transport/5xx error — M14-R02).
+// specifically rejecting the photo format, dimensions, or photo-only size limit that switching
+// to lossless sendDocument can resolve (strict allowlist; NEVER matches 429, 403, CHAT_RESTRICTED,
+// generic 400 errors, broken chat/topic destinations, or uncertain responses — M14-R02, M14-R09).
 func isExplicitPhotoFormatRejection(err error) bool {
 	if err == nil || isExplicitRateLimit(err) || isDestinationBrokenError(err) {
 		return false
@@ -181,7 +188,26 @@ func isExplicitPhotoFormatRejection(err error) bool {
 	if !errors.As(err, &apiErr) || apiErr == nil || !apiErr.FromTelegramEnvelope || apiErr.Uncertain {
 		return false
 	}
-	return apiErr.ErrorCode == 400 || apiErr.HTTPStatus == 400
+	if apiErr.ErrorCode != 400 && apiErr.HTTPStatus != 400 {
+		return false
+	}
+	desc := strings.ToLower(apiErr.Description)
+	for _, needle := range []string{
+		"photo_invalid_dimensions",
+		"photo_save_file_invalid",
+		"photo_ext_invalid",
+		"photo_crop_size_small",
+		"photo_too_big",
+		"photo is too big",
+		"image_process_failed",
+		"invalid photo dimensions",
+		"photo dimensions",
+	} {
+		if strings.Contains(desc, needle) {
+			return true
+		}
+	}
+	return false
 }
 
 // deliverPNGPageWithRetry uploads one already-claimed PNG page via sendPhoto or sendDocument,
@@ -230,7 +256,7 @@ func (s *Service) deliverPNGPageWithRetry(
 	}
 
 	filename := render.SafeResultFilename(view.Mode, unitOrdinal, pg.PageNum)
-	caption := render.FormatResultCaption(view, pg.PageNum, pg.TotalPages)
+	caption := render.FormatResultCaptionForPage(view, pg)
 	route := pg.Route.Route
 	if route != render.RoutePhoto && route != render.RouteDocument {
 		route = render.RouteDocument
@@ -496,7 +522,13 @@ func (s *Service) prepareUnitPageForDelivery(
 	}
 
 	fallbackToCompleteLineText := func(pl render.PagePlan) preparedResultPage {
-		chunks := render.FormatUnitTextSlicePages(unit.View, pl.PageNum, pl.TotalPages, pl.RowStart, pl.RowEnd, MaxMessageTextRunes)
+		// M14-R08: Use non-misleading current-page numbering (totalPages=0) whenever falling back from
+		// a multi-page or dynamically re-paginated PNG stream so no speculative denominator is emitted.
+		fbTotal := pl.TotalPages
+		if pl.RowEnd < len(unit.View.Rows) || pl.PageNum > 1 || pl.TotalUncertain {
+			fbTotal = 0
+		}
+		chunks := render.FormatUnitTextSlicePages(unit.View, pl.PageNum, fbTotal, pl.RowStart, pl.RowEnd, MaxMessageTextRunes)
 		lock()
 		unit.Pages = spliceTextChunks(unit.Pages, pageIdx, chunks)
 		curItem := unit.Pages[pageIdx]
@@ -521,6 +553,18 @@ func (s *Service) prepareUnitPageForDelivery(
 	var pendingSubPlans []render.PagePlan
 
 	for {
+		// M14-R08: Whenever unrendered rows still remain after curPlan (RowEnd < len(Rows)),
+		// later PNG pages may still dynamically re-paginate under max_encoded_bytes, so mark
+		// TotalUncertain=true to render truthful "第 N 页（行 A-B/Total）" instead of a speculative "/2".
+		// Once the final page finishes all rows (RowEnd == len(Rows)), TotalPages == PageNum is exact!
+		hasFutureRows := curPlan.RowEnd < len(unit.View.Rows)
+		curPlan.TotalUncertain = hasFutureRows
+		if hasFutureRows {
+			curPlan.TotalPages = 0
+		} else {
+			curPlan.TotalPages = curPlan.PageNum
+		}
+
 		rendered, rErr := s.renderer.RenderPage(ctx, unit.View, curPlan, curOpts)
 		if rErr != nil {
 			if errors.Is(rErr, context.Canceled) || s.isShuttingDown() {
@@ -563,7 +607,8 @@ func (s *Service) prepareUnitPageForDelivery(
 		total = len(unit.Pages)
 		unlock()
 		rendered.PageNum = curPlan.PageNum
-		rendered.TotalPages = total
+		rendered.TotalPages = curPlan.TotalPages
+		rendered.TotalUncertain = curPlan.TotalUncertain
 		return preparedResultPage{
 			IsText:     false,
 			PageNum:    curPlan.PageNum,
@@ -573,9 +618,21 @@ func (s *Service) prepareUnitPageForDelivery(
 	}
 }
 
+// unitDeliveryResult summarizes the terminal outcome of delivering one backend unit in DM,
+// propagating exhausted rate_limited and unknown notices cleanly to the outer multi-backend loop
+// (M14-R02-B, M14-R04).
+type unitDeliveryResult struct {
+	Suppressed   bool
+	DestBroken   bool
+	RateLimited  bool
+	RetryAfter   time.Duration
+	UnknownPages []string
+	Overflow     *resultPagerUnit
+}
+
 // deliverUnitResultDM delivers one backend unit's results in private DM (PNG when renderer & mediaClient
 // are ready and the unit has displayable rows; safe text fallback otherwise).
-// Any pages beyond *remainingAutoPages are returned in overflow (NEVER silently truncated per A23).
+// Any pages beyond *remainingAutoPages are returned in Overflow (NEVER silently truncated per A23).
 func (s *Service) deliverUnitResultDM(
 	ctx context.Context,
 	ownerID string,
@@ -588,7 +645,7 @@ func (s *Service) deliverUnitResultDM(
 	view render.UnitResultView,
 	suppressRemaining func(backendID string, pageIndex int),
 	remainingAutoPages *int,
-) (suppressed bool, destBroken bool, overflow *resultPagerUnit) {
+) unitDeliveryResult {
 	// M14-R06: Emit the exact read-only runtime UnitResultView summary before rendering/delivery.
 	if s.onUnitViewRendered != nil {
 		s.onUnitViewRendered(view.Summary())
@@ -625,7 +682,7 @@ func (s *Service) deliverUnitPNGPagesDM(
 	opts render.RenderOptions,
 	suppressRemaining func(backendID string, pageIndex int),
 	remainingAutoPages *int,
-) (suppressed bool, destBroken bool, overflow *resultPagerUnit) {
+) unitDeliveryResult {
 	plans, planErr := render.PlanPagination(view, opts)
 	if planErr != nil {
 		// Pre-allocation pixel/dimension guard rejected PNG -> fall back cleanly to safe text (never fail task).
@@ -636,13 +693,14 @@ func (s *Service) deliverUnitPNGPagesDM(
 	unit := newPNGResultPagerUnit(u.BackendID, unitOrdinal, view, plans, opts)
 	if *remainingAutoPages <= 0 {
 		unit.NextPageIdx = 0
-		return false, false, unit
+		return unitDeliveryResult{Overflow: unit}
 	}
 
+	var unknownPages []string
 	for pIdx := 0; pIdx < len(unit.Pages); pIdx++ {
 		if *remainingAutoPages <= 0 {
 			unit.NextPageIdx = pIdx
-			return false, false, unit
+			return unitDeliveryResult{UnknownPages: unknownPages, Overflow: unit}
 		}
 
 		pageNum := unit.Pages[pIdx].PageNum
@@ -652,14 +710,14 @@ func (s *Service) deliverUnitPNGPagesDM(
 		// Live zero-time M07 recheck BEFORE rendering!
 		if !s.recheckResultReadAuth(ctx, scope, actor, ownerID) {
 			suppressRemaining(u.BackendID, pageNum)
-			return true, false, nil
+			return unitDeliveryResult{Suppressed: true, UnknownPages: unknownPages}
 		}
 
-		// Unified render + byte-cap repagination + complete-line text fallback (M14-R01-A/B)!
+		// Unified render + byte-cap repagination + complete-line text fallback (M14-R01-A/B, M14-R08)!
 		prepared, canceled := s.prepareUnitPageForDelivery(ctx, unit, pIdx, nil)
 		if canceled {
 			suppressRemaining(u.BackendID, pageNum)
-			return true, false, nil
+			return unitDeliveryResult{Suppressed: true, UnknownPages: unknownPages}
 		}
 		pageNum = prepared.PageNum
 
@@ -670,7 +728,7 @@ func (s *Service) deliverUnitPNGPagesDM(
 		if !s.recheckResultReadAuth(ctx, scope, actor, ownerID) {
 			prepared.Rendered.PNG = nil
 			suppressRemaining(u.BackendID, pageNum)
-			return true, false, nil
+			return unitDeliveryResult{Suppressed: true, UnknownPages: unknownPages}
 		}
 
 		// Claim the single per-page delivery receipt BEFORE outbound upload (prevents duplicate sends!).
@@ -689,7 +747,7 @@ func (s *Service) deliverUnitPNGPagesDM(
 		if pErr != nil {
 			prepared.Rendered.PNG = nil
 			s.logf("claim backend result delivery failed: %s", s.redactErr(pErr))
-			return false, false, nil
+			return unitDeliveryResult{UnknownPages: unknownPages}
 		}
 		if !claimedPage {
 			prepared.Rendered.PNG = nil
@@ -698,29 +756,34 @@ func (s *Service) deliverUnitPNGPagesDM(
 
 		var st string
 		var broken bool
+		var retryAfter time.Duration
 		if prepared.IsText {
-			st, broken, _ = s.sendTextPageDeliveryWithRetry(ctx, scope, actor, ownerID, snap.ID, destHash, u.BackendID, pageNum, snap.Seq, prepared.TextBody)
+			st, broken, retryAfter = s.sendTextPageDeliveryWithRetry(ctx, scope, actor, ownerID, snap.ID, destHash, u.BackendID, pageNum, snap.Seq, prepared.TextBody)
 		} else {
-			st, broken, _ = s.deliverPNGPageWithRetry(ctx, scope, actor, ownerID, snap.ID, destHash, u.BackendID, unitOrdinal, snap.Seq, view, prepared.Rendered)
+			st, broken, retryAfter = s.deliverPNGPageWithRetry(ctx, scope, actor, ownerID, snap.ID, destHash, u.BackendID, unitOrdinal, snap.Seq, view, prepared.Rendered)
 		}
 		prepared.Rendered.PNG = nil
 
 		if st == store.TelegramDeliverySuppressed {
-			return true, false, nil
+			return unitDeliveryResult{Suppressed: true, UnknownPages: unknownPages}
 		}
 		if broken {
-			return false, true, nil
+			return unitDeliveryResult{DestBroken: true, UnknownPages: unknownPages}
 		}
-		// M14-R02: Exhausted 429 retries MUST stop sending further auto pages immediately so we never bypass retry_after!
+		// M14-R02 & M14-R02-B: Exhausted 429 retries MUST propagate to the outer multi-backend loop
+		// immediately so subsequent backends NEVER bypass retry_after!
 		if st == store.TelegramDeliveryRateLimited {
-			return false, false, nil
+			return unitDeliveryResult{RateLimited: true, RetryAfter: retryAfter, UnknownPages: unknownPages}
+		}
+		if st == store.TelegramDeliveryUnknown {
+			unknownPages = append(unknownPages, fmt.Sprintf("%s 第 %d 页", view.BackendAlias, pageNum))
 		}
 		// M14-R04: Both sent AND unknown (possibly delivered!) consume the auto-delivery logical page budget!
 		if st == store.TelegramDeliverySent || st == store.TelegramDeliveryUnknown {
 			*remainingAutoPages--
 		}
 	}
-	return false, false, nil
+	return unitDeliveryResult{UnknownPages: unknownPages}
 }
 
 func (s *Service) deliverUnitTextPagesDM(
@@ -737,18 +800,19 @@ func (s *Service) deliverUnitTextPagesDM(
 	opts render.RenderOptions,
 	suppressRemaining func(backendID string, pageIndex int),
 	remainingAutoPages *int,
-) (suppressed bool, destBroken bool, overflow *resultPagerUnit) {
+) unitDeliveryResult {
 	pages := render.FormatUnitTextPages(view, rowsPerPage, MaxMessageTextRunes)
 	unit := newTextResultPagerUnit(u.BackendID, unitOrdinal, view, pages, opts)
 	if *remainingAutoPages <= 0 {
 		unit.NextPageIdx = 0
-		return false, false, unit
+		return unitDeliveryResult{Overflow: unit}
 	}
 
+	var unknownPages []string
 	for pIdx := 0; pIdx < len(unit.Pages); pIdx++ {
 		if *remainingAutoPages <= 0 {
 			unit.NextPageIdx = pIdx
-			return false, false, unit
+			return unitDeliveryResult{UnknownPages: unknownPages, Overflow: unit}
 		}
 		pageNum := unit.Pages[pIdx].PageNum
 		if s.testBeforeResultPage != nil {
@@ -757,7 +821,7 @@ func (s *Service) deliverUnitTextPagesDM(
 		// Live zero-time M07 recheck BEFORE EVERY SINGLE PAGE (§3.4, A21 "第二页前撤权")!
 		if !s.recheckResultReadAuth(ctx, scope, actor, ownerID) {
 			suppressRemaining(u.BackendID, pageNum)
-			return true, false, nil
+			return unitDeliveryResult{Suppressed: true, UnknownPages: unknownPages}
 		}
 
 		claimedPage, _, pErr := s.store.TryClaimTelegramResultDelivery(ctx, store.TelegramResultDelivery{
@@ -774,28 +838,31 @@ func (s *Service) deliverUnitTextPagesDM(
 		}, false)
 		if pErr != nil {
 			s.logf("claim backend result delivery failed: %s", s.redactErr(pErr))
-			return false, false, nil
+			return unitDeliveryResult{UnknownPages: unknownPages}
 		}
 		if !claimedPage {
 			continue
 		}
 
-		st, broken, _ := s.sendTextPageDeliveryWithRetry(ctx, scope, actor, ownerID, snap.ID, destHash, u.BackendID, pageNum, snap.Seq, unit.Pages[pIdx].TextBody)
+		st, broken, retryAfter := s.sendTextPageDeliveryWithRetry(ctx, scope, actor, ownerID, snap.ID, destHash, u.BackendID, pageNum, snap.Seq, unit.Pages[pIdx].TextBody)
 		if st == store.TelegramDeliverySuppressed {
-			return true, false, nil
+			return unitDeliveryResult{Suppressed: true, UnknownPages: unknownPages}
 		}
 		if broken {
-			return false, true, nil
+			return unitDeliveryResult{DestBroken: true, UnknownPages: unknownPages}
 		}
 		if st == store.TelegramDeliveryRateLimited {
-			return false, false, nil
+			return unitDeliveryResult{RateLimited: true, RetryAfter: retryAfter, UnknownPages: unknownPages}
+		}
+		if st == store.TelegramDeliveryUnknown {
+			unknownPages = append(unknownPages, fmt.Sprintf("%s 第 %d 页", view.BackendAlias, pageNum))
 		}
 		// M14-R04: Both sent AND unknown consume the auto-delivery logical page budget!
 		if st == store.TelegramDeliverySent || st == store.TelegramDeliveryUnknown {
 			*remainingAutoPages--
 		}
 	}
-	return false, false, nil
+	return unitDeliveryResult{UnknownPages: unknownPages}
 }
 
 // sendTextPageDeliveryWithRetry sends one already-claimed text result page with live M07 auth,
@@ -941,6 +1008,7 @@ type resultPager struct {
 	mediaRateLimitUntil time.Time // monotonic time.Now() deadline when media upload exhausted 429 retries
 	busy                bool      // true while an async page render/upload/skip goroutine is active (M14-R03-A)
 	closed              bool
+	retired             bool // true once permanently invalidated on auth loss/suppression/broken dest (M14-R07-A/B)
 	units               []*resultPagerUnit
 	curUnitIdx          int
 	failedTarget        *pagerFailureState // non-nil ONLY after explicit failed/rate_limited, NEVER after unknown (M14-R03-C)
@@ -1061,6 +1129,57 @@ func (rp *resultPager) totalRemainingLocked() int {
 	return total
 }
 
+func (rp *resultPager) hasUnrenderedPNGLocked() bool {
+	for i := rp.curUnitIdx; i < len(rp.units); i++ {
+		u := rp.units[i]
+		for j := u.NextPageIdx; j < len(u.Pages); j++ {
+			if !u.Pages[j].IsText {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (rp *resultPager) remainingRowsLocked() int {
+	total := 0
+	for i := rp.curUnitIdx; i < len(rp.units); i++ {
+		u := rp.units[i]
+		if u.NextPageIdx < len(u.Pages) {
+			p := u.Pages[u.NextPageIdx]
+			if !p.IsText {
+				if rem := len(u.View.Rows) - p.Plan.RowStart; rem > 0 {
+					total += rem
+				}
+			} else {
+				total += u.remainingPages()
+			}
+		}
+	}
+	return total
+}
+
+// retireResultPager permanently invalidates rp, removes it from s.resultPagers immediately
+// (so ActiveResultPagerCount drops to 0 right away), and releases cached UnitResultViews/pages
+// as soon as no active background goroutine is reading them (M14-R07-A/B).
+func (s *Service) retireResultPager(rp *resultPager) {
+	if rp == nil {
+		return
+	}
+	if s.resultPagers != nil {
+		s.resultPagers.remove(rp.id)
+	}
+	rp.mu.Lock()
+	rp.closed = true
+	rp.retired = true
+	rp.failedTarget = nil
+	rp.deliveredActions = nil
+	if !rp.busy && !rp.editRetryActive {
+		rp.units = nil
+	}
+	rp.mu.Unlock()
+}
+
 func (rp *resultPager) peekCurrentLocked() (unit *resultPagerUnit, unitIdx int, pageIdx int, totalPages int, ok bool) {
 	rp.advanceUnitCursorLocked()
 	if rp.curUnitIdx >= len(rp.units) {
@@ -1105,8 +1224,10 @@ func (rp *resultPager) isTargetBeforeCursorLocked(unitIdx, pageIdx int) bool {
 
 func (s *Service) buildResultPagerView(rp *resultPager, rev int64) (string, *InlineKeyboardMarkup, map[string]resultPagerAction, error) {
 	rp.mu.Lock()
-	closed := rp.closed
+	closed := rp.closed || rp.retired
 	rem := rp.totalRemainingLocked()
+	hasUncertainTotal := rp.hasUnrenderedPNGLocked()
+	remRows := rp.remainingRowsLocked()
 	curU, curUIdx, curPIdx, curTotal, hasNext := rp.peekCurrentLocked()
 	var failedCopy *pagerFailureState
 	if rp.failedTarget != nil {
@@ -1154,6 +1275,20 @@ func (s *Service) buildResultPagerView(rp *resultPager, rev int64) (string, *Inl
 	}
 	actions[m14PagerActClose] = resultPagerAction{Kind: pagerActClose}
 
+	// Format truthful page tag: omit speculative "/N" denominator when unrendered PNG pages remain (M14-R08)!
+	formatBtnPageTag := func(alias string, pNum, pTotal int) string {
+		if hasUncertainTotal || pTotal <= 0 {
+			return fmt.Sprintf("%s 第 %d 页", alias, pNum)
+		}
+		return fmt.Sprintf("%s %d/%d", alias, pNum, pTotal)
+	}
+	formatTextPageTag := func(alias string, pNum, pTotal int) string {
+		if hasUncertainTotal || pTotal <= 0 {
+			return fmt.Sprintf("%s 第 %d 页", alias, pNum)
+		}
+		return fmt.Sprintf("%s 第 %d/%d 页", alias, pNum, pTotal)
+	}
+
 	// M14-R03-C: Honest explicit recovery controls when current page explicitly failed or exhausted 429 retries
 	// (NEVER rendered for unknown delivery — unknown advances automatically without blind retry!).
 	if failedCopy != nil && failedCopy.UnitIdx == curUIdx && failedCopy.PageIdx == curPIdx {
@@ -1170,7 +1305,7 @@ func (s *Service) buildResultPagerView(rp *resultPager, rev int64) (string, *Inl
 
 		rows := [][]InlineKeyboardButton{
 			{
-				{Text: fmt.Sprintf("重试本页 (%s %d/%d)", curBackendAlias, curPageNum, curTotal), CallbackData: retryData},
+				{Text: fmt.Sprintf("重试本页 (%s)", formatBtnPageTag(curBackendAlias, curPageNum, curTotal)), CallbackData: retryData},
 			},
 		}
 		if hasAfter {
@@ -1185,22 +1320,26 @@ func (s *Service) buildResultPagerView(rp *resultPager, rev int64) (string, *Inl
 			}
 			actions[skipCode] = resultPagerAction{Kind: pagerActSkip, UnitIdx: curUIdx, PageIdx: curPIdx}
 			rows = append(rows, []InlineKeyboardButton{
-				{Text: fmt.Sprintf("跳过本页，加载下一页 (%s %d/%d)", afterAlias, afterPageNum, afterTotal), CallbackData: skipData},
+				{Text: fmt.Sprintf("跳过本页，加载下一页 (%s)", formatBtnPageTag(afterAlias, afterPageNum, afterTotal)), CallbackData: skipData},
 			})
 		}
 		rows = append(rows, []InlineKeyboardButton{
 			{Text: "关闭分页提示", CallbackData: closeData},
 		})
 
-		failReason := "发送失败（照片与降级文档均明确被拒绝）"
+		failReason := "发送失败（明确被 Telegram 拒绝）"
 		if failedCopy.RateLimited {
-			failReason = "多次限流（429），已停止继续重试"
+			failReason = "多次限流（429），已停止继续重试（请在退避结束后重试或跳过）"
 		}
 		var b strings.Builder
 		fmt.Fprintf(&b, "【结果分页提示】任务 %s\n", taskID)
-		fmt.Fprintf(&b, "上次加载 %s 第 %d/%d 页未送达：%s（未重新测速或扣费）。\n", curBackendAlias, curPageNum, curTotal, failReason)
+		fmt.Fprintf(&b, "上次加载 %s 未送达：%s（未重新测速或扣费）。\n", formatTextPageTag(curBackendAlias, curPageNum, curTotal), failReason)
 		if hasAfter {
-			fmt.Fprintf(&b, "您可点击“重试本页”再次发送，或点击“跳过本页，加载下一页”继续查看剩余页面（剩余 %d 页）。", rem)
+			if hasUncertainTotal {
+				fmt.Fprintf(&b, "您可点击“重试本页”再次发送，或点击“跳过本页，加载下一页”继续查看剩余节点（剩余 %d 条）。", remRows)
+			} else {
+				fmt.Fprintf(&b, "您可点击“重试本页”再次发送，或点击“跳过本页，加载下一页”继续查看剩余页面（剩余 %d 页）。", rem)
+			}
 		} else {
 			b.WriteString("您可点击“重试本页”再次发送，或私聊发送 /status 查看已持久化结果。")
 		}
@@ -1224,12 +1363,16 @@ func (s *Service) buildResultPagerView(rp *resultPager, rev int64) (string, *Inl
 	if lastNotice != "" {
 		b.WriteString(lastNotice + "\n")
 	}
-	fmt.Fprintf(&b, "结果总页数超过单次自动发送上限（%d 页），剩余 %d 页未静默截断，均已完整保留。\n", autoLimit, rem)
-	fmt.Fprintf(&b, "下一待加载：%s 第 %d/%d 页（仅发起人本人可按需翻页，不会重新测速或扣费）。", curBackendAlias, curPageNum, curTotal)
+	if hasUncertainTotal {
+		fmt.Fprintf(&b, "结果页数超过单次自动发送上限（%d 页），剩余 %d 条节点未静默截断，均已完整保留（总页数将按编码上限动态确定）。\n", autoLimit, remRows)
+	} else {
+		fmt.Fprintf(&b, "结果总页数超过单次自动发送上限（%d 页），剩余 %d 页未静默截断，均已完整保留。\n", autoLimit, rem)
+	}
+	fmt.Fprintf(&b, "下一待加载：%s（仅发起人本人可按需翻页，不会重新测速或扣费）。", formatTextPageTag(curBackendAlias, curPageNum, curTotal))
 	markup := &InlineKeyboardMarkup{
 		InlineKeyboard: [][]InlineKeyboardButton{
 			{
-				{Text: fmt.Sprintf("加载下一页 (%s %d/%d)", curBackendAlias, curPageNum, curTotal), CallbackData: nextData},
+				{Text: fmt.Sprintf("加载下一页 (%s)", formatBtnPageTag(curBackendAlias, curPageNum, curTotal)), CallbackData: nextData},
 			},
 			{
 				{Text: "关闭分页提示", CallbackData: closeData},
@@ -1247,6 +1390,7 @@ func (s *Service) sendResultOverflowPager(
 	snap *store.TaskSnapshot,
 	autoLimit int,
 	overflowUnits []*resultPagerUnit,
+	initialNotice string,
 ) {
 	if len(overflowUnits) == 0 || !actor.IsPrivateDM() || s.resultPagers == nil {
 		return
@@ -1278,6 +1422,7 @@ func (s *Service) sendResultOverflowPager(
 		deliveredRev:    1,
 		nextRev:         1,
 		units:           overflowUnits,
+		lastNotice:      initialNotice,
 	}
 	text, markup, actions, vErr := s.buildResultPagerView(rp, 1)
 	if vErr != nil {
@@ -1307,6 +1452,10 @@ func (s *Service) attemptEditResultPagerOnce(rp *resultPager, actor ExtractedAct
 	defer rp.editMu.Unlock()
 
 	rp.mu.Lock()
+	if rp.retired {
+		rp.mu.Unlock()
+		return panelEditOutcome{status: store.TelegramDeliverySuppressed}
+	}
 	if rp.editDeliveryUnknown {
 		rp.mu.Unlock()
 		return panelEditOutcome{status: store.TelegramDeliveryUnknown}
@@ -1330,9 +1479,11 @@ func (s *Service) attemptEditResultPagerOnce(rp *resultPager, actor ExtractedAct
 	}
 
 	// Re-verify shutdown, expiry, and live zero-time M07 authorization inside editMu immediately before EditMessageText!
-	if s.isShuttingDown() || !s.now().Before(rp.expiresAt) ||
-		!actor.Identity.IsPrivateDM() ||
-		!s.recheckResultReadAuth(s.outboundCtx, actor.Scope, actor.Identity, rp.ownerID) {
+	if s.isShuttingDown() || !s.now().Before(rp.expiresAt) || !actor.Identity.IsPrivateDM() {
+		return panelEditOutcome{status: store.TelegramDeliverySuppressed}
+	}
+	if !s.recheckResultReadAuth(s.outboundCtx, actor.Scope, actor.Identity, rp.ownerID) {
+		s.retireResultPager(rp)
 		return panelEditOutcome{status: store.TelegramDeliverySuppressed}
 	}
 
@@ -1446,6 +1597,9 @@ func (s *Service) runResultPagerEditRetryLoop(rp *resultPager, actor ExtractedAc
 			rp.editRetryActive = false
 			rp.editRetryPending = false
 			rp.editRetryWait = 0
+			if rp.retired && !rp.busy {
+				rp.units = nil
+			}
 			rp.mu.Unlock()
 		}
 	}()
@@ -1453,7 +1607,7 @@ func (s *Service) runResultPagerEditRetryLoop(rp *resultPager, actor ExtractedAc
 	finishOrContinue := func(allowContinue bool) (time.Duration, bool) {
 		rp.mu.Lock()
 		defer rp.mu.Unlock()
-		if allowContinue && !s.isShuttingDown() && !rp.editDeliveryUnknown && rp.editRetryPending {
+		if allowContinue && !s.isShuttingDown() && !rp.retired && !rp.editDeliveryUnknown && rp.editRetryPending {
 			nextWait := rp.editRetryWait
 			if rem := rp.editRateLimitRemainingLocked(time.Now()); rem > nextWait {
 				nextWait = rem
@@ -1465,6 +1619,9 @@ func (s *Service) runResultPagerEditRetryLoop(rp *resultPager, actor ExtractedAc
 		rp.editRetryActive = false
 		rp.editRetryPending = false
 		rp.editRetryWait = 0
+		if rp.retired && !rp.busy {
+			rp.units = nil
+		}
 		finishedCleanly = true
 		return 0, false
 	}
@@ -1533,21 +1690,24 @@ func (s *Service) handleResultPagerCallback(
 		return store.TelegramUpdateOutcomeRejected, true
 	}
 	if !s.now().Before(rp.expiresAt) {
-		s.resultPagers.remove(rp.id)
+		s.retireResultPager(rp)
 		answer("分页入口已过期，请发送 /status 重新查看已持久化结果", true)
 		return store.TelegramUpdateOutcomeRejected, true
 	}
 	// Live zero-time M07 recheck BEFORE answerCallbackQuery!
+	// M14-R07-A: Upon confirmed loss of authorization (revoked/expired), permanently retire rp and
+	// release cached views/pages so re-granting later CANNOT revive the old pager button!
 	if !s.recheckResultReadAuth(ctx, actor.Scope, actor.Identity, rp.ownerID) {
-		answer("当前权限已失效，拒绝读取后续结果页", true)
+		s.retireResultPager(rp)
+		answer("当前权限已失效，原分页入口已作废；恢复授权后请私聊发送 /status 重新查看结果", true)
 		return store.TelegramUpdateOutcomeRejected, true
 	}
 
 	nowMono := time.Now()
 	rp.mu.Lock()
-	if rp.closed {
+	if rp.closed || rp.retired {
 		rp.mu.Unlock()
-		answer("该分页提示已关闭", true)
+		answer("该分页提示已关闭或已作废，请私聊发送 /status 查看结果", true)
 		return store.TelegramUpdateOutcomeRejected, true
 	}
 	if rp.editDeliveryUnknown {
@@ -1576,6 +1736,17 @@ func (s *Service) handleResultPagerCallback(
 	remEditRL := rp.editRateLimitRemainingLocked(nowMono)
 	remMediaRL := rp.mediaRateLimitRemainingLocked(nowMono)
 
+	// Extract target page identity for SQLite suppressed pre-check (M14-R07-B) before releasing rp.mu.
+	var checkBackendID string
+	var checkPageNum int
+	if act.UnitIdx >= 0 && act.UnitIdx < len(rp.units) {
+		u := rp.units[act.UnitIdx]
+		if act.PageIdx >= 0 && act.PageIdx < len(u.Pages) {
+			checkBackendID = u.BackendID
+			checkPageNum = u.Pages[act.PageIdx].PageNum
+		}
+	}
+
 	switch act.Kind {
 	case pagerActClose:
 		rp.closed = true
@@ -1584,6 +1755,8 @@ func (s *Service) handleResultPagerCallback(
 			answer("已关闭分页提示，限流退避结束后将自动更新面板", false)
 			if s.recheckResultReadAuth(s.outboundCtx, actor.Scope, actor.Identity, rp.ownerID) {
 				s.scheduleResultPagerEditRetry(rp, actor, remEditRL)
+			} else {
+				s.retireResultPager(rp)
 			}
 			return store.TelegramUpdateOutcomeCompleted, true
 		}
@@ -1603,11 +1776,15 @@ func (s *Service) handleResultPagerCallback(
 				answer("该页已处理，分页面板正处于限流退避期，退避结束后将自动更新为最新按钮", false)
 				if s.recheckResultReadAuth(s.outboundCtx, actor.Scope, actor.Identity, rp.ownerID) {
 					s.scheduleResultPagerEditRetry(rp, actor, remEditRL)
+				} else {
+					s.retireResultPager(rp)
 				}
 			} else {
 				answer("该页已处理，正在同步最新分页按钮…", false)
 				if s.recheckResultReadAuth(s.outboundCtx, actor.Scope, actor.Identity, rp.ownerID) {
 					s.scheduleResultPagerEditRetry(rp, actor, 0)
+				} else {
+					s.retireResultPager(rp)
 				}
 			}
 			return store.TelegramUpdateOutcomeCompleted, true
@@ -1620,11 +1797,15 @@ func (s *Service) handleResultPagerCallback(
 				answer("上次加载该页失败，面板正处于限流退避期，退避结束后将更新为重试/跳过选项", false)
 				if s.recheckResultReadAuth(s.outboundCtx, actor.Scope, actor.Identity, rp.ownerID) {
 					s.scheduleResultPagerEditRetry(rp, actor, remEditRL)
+				} else {
+					s.retireResultPager(rp)
 				}
 			} else {
 				answer("上次加载该页失败，正在刷新重试/跳过选项…", false)
 				if s.recheckResultReadAuth(s.outboundCtx, actor.Scope, actor.Identity, rp.ownerID) {
 					s.scheduleResultPagerEditRetry(rp, actor, 0)
+				} else {
+					s.retireResultPager(rp)
 				}
 			}
 			return store.TelegramUpdateOutcomeCompleted, true
@@ -1635,11 +1816,29 @@ func (s *Service) handleResultPagerCallback(
 			answer("当前分页状态已更新，正在同步最新按钮…", false)
 			if s.recheckResultReadAuth(s.outboundCtx, actor.Scope, actor.Identity, rp.ownerID) {
 				s.scheduleResultPagerEditRetry(rp, actor, remEditRL)
+			} else {
+				s.retireResultPager(rp)
 			}
 			return store.TelegramUpdateOutcomeCompleted, true
 		}
-		rp.busy = true
+		// M14-R02-C: Unified media rate-limit enforcement across Load, Retry, AND Skip!
+		if remMediaRL > 0 {
+			rp.mu.Unlock()
+			answer("媒体上传正处于限流退避期，请等待退避结束后再操作", false)
+			return store.TelegramUpdateOutcomeCompleted, true
+		}
 		rp.mu.Unlock()
+
+		// M14-R07-B: Check persisted SQLite suppressed receipt BEFORE answering "正在加载…"!
+		if s.hasPagerSuppressedReceipt(ctx, actor.Scope, rp, checkBackendID, checkPageNum) {
+			s.retireResultPager(rp)
+			answer("该结果投递已因权限变更被抑制，原分页入口已作废；请私聊发送 /status 重新查看已持久化结果（不会重新测速）", true)
+			return store.TelegramUpdateOutcomeRejected, true
+		}
+		if !s.claimResultPagerBusy(rp, tok.Revision) {
+			answer("分页状态已变化或正在加载中，请稍候…", false)
+			return store.TelegramUpdateOutcomeCompleted, true
+		}
 
 		answer("正在按需加载下一页结果（不重新测速）…", false)
 		s.launchResultPagerAsync(rp, func() {
@@ -1653,16 +1852,27 @@ func (s *Service) handleResultPagerCallback(
 			answer("该页已处理，正在同步最新分页按钮…", false)
 			if s.recheckResultReadAuth(s.outboundCtx, actor.Scope, actor.Identity, rp.ownerID) {
 				s.scheduleResultPagerEditRetry(rp, actor, remEditRL)
+			} else {
+				s.retireResultPager(rp)
 			}
 			return store.TelegramUpdateOutcomeCompleted, true
 		}
 		if remMediaRL > 0 {
 			rp.mu.Unlock()
-			answer("上传仍处于限流退避期，请等待退避结束后再点击重试", false)
+			answer("媒体上传正处于限流退避期，请等待退避结束后再点击重试", false)
 			return store.TelegramUpdateOutcomeCompleted, true
 		}
-		rp.busy = true
 		rp.mu.Unlock()
+
+		if s.hasPagerSuppressedReceipt(ctx, actor.Scope, rp, checkBackendID, checkPageNum) {
+			s.retireResultPager(rp)
+			answer("该结果投递已因权限变更被抑制，原分页入口已作废；请私聊发送 /status 重新查看已持久化结果（不会重新测速）", true)
+			return store.TelegramUpdateOutcomeRejected, true
+		}
+		if !s.claimResultPagerBusy(rp, tok.Revision) {
+			answer("分页状态已变化或正在加载中，请稍候…", false)
+			return store.TelegramUpdateOutcomeCompleted, true
+		}
 
 		answer("正在重试发送本页结果（不重新测速）…", false)
 		s.launchResultPagerAsync(rp, func() {
@@ -1676,11 +1886,28 @@ func (s *Service) handleResultPagerCallback(
 			answer("该页已跳过或已处理，正在同步最新分页按钮…", false)
 			if s.recheckResultReadAuth(s.outboundCtx, actor.Scope, actor.Identity, rp.ownerID) {
 				s.scheduleResultPagerEditRetry(rp, actor, remEditRL)
+			} else {
+				s.retireResultPager(rp)
 			}
 			return store.TelegramUpdateOutcomeCompleted, true
 		}
-		rp.busy = true
+		// M14-R02-C: Skip triggers uploading the next page — MUST enforce active media rate-limit backoff!
+		if remMediaRL > 0 {
+			rp.mu.Unlock()
+			answer("媒体上传正处于限流退避期，请等待退避结束后再操作跳过", false)
+			return store.TelegramUpdateOutcomeCompleted, true
+		}
 		rp.mu.Unlock()
+
+		if s.hasPagerSuppressedReceipt(ctx, actor.Scope, rp, checkBackendID, checkPageNum) {
+			s.retireResultPager(rp)
+			answer("该结果投递已因权限变更被抑制，原分页入口已作废；请私聊发送 /status 重新查看已持久化结果（不会重新测速）", true)
+			return store.TelegramUpdateOutcomeRejected, true
+		}
+		if !s.claimResultPagerBusy(rp, tok.Revision) {
+			answer("分页状态已变化或正在加载中，请稍候…", false)
+			return store.TelegramUpdateOutcomeCompleted, true
+		}
 
 		answer("已跳过失败页，正在按需加载下一页结果（不重新测速）…", false)
 		s.launchResultPagerAsync(rp, func() {
@@ -1695,12 +1922,37 @@ func (s *Service) handleResultPagerCallback(
 	}
 }
 
+func (s *Service) hasPagerSuppressedReceipt(ctx context.Context, scope ChatScope, rp *resultPager, backendID string, pageNum int) bool {
+	if s.store == nil || rp == nil || backendID == "" || pageNum < 1 {
+		return false
+	}
+	pagerDestHash := s.computeResultDestHash(scope, rp.panelMessageID, "pager")
+	rec, found, err := s.store.GetTelegramResultDelivery(ctx, s.botKeyHash, rp.taskID, pagerDestHash, backendID, pageNum, m13TextRenderVersion)
+	return err == nil && found && rec.DeliveryStatus == store.TelegramDeliverySuppressed
+}
+
+func (s *Service) claimResultPagerBusy(rp *resultPager, expectRev int64) bool {
+	rp.mu.Lock()
+	defer rp.mu.Unlock()
+	if rp.closed || rp.retired || rp.busy || rp.deliveredRev != expectRev {
+		return false
+	}
+	if rp.mediaRateLimitRemainingLocked(time.Now()) > 0 {
+		return false
+	}
+	rp.busy = true
+	return true
+}
+
 func (s *Service) launchResultPagerAsync(rp *resultPager, fn func()) {
 	s.dispatchMu.Lock()
 	if s.dispatchClosed || s.isShuttingDown() {
 		s.dispatchMu.Unlock()
 		rp.mu.Lock()
 		rp.busy = false
+		if rp.retired && !rp.editRetryActive {
+			rp.units = nil
+		}
 		rp.mu.Unlock()
 		return
 	}
@@ -1715,24 +1967,34 @@ func (s *Service) launchResultPagerAsync(rp *resultPager, fn func()) {
 
 // runResultPagerAction executes one serialized on-demand page load, explicit retry, or skip-to-next
 // in a tracked background goroutine so callback answers are NEVER blocked by rendering, uploads, or 429 waits
-// (fixes M14-R01-B, M14-R02, M14-R03-A, M14-R03-B, M14-R03-C).
+// (fixes M14-R01-B, M14-R02, M14-R02-C, M14-R03-A/B/C, M14-R07-A/B, M14-R08).
 func (s *Service) runResultPagerAction(actor ExtractedActor, rp *resultPager, act resultPagerAction) {
 	defer func() {
 		rp.mu.Lock()
 		rp.busy = false
+		if rp.retired && !rp.editRetryActive {
+			rp.units = nil
+		}
 		rp.mu.Unlock()
 	}()
 
 	// Live zero-time M07 recheck AFTER answerCallbackQuery completes!
-	if s.isShuttingDown() || !s.now().Before(rp.expiresAt) ||
-		!actor.Identity.IsPrivateDM() ||
-		!s.recheckResultReadAuth(s.outboundCtx, actor.Scope, actor.Identity, rp.ownerID) {
+	if s.isShuttingDown() || !actor.Identity.IsPrivateDM() {
+		return
+	}
+	if !s.now().Before(rp.expiresAt) || !s.recheckResultReadAuth(s.outboundCtx, actor.Scope, actor.Identity, rp.ownerID) {
+		s.retireResultPager(rp)
 		return
 	}
 
 	allowRetryFailed := false
 	rp.mu.Lock()
-	if rp.closed {
+	if rp.closed || rp.retired {
+		rp.mu.Unlock()
+		return
+	}
+	// Belt-and-suspenders M14-R02-C check: NEVER proceed with upload during an active media 429 backoff!
+	if rp.mediaRateLimitRemainingLocked(time.Now()) > 0 {
 		rp.mu.Unlock()
 		return
 	}
@@ -1759,19 +2021,20 @@ func (s *Service) runResultPagerAction(actor ExtractedActor, rp *resultPager, ac
 		return
 	}
 
-	// Unified render + byte-cap repagination + complete-line text fallback (M14-R01-B)!
+	// Unified render + byte-cap repagination + complete-line text fallback (M14-R01-B, M14-R08)!
 	prepared, canceled := s.prepareUnitPageForDelivery(s.outboundCtx, curU, curPIdx, &rp.mu)
 	if canceled {
 		return
 	}
 	pageNum := prepared.PageNum
 
-	// Post-render test hook + LIVE ZERO-TIME M07 RECHECK (A23 "绘图后撤权")!
+	// Post-render test hook + LIVE ZERO-TIME M07 RECHECK (A23 "绘图后撤权", M14-R07-A/B)!
 	if !prepared.IsText && s.testAfterRenderPage != nil {
 		s.testAfterRenderPage(rp.taskID, curU.BackendID, pageNum)
 	}
 	if !s.recheckResultReadAuth(s.outboundCtx, actor.Scope, actor.Identity, rp.ownerID) {
 		prepared.Rendered.PNG = nil
+		s.retireResultPager(rp)
 		return
 	}
 
@@ -1794,8 +2057,10 @@ func (s *Service) runResultPagerAction(actor ExtractedActor, rp *resultPager, ac
 	}
 	if !claimed {
 		prepared.Rendered.PNG = nil
-		// Reconcile state honestly based on persisted SQLite receipt — NEVER silently hang!
+		// Reconcile state honestly based on persisted SQLite receipt — NEVER silently hang or revive suppressed!
 		switch existing.DeliveryStatus {
+		case store.TelegramDeliverySuppressed:
+			s.retireResultPager(rp)
 		case store.TelegramDeliverySent:
 			rp.mu.Lock()
 			rp.failedTarget = nil
@@ -1859,10 +2124,12 @@ func (s *Service) runResultPagerAction(actor ExtractedActor, rp *resultPager, ac
 	prepared.Rendered.PNG = nil
 
 	if deliveredStatus == store.TelegramDeliverySuppressed {
+		// M14-R07-B: Permanently retire rp & release cached views on suppression so re-grant CANNOT revive it!
+		s.retireResultPager(rp)
 		return
 	}
 	if broken {
-		s.resultPagers.remove(rp.id)
+		s.retireResultPager(rp)
 		return
 	}
 

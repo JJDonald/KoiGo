@@ -130,13 +130,45 @@ func SafeResultFilename(mode string, backendOrdinal, pageNum int) string {
 	return fmt.Sprintf("koigo-%s-%02d-p%02d.png", tag, backendOrdinal, pageNum)
 }
 
+// FormatPageLabel builds a consistent, non-misleading page label shared across PNG headers/footers
+// and Telegram captions (M14-R08). When totalUncertain is true (later unrendered PNG pages may still
+// re-paginate dynamically under max_encoded_bytes), it omits any speculative "/N" denominator and shows
+// the truthful 1-based current page plus exact row slice (e.g. "第 1 页（行 1-50/100）").
+func FormatPageLabel(pageNum, totalPages, rowStart, rowEnd, totalRows int, totalUncertain bool) string {
+	if pageNum < 1 {
+		pageNum = 1
+	}
+	hasSlice := totalRows > 0 && rowEnd > rowStart
+	if totalUncertain || totalPages <= 0 {
+		if hasSlice {
+			return fmt.Sprintf("第 %d 页（行 %d-%d/%d）", pageNum, rowStart+1, rowEnd, totalRows)
+		}
+		return fmt.Sprintf("第 %d 页", pageNum)
+	}
+	if totalPages > 1 && hasSlice {
+		return fmt.Sprintf("第 %d/%d 页（行 %d-%d/%d）", pageNum, totalPages, rowStart+1, rowEnd, totalRows)
+	}
+	return fmt.Sprintf("第 %d/%d 页", pageNum, totalPages)
+}
+
 // FormatResultCaption builds a concise, strictly sanitized Chinese caption (<= 1024 runes)
 // accompanying one rendered backend result PNG page (§4.1, §4.2).
+// Pass totalPages <= 0 when the final total page count is not yet finalized (M14-R08).
 func FormatResultCaption(view UnitResultView, pageNum, totalPages int) string {
+	return FormatResultCaptionForPage(view, RenderedPage{
+		PageNum:        pageNum,
+		TotalPages:     totalPages,
+		TotalUncertain: totalPages <= 0,
+	})
+}
+
+// FormatResultCaptionForPage builds a concise, strictly sanitized Chinese caption (<= 1024 runes)
+// matching the exact page numbering semantics rendered on pg's PNG canvas (M14-R08).
+func FormatResultCaptionForPage(view UnitResultView, pg RenderedPage) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s · %s · %s · %s", view.Brand, view.BackendAlias, view.ModeLabel, view.StatusLabel)
-	if totalPages > 1 {
-		fmt.Fprintf(&b, "（第 %d/%d 页）", pageNum, totalPages)
+	if pg.TotalUncertain || pg.TotalPages > 1 {
+		fmt.Fprintf(&b, " · %s", FormatPageLabel(pg.PageNum, pg.TotalPages, pg.RowStart, pg.RowEnd, len(view.Rows), pg.TotalUncertain))
 	}
 	fmt.Fprintf(&b, "\n有效 %d/%d · 排序：%s · 序号：%s",
 		view.UsableCount, view.TotalCount, view.SortLabel, view.IndexLabel)

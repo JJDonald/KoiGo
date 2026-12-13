@@ -939,3 +939,34 @@ func TestM14_R01_RepaginateFromIndexAndCompleteLineTextSplit(t *testing.T) {
 		}
 	}
 }
+
+func TestM14_R08_DynamicPageLabelNonMisleading(t *testing.T) {
+	// Uncertain total (e.g. page 1 of 100 rows before page 2 is encoded) MUST NOT print "/2"!
+	lbl1 := FormatPageLabel(1, 0, 0, 50, 100, true)
+	if lbl1 != "第 1 页（行 1-50/100）" || strings.Contains(lbl1, "1/2") {
+		t.Fatalf("uncertain page 1 label = %q", lbl1)
+	}
+	lbl2 := FormatPageLabel(2, 0, 50, 75, 100, true)
+	if lbl2 != "第 2 页（行 51-75/100）" || strings.Contains(lbl2, "2/3") {
+		t.Fatalf("uncertain page 2 label = %q", lbl2)
+	}
+	// Finalized last page (all 100 rows finished on page 3) shows exact 3/3!
+	lbl3 := FormatPageLabel(3, 3, 75, 100, 100, false)
+	if lbl3 != "第 3/3 页（行 76-100/100）" {
+		t.Fatalf("finalized page 3 label = %q", lbl3)
+	}
+
+	view := UnitResultView{
+		Brand: "KoiGo", BackendAlias: "beA", Mode: "ping", ModeLabel: "延迟测试",
+		StatusLabel: "已完成", SortLabel: "原始顺序", IndexLabel: "原序号",
+		UsableCount: 100, TotalCount: 100, Rows: make([]ResultRowView, 100),
+	}
+	cap1 := FormatResultCaptionForPage(view, RenderedPage{PageNum: 1, TotalPages: 0, TotalUncertain: true, RowStart: 0, RowEnd: 50})
+	if strings.Contains(cap1, "1/2") || !strings.Contains(cap1, "第 1 页（行 1-50/100）") {
+		t.Fatalf("uncertain page 1 caption misleading: %q", cap1)
+	}
+	cap3 := FormatResultCaptionForPage(view, RenderedPage{PageNum: 3, TotalPages: 3, TotalUncertain: false, RowStart: 75, RowEnd: 100})
+	if !strings.Contains(cap3, "第 3/3 页（行 76-100/100）") {
+		t.Fatalf("finalized page 3 caption unexpected: %q", cap3)
+	}
+}

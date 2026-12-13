@@ -84,25 +84,27 @@ func normalizeRenderOptions(opts RenderOptions) RenderOptions {
 
 // PagePlan describes the pre-calculated pagination slice and exact canvas size BEFORE allocating pixels.
 type PagePlan struct {
-	PageNum    int
-	TotalPages int
-	RowStart   int
-	RowEnd     int
-	Width      int
-	Height     int
+	PageNum        int
+	TotalPages     int
+	TotalUncertain bool // true when later unrendered PNG pages may still dynamically re-paginate (M14-R08)
+	RowStart       int
+	RowEnd         int
+	Width          int
+	Height         int
 }
 
 // RenderedPage contains one encoded in-memory PNG page and its exact routing decision.
 type RenderedPage struct {
-	PageNum    int                `json:"page_num"`
-	TotalPages int                `json:"total_pages"`
-	RowStart   int                `json:"row_start"`
-	RowEnd     int                `json:"row_end"`
-	Width      int                `json:"width"`
-	Height     int                `json:"height"`
-	ByteSize   int                `json:"byte_size"`
-	Route      MediaRouteDecision `json:"route"`
-	PNG        []byte             `json:"-"`
+	PageNum        int                `json:"page_num"`
+	TotalPages     int                `json:"total_pages"`
+	TotalUncertain bool               `json:"total_uncertain,omitempty"`
+	RowStart       int                `json:"row_start"`
+	RowEnd         int                `json:"row_end"`
+	Width          int                `json:"width"`
+	Height         int                `json:"height"`
+	ByteSize       int                `json:"byte_size"`
+	Route          MediaRouteDecision `json:"route"`
+	PNG            []byte             `json:"-"`
 }
 
 // Renderer renders sanitized UnitResultViews into real in-memory PNGs using a validated local font
@@ -332,15 +334,16 @@ func (r *Renderer) RenderPage(ctx context.Context, view UnitResultView, plan Pag
 	raw := buf.Bytes()
 	route := SelectMediaRoute(plan.Width, plan.Height, int64(len(raw)), opts.RouteLimits)
 	return RenderedPage{
-		PageNum:    plan.PageNum,
-		TotalPages: plan.TotalPages,
-		RowStart:   plan.RowStart,
-		RowEnd:     plan.RowEnd,
-		Width:      plan.Width,
-		Height:     plan.Height,
-		ByteSize:   len(raw),
-		Route:      route,
-		PNG:        raw,
+		PageNum:        plan.PageNum,
+		TotalPages:     plan.TotalPages,
+		TotalUncertain: plan.TotalUncertain,
+		RowStart:       plan.RowStart,
+		RowEnd:         plan.RowEnd,
+		Width:          plan.Width,
+		Height:         plan.Height,
+		ByteSize:       len(raw),
+		Route:          route,
+		PNG:            raw,
 	}, nil
 }
 
@@ -564,8 +567,10 @@ func (r *Renderer) drawPageImage(view UnitResultView, plan PagePlan) (*image.RGB
 	if view.Mode == "speed" && view.PlanProven && view.DurationS > 0 && view.Threads > 0 {
 		metaParts = append(metaParts, fmt.Sprintf("计划：%d秒×%d线程", view.DurationS, view.Threads))
 	}
-	if plan.TotalPages > 1 {
-		metaParts = append(metaParts, fmt.Sprintf("第 %d/%d 页", plan.PageNum, plan.TotalPages))
+	if plan.TotalUncertain {
+		metaParts = append(metaParts, FormatPageLabel(plan.PageNum, plan.TotalPages, plan.RowStart, plan.RowEnd, len(view.Rows), true))
+	} else if plan.TotalPages > 1 {
+		metaParts = append(metaParts, FormatPageLabel(plan.PageNum, plan.TotalPages, plan.RowStart, plan.RowEnd, len(view.Rows), false))
 	}
 	if view.ReasonLabel != "" {
 		metaParts = append(metaParts, "说明："+view.ReasonLabel)
@@ -668,7 +673,7 @@ func (r *Renderer) drawPageImage(view UnitResultView, plan PagePlan) (*image.RGB
 
 	var line2Parts []string
 	line2Parts = append(line2Parts, fmt.Sprintf("时间：%s %s", view.TimestampText, view.TimezoneName))
-	line2Parts = append(line2Parts, fmt.Sprintf("页码：第 %d/%d 页", plan.PageNum, plan.TotalPages))
+	line2Parts = append(line2Parts, "页码："+FormatPageLabel(plan.PageNum, plan.TotalPages, plan.RowStart, plan.RowEnd, len(view.Rows), plan.TotalUncertain))
 	if view.HasCostSummary {
 		if view.CostMismatch {
 			line2Parts = append(line2Parts, fmt.Sprintf("账目：计划 %d 节点/%d 工作，结算 %d 节点/%d 工作",

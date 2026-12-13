@@ -1581,6 +1581,10 @@ func (s *Service) handleCallbackQuery(ctx context.Context, cq *CallbackQuery) (s
 		if rp := s.resultPagers.get(tok.SessionID); rp != nil {
 			return s.handleResultPagerCallback(ctx, actor, rp, tok, answer)
 		}
+		if strings.HasPrefix(tok.SessionID, "pg_") {
+			answer("该分页入口已失效、已作废或已过期，请私聊发送 /status 重新查看已持久化结果（不会重新测速）", true)
+			return store.TelegramUpdateOutcomeRejected, true
+		}
 	}
 
 	// Step 3: Look up active in-memory session; fall back to persisted SQLite receipt for restart/terminal messages.

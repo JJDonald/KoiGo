@@ -906,6 +906,12 @@ func FormatUnitTextSlicePages(view UnitResultView, pageNum, totalPages, rowStart
 			view.TaskID, view.UsableCount, view.TotalCount, view.SortLabel, view.IndexLabel)
 		if totalPages > 1 {
 			fmt.Fprintf(&b, " · 第 %d/%d 页", pageNum, totalPages)
+		} else if totalPages <= 0 && pageNum >= 1 {
+			if len(view.Rows) > 0 && rowEnd > rowStart {
+				fmt.Fprintf(&b, " · 第 %d 页 · 行 %d-%d/%d", pageNum, rowStart+1, rowEnd, len(view.Rows))
+			} else {
+				fmt.Fprintf(&b, " · 第 %d 页", pageNum)
+			}
 		}
 		if totalParts > 1 {
 			fmt.Fprintf(&b, "（文字分片 %d/%d）", partNum, totalParts)
