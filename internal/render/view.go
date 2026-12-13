@@ -756,9 +756,30 @@ func metricValueToFloat(val any) (float64, bool) {
 	return 0, false
 }
 
+// TextPageSlice represents one complete-line text result page carrying its exact 0-based row range
+// [RowStart, RowEnd) within UnitResultView.Rows and its logical page numbering (M14-R08-B).
+type TextPageSlice struct {
+	PageNum    int
+	TotalPages int // 0 when total pages are not yet finalized
+	RowStart   int
+	RowEnd     int
+	Text       string
+}
+
 // FormatUnitTextPages formats a UnitResultView into bounded sanitized Chinese text pages.
 // PNG rendering and text fallback share the EXACT same UnitResultView (single sort & summary pass).
 func FormatUnitTextPages(view UnitResultView, rowsPerPage, maxRunesPerPage int) []string {
+	slices := FormatUnitTextPageSlices(view, rowsPerPage, maxRunesPerPage)
+	pages := make([]string, len(slices))
+	for i, sl := range slices {
+		pages[i] = sl.Text
+	}
+	return pages
+}
+
+// FormatUnitTextPageSlices formats a UnitResultView into bounded sanitized Chinese text pages
+// preserving each page's exact [RowStart, RowEnd) row range (M14-R08-B).
+func FormatUnitTextPageSlices(view UnitResultView, rowsPerPage, maxRunesPerPage int) []TextPageSlice {
 	if rowsPerPage <= 0 {
 		rowsPerPage = 32
 	}
@@ -778,13 +799,13 @@ func FormatUnitTextPages(view UnitResultView, rowsPerPage, maxRunesPerPage int) 
 		}
 	}
 
-	buildHeader := func(pageNum, totalPages int) string {
+	buildHeader := func(pageNum, totalPages, cStart, cEnd int) string {
 		var h strings.Builder
 		fmt.Fprintf(&h, "【%s · %s · %s · %s】\n", view.Brand, view.BackendAlias, view.ModeLabel, view.StatusLabel)
 		fmt.Fprintf(&h, "任务：%s · 有效 %d/%d · 排序：%s · 序号口径：%s",
 			view.TaskID, view.UsableCount, view.TotalCount, view.SortLabel, view.IndexLabel)
 		if totalPages > 1 {
-			fmt.Fprintf(&h, " · 第 %d/%d 页", pageNum, totalPages)
+			fmt.Fprintf(&h, " · %s", FormatPageLabel(pageNum, totalPages, cStart, cEnd, len(view.Rows), false))
 		}
 		h.WriteByte('\n')
 		if isSpeed && view.PlanProven && view.DurationS > 0 && view.Threads > 0 {
@@ -817,24 +838,36 @@ func FormatUnitTextPages(view UnitResultView, rowsPerPage, maxRunesPerPage int) 
 	footer := strings.TrimSpace(footerB.String())
 
 	if len(formattedRows) == 0 {
-		body := buildHeader(1, 1) + "（本后端无可展示节点记录）"
+		body := buildHeader(1, 1, 0, 0) + "（本后端无可展示节点记录）"
 		if footer != "" {
 			body += "\n" + footer
 		}
-		return []string{truncateRunes(body, maxRunesPerPage)}
+		return []TextPageSlice{{
+			PageNum:    1,
+			TotalPages: 1,
+			RowStart:   0,
+			RowEnd:     0,
+			Text:       truncateRunes(body, maxRunesPerPage),
+		}}
 	}
 
 	// Compute exact header/footer rune overhead dynamically so complete lines NEVER silently truncate!
-	sampleHdrRunes := utf8.RuneCountInString(buildHeader(999, 999))
+	sampleHdrRunes := utf8.RuneCountInString(buildHeader(999, 999, 999, 999))
 	footerRunes := utf8.RuneCountInString(footer)
 	rowBudget := maxRunesPerPage - sampleHdrRunes - footerRunes - 16
 	if rowBudget < 200 {
 		rowBudget = 200
 	}
-	var chunks [][]string
+	type rawChunk struct {
+		start int
+		end   int
+		lines []string
+	}
+	var chunks []rawChunk
 	var cur []string
+	curStart := 0
 	curRunes := 0
-	for _, row := range formattedRows {
+	for i, row := range formattedRows {
 		rowText := row
 		rowLen := utf8.RuneCountInString(rowText) + 1
 		if rowLen > rowBudget {
@@ -842,36 +875,43 @@ func FormatUnitTextPages(view UnitResultView, rowsPerPage, maxRunesPerPage int) 
 			rowLen = utf8.RuneCountInString(rowText) + 1
 		}
 		if len(cur) > 0 && (len(cur) >= rowsPerPage || curRunes+rowLen > rowBudget) {
-			chunks = append(chunks, cur)
+			chunks = append(chunks, rawChunk{start: curStart, end: i, lines: cur})
 			cur = nil
+			curStart = i
 			curRunes = 0
 		}
 		cur = append(cur, rowText)
 		curRunes += rowLen
 	}
 	if len(cur) > 0 {
-		chunks = append(chunks, cur)
+		chunks = append(chunks, rawChunk{start: curStart, end: len(formattedRows), lines: cur})
 	}
 
 	totalPages := len(chunks)
-	pages := make([]string, 0, totalPages)
+	pages := make([]TextPageSlice, 0, totalPages)
 	for i, ch := range chunks {
 		var b strings.Builder
-		b.WriteString(buildHeader(i+1, totalPages))
-		for _, row := range ch {
+		b.WriteString(buildHeader(i+1, totalPages, ch.start, ch.end))
+		for _, row := range ch.lines {
 			b.WriteString(row)
 			b.WriteByte('\n')
 		}
 		if footer != "" {
 			b.WriteString(footer)
 		}
-		pages = append(pages, strings.TrimSpace(b.String()))
+		pages = append(pages, TextPageSlice{
+			PageNum:    i + 1,
+			TotalPages: totalPages,
+			RowStart:   ch.start,
+			RowEnd:     ch.end,
+			Text:       strings.TrimSpace(b.String()),
+		})
 	}
 	return pages
 }
 
 // FormatUnitTextSlice formats a specific row range [rowStart, rowEnd) of view as one fallback text page.
-// Prefer FormatUnitTextSlicePages whenever the slice may exceed maxRunes so rows are NEVER truncated (M14-R01-A).
+// Prefer FormatUnitTextSliceChunks / FormatUnitTextSlicePages whenever the slice may exceed maxRunes so rows are NEVER truncated (M14-R01-A).
 func FormatUnitTextSlice(view UnitResultView, pageNum, totalPages, rowStart, rowEnd, maxRunes int) string {
 	pages := FormatUnitTextSlicePages(view, pageNum, totalPages, rowStart, rowEnd, maxRunes)
 	if len(pages) == 0 {
@@ -882,10 +922,27 @@ func FormatUnitTextSlice(view UnitResultView, pageNum, totalPages, rowStart, row
 
 // FormatUnitTextSlicePages splits view.Rows[rowStart:rowEnd] strictly along COMPLETE ROW boundaries
 // into 1..K sanitized text pages each <= maxRunes, guaranteeing ZERO truncated lines and ZERO
-// silently dropped rows even when 50+ rows fall back to text (M14-R01-A).
-func FormatUnitTextSlicePages(view UnitResultView, pageNum, totalPages, rowStart, rowEnd, maxRunes int) []string {
+// silently dropped rows even when 50+ rows fall back to text (M14-R01-A, M14-R08-B).
+func FormatUnitTextSlicePages(view UnitResultView, startPageNum, totalPages, rowStart, rowEnd, maxRunes int) []string {
+	totalFinalized := totalPages > 0 && rowEnd >= len(view.Rows)
+	chunks := FormatUnitTextSliceChunks(view, startPageNum, totalFinalized, rowStart, rowEnd, maxRunes)
+	out := make([]string, len(chunks))
+	for i, ch := range chunks {
+		out[i] = ch.Text
+	}
+	return out
+}
+
+// FormatUnitTextSliceChunks splits view.Rows[rowStart:rowEnd] strictly along COMPLETE ROW boundaries
+// into 1..K sequential logical text pages (PageNum = startPageNum + i), preserving each chunk's exact
+// covered row range [RowStart, RowEnd) so pagination headers, buttons, and remaining node counts stay
+// 100% consistent (M14-R01-A, M14-R08-B).
+func FormatUnitTextSliceChunks(view UnitResultView, startPageNum int, totalFinalized bool, rowStart, rowEnd, maxRunes int) []TextPageSlice {
 	if maxRunes <= 0 {
 		maxRunes = 4096
+	}
+	if startPageNum < 1 {
+		startPageNum = 1
 	}
 	if rowStart < 0 {
 		rowStart = 0
@@ -899,22 +956,14 @@ func FormatUnitTextSlicePages(view UnitResultView, pageNum, totalPages, rowStart
 	sliceRows := view.Rows[rowStart:rowEnd]
 	isSpeed := view.Mode == "speed"
 
-	buildHeader := func(partNum, totalParts int) string {
+	buildHeader := func(curPageNum, finalTotalPages, cStart, cEnd int) string {
 		var b strings.Builder
 		fmt.Fprintf(&b, "【%s · %s · %s · %s】\n", view.Brand, view.BackendAlias, view.ModeLabel, view.StatusLabel)
 		fmt.Fprintf(&b, "任务：%s · 有效 %d/%d · 排序：%s · 序号口径：%s",
 			view.TaskID, view.UsableCount, view.TotalCount, view.SortLabel, view.IndexLabel)
-		if totalPages > 1 {
-			fmt.Fprintf(&b, " · 第 %d/%d 页", pageNum, totalPages)
-		} else if totalPages <= 0 && pageNum >= 1 {
-			if len(view.Rows) > 0 && rowEnd > rowStart {
-				fmt.Fprintf(&b, " · 第 %d 页 · 行 %d-%d/%d", pageNum, rowStart+1, rowEnd, len(view.Rows))
-			} else {
-				fmt.Fprintf(&b, " · 第 %d 页", pageNum)
-			}
-		}
-		if totalParts > 1 {
-			fmt.Fprintf(&b, "（文字分片 %d/%d）", partNum, totalParts)
+		uncertain := !totalFinalized || finalTotalPages <= 0
+		if uncertain || finalTotalPages > 1 {
+			fmt.Fprintf(&b, " · %s", FormatPageLabel(curPageNum, finalTotalPages, cStart, cEnd, len(view.Rows), uncertain))
 		}
 		b.WriteByte('\n')
 		if isSpeed && view.PlanProven && view.DurationS > 0 && view.Threads > 0 {
@@ -947,11 +996,21 @@ func FormatUnitTextSlicePages(view UnitResultView, pageNum, totalPages, rowStart
 	footer := strings.TrimSpace(footerB.String())
 
 	if len(sliceRows) == 0 {
-		body := buildHeader(1, 1) + "（本页无可展示节点记录）"
+		finalTotal := 0
+		if totalFinalized {
+			finalTotal = startPageNum
+		}
+		body := buildHeader(startPageNum, finalTotal, rowStart, rowEnd) + "（本页无可展示节点记录）"
 		if footer != "" {
 			body += "\n" + footer
 		}
-		return []string{truncateRunes(strings.TrimSpace(body), maxRunes)}
+		return []TextPageSlice{{
+			PageNum:    startPageNum,
+			TotalPages: finalTotal,
+			RowStart:   rowStart,
+			RowEnd:     rowEnd,
+			Text:       truncateRunes(strings.TrimSpace(body), maxRunes),
+		}}
 	}
 
 	formatted := make([]string, 0, len(sliceRows))
@@ -965,18 +1024,24 @@ func FormatUnitTextSlicePages(view UnitResultView, pageNum, totalPages, rowStart
 		}
 	}
 
-	// Calculate exact overhead using worst-case multi-part header + footer so every assembled page <= maxRunes.
-	sampleHdrRunes := utf8.RuneCountInString(buildHeader(99, 99))
+	// Calculate exact overhead using worst-case header + footer so every assembled page <= maxRunes.
+	sampleHdrRunes := utf8.RuneCountInString(buildHeader(999, 999, 999, 999))
 	footerRunes := utf8.RuneCountInString(footer)
 	rowBudget := maxRunes - sampleHdrRunes - footerRunes - 16
 	if rowBudget < 200 {
 		rowBudget = 200
 	}
 
-	var chunks [][]string
+	type rawChunk struct {
+		start int
+		end   int
+		lines []string
+	}
+	var chunks []rawChunk
 	var cur []string
+	curStart := rowStart
 	curRunes := 0
-	for _, row := range formatted {
+	for i, row := range formatted {
 		rowText := row
 		rowLen := utf8.RuneCountInString(rowText) + 1
 		if rowLen > rowBudget {
@@ -984,30 +1049,41 @@ func FormatUnitTextSlicePages(view UnitResultView, pageNum, totalPages, rowStart
 			rowLen = utf8.RuneCountInString(rowText) + 1
 		}
 		if len(cur) > 0 && curRunes+rowLen > rowBudget {
-			chunks = append(chunks, cur)
+			chunks = append(chunks, rawChunk{start: curStart, end: rowStart + i, lines: cur})
 			cur = nil
+			curStart = rowStart + i
 			curRunes = 0
 		}
 		cur = append(cur, rowText)
 		curRunes += rowLen
 	}
 	if len(cur) > 0 {
-		chunks = append(chunks, cur)
+		chunks = append(chunks, rawChunk{start: curStart, end: rowEnd, lines: cur})
 	}
 
-	totalParts := len(chunks)
-	out := make([]string, 0, totalParts)
+	finalTotal := 0
+	if totalFinalized {
+		finalTotal = startPageNum + len(chunks) - 1
+	}
+	out := make([]TextPageSlice, 0, len(chunks))
 	for i, ch := range chunks {
+		pNum := startPageNum + i
 		var b strings.Builder
-		b.WriteString(buildHeader(i+1, totalParts))
-		for _, row := range ch {
+		b.WriteString(buildHeader(pNum, finalTotal, ch.start, ch.end))
+		for _, row := range ch.lines {
 			b.WriteString(row)
 			b.WriteByte('\n')
 		}
 		if footer != "" {
 			b.WriteString(footer)
 		}
-		out = append(out, strings.TrimSpace(b.String()))
+		out = append(out, TextPageSlice{
+			PageNum:    pNum,
+			TotalPages: finalTotal,
+			RowStart:   ch.start,
+			RowEnd:     ch.end,
+			Text:       strings.TrimSpace(b.String()),
+		})
 	}
 	return out
 }

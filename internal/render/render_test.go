@@ -899,21 +899,31 @@ func TestM14_R01_RepaginateFromIndexAndCompleteLineTextSplit(t *testing.T) {
 		t.Fatalf("unexpected repaginated plans: %+v", rep)
 	}
 
-	// 2. FormatUnitTextSlicePages on 50 long rows [50..100) MUST split along COMPLETE ROW boundaries
-	// into >= 2 chunks, each <= 4096 runes, with ZERO truncated lines and ZERO missing rows #51..#100!
-	chunks := FormatUnitTextSlicePages(view, 2, 2, 50, 100, 4096)
+	// 2. FormatUnitTextSliceChunks on 50 long rows [50..100) MUST split along COMPLETE ROW boundaries
+	// into >= 2 sequential logical pages (PageNum 2, 3...), each <= 4096 runes, with exact [RowStart, RowEnd)
+	// and ZERO truncated lines and ZERO missing rows #51..#100 (M14-R01-A, M14-R08-B)!
+	chunks := FormatUnitTextSliceChunks(view, 2, true, 50, 100, 4096)
 	if len(chunks) < 2 {
 		t.Fatalf("expected >= 2 text chunks for 50 long rows, got %d", len(chunks))
 	}
 	seenRows := make(map[int]bool, 50)
+	prevEnd := 50
 	for ci, ch := range chunks {
-		if rc := utf8.RuneCountInString(ch); rc > 4096 {
+		if ch.PageNum != 2+ci || ch.TotalPages != 2+len(chunks)-1 {
+			t.Fatalf("chunk[%d] page numbering = %d/%d, want %d/%d", ci, ch.PageNum, ch.TotalPages, 2+ci, 2+len(chunks)-1)
+		}
+		if ch.RowStart != prevEnd || ch.RowEnd <= ch.RowStart {
+			t.Fatalf("chunk[%d] non-contiguous row range [%d,%d), expected start=%d", ci, ch.RowStart, ch.RowEnd, prevEnd)
+		}
+		prevEnd = ch.RowEnd
+		if rc := utf8.RuneCountInString(ch.Text); rc > 4096 {
 			t.Fatalf("chunk[%d] exceeded 4096 runes: %d", ci, rc)
 		}
-		if !strings.Contains(ch, "文字分片") {
-			t.Fatalf("chunk[%d] missing 文字分片 header: %s", ci, ch)
+		wantLbl := FormatPageLabel(ch.PageNum, ch.TotalPages, ch.RowStart, ch.RowEnd, 100, false)
+		if !strings.Contains(ch.Text, wantLbl) {
+			t.Fatalf("chunk[%d] missing unified page label %q in:\n%s", ci, wantLbl, ch.Text)
 		}
-		for _, line := range strings.Split(ch, "\n") {
+		for _, line := range strings.Split(ch.Text, "\n") {
 			if !strings.HasPrefix(line, "#") {
 				continue
 			}
@@ -921,21 +931,22 @@ func TestM14_R01_RepaginateFromIndexAndCompleteLineTextSplit(t *testing.T) {
 			if !strings.HasSuffix(line, "| 可用") {
 				t.Fatalf("chunk[%d] contains truncated row line: %q", ci, line)
 			}
-			var idx int
-			if _, sErr := strings.CutPrefix(line, "#"); sErr {
-				fields := strings.Fields(line[1:])
-				if len(fields) > 0 {
-					for _, chNum := range fields[0] {
-						idx = idx*10 + int(chNum-'0')
-					}
-					seenRows[idx] = true
+			fields := strings.Fields(line[1:])
+			if len(fields) > 0 {
+				idx := 0
+				for _, chNum := range fields[0] {
+					idx = idx*10 + int(chNum-'0')
 				}
+				seenRows[idx] = true
 			}
 		}
 	}
+	if prevEnd != 100 {
+		t.Fatalf("final chunk RowEnd = %d, want 100", prevEnd)
+	}
 	for wantIdx := 51; wantIdx <= 100; wantIdx++ {
 		if !seenRows[wantIdx] {
-			t.Fatalf("row #%d missing after FormatUnitTextSlicePages (seen %d/50 rows)", wantIdx, len(seenRows))
+			t.Fatalf("row #%d missing after FormatUnitTextSliceChunks (seen %d/50 rows)", wantIdx, len(seenRows))
 		}
 	}
 }

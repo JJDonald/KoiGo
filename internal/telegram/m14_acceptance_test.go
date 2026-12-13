@@ -53,6 +53,7 @@ type m14HTTPFault struct {
 	HTTPStatus int
 	RawBody    string
 	DropConn   bool
+	HoldCh     <-chan struct{} // optional barrier held while request is in-flight on the wire
 }
 
 type m14LoopbackBotServer struct {
@@ -113,6 +114,12 @@ func (b *m14LoopbackBotServer) enqueuePhotoFault(f m14HTTPFault) {
 func (b *m14LoopbackBotServer) enqueueDocFault(f m14HTTPFault) {
 	b.mu.Lock()
 	b.docFaults = append(b.docFaults, f)
+	b.mu.Unlock()
+}
+
+func (b *m14LoopbackBotServer) enqueueSendMsgFault(f m14HTTPFault) {
+	b.mu.Lock()
+	b.sendMsgFaults = append(b.sendMsgFaults, f)
 	b.mu.Unlock()
 }
 
@@ -247,6 +254,13 @@ func (b *m14LoopbackBotServer) serveHTTP(w http.ResponseWriter, r *http.Request)
 		b.broadcastLocked()
 		b.mu.Unlock()
 		if fault != nil {
+			if fault.HoldCh != nil {
+				select {
+				case <-fault.HoldCh:
+				case <-r.Context().Done():
+					return
+				}
+			}
 			writeM14Fault(w, *fault)
 			return
 		}
@@ -280,6 +294,13 @@ func (b *m14LoopbackBotServer) serveHTTP(w http.ResponseWriter, r *http.Request)
 		b.broadcastLocked()
 		b.mu.Unlock()
 		if fault != nil {
+			if fault.HoldCh != nil {
+				select {
+				case <-fault.HoldCh:
+				case <-r.Context().Done():
+					return
+				}
+			}
 			writeM14Fault(w, *fault)
 			return
 		}
@@ -368,6 +389,13 @@ func (b *m14LoopbackBotServer) handleMedia(w http.ResponseWriter, r *http.Reques
 	b.mu.Unlock()
 
 	if fault != nil {
+		if fault.HoldCh != nil {
+			select {
+			case <-fault.HoldCh:
+			case <-r.Context().Done():
+				return
+			}
+		}
 		writeM14Fault(w, *fault)
 		return
 	}
