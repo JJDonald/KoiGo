@@ -1,0 +1,232 @@
+# Pure synthetic Koipy 2.x native-spelling config example for KoiGo v0.3.4 M14 (A22-A24).
+# - ZERO real tokens, ZERO real URLs (RFC 2606 `.example.invalid` domains + RFC 5737 TEST-NET IPs only),
+#   ZERO real UIDs (lossless >2^53 synthetic UIDs and negative synthetic group ID only).
+# - Passes BOTH `koigo migrate check` (status: ok, 0 blockers, 0 unknown fields) AND M06 isolated
+#   trial migration (`koigo migrate plan` / `koigo migrate apply`) cleanly.
+# - Demonstrates full v0.3.4 end-to-end closed loop (M12-M14):
+#   * `ping` bound to `LatencyProbe` (delay PNG, 0 work units)
+#   * `speed_ab` / `/speed` bound to `SpeedDual` (download PNG with per-second sparklines + UDP note)
+#   * `demo` (admin private rule) & `probe_user` (userB private rule, owner-isolated)
+#   * `beA` (API v1, fixed download URL, 8s x 1t, DNS 2) + `beB` (API v2, speedFiles pool, 5s x 2t, DNS 3)
+#   * `beHidden` (hidden backend omitted from user-facing picker)
+
+log-level: info
+
+admin:
+  - 9007199254740993
+
+user:
+  - 9007199254740993
+  - 9007199254740995
+
+bot:
+  bot-token: "900000001:SYNTHETIC_LEGACY_KOIPY_M14_PLACEHOLDER_NEVER_REUSE"
+  api-id: null
+  api-hash: ""
+  strictMode: true
+  autoResetCommands: false
+  antiGroup: true
+  parseMode: DEFAULT
+  cacheTime: 0
+  echoLimit: 0
+  inviteGroup:
+    - -100900719925474
+  commands:
+    - name: ping
+      title: "纯延迟探测"
+      rule: LatencyProbe
+      enable: true
+      pin: true
+      attachToInvite: false
+    - name: speed_ab
+      title: "双后端下载测速"
+      rule: SpeedDual
+      enable: true
+      attachToInvite: true
+    - name: local_probe
+      title: "本地模板测试（需重选后端）"
+      rule: LocalTemplate
+      enable: true
+    - name: notice
+      title: "合成文本说明"
+      text: "这是仅返回受控纯文本的合成自定义指令（不读取来源、不创建测速任务）。"
+      enable: true
+    - name: disabled_probe
+      title: "已禁用探测指令"
+      rule: LatencyProbe
+      enable: false
+
+rules:
+  - name: LatencyProbe
+    slaveid:
+      - beA
+      - beB
+    script:
+      - TEST_PING_RTT
+      - TEST_PING_CONN
+    runtime:
+      sort: "rtt"
+
+  - name: SpeedDual
+    slaveid:
+      - beA
+      - beB
+    script:
+      - TEST_PING_RTT
+      - TEST_PING_CONN
+      - SPEED_AVERAGE
+      - SPEED_MAX
+      - SPEED_PER_SECOND
+      - UDP_TYPE
+    runtime:
+      sort: "ras"
+
+  - name: LocalTemplate
+    slaveid:
+      - local
+    script:
+      - TEST_PING_RTT
+      - TEST_PING_CONN
+    runtime:
+      sort: "rtt"
+
+  - name: probe
+    url: "https://sub-a.example.invalid/m14-probe?token=SYNTHETIC_M14_PRIV_SECRET_PROBE"
+    owner: 9007199254740993
+    slaveid:
+      - beA
+      - beB
+    script:
+      - TEST_PING_RTT
+      - TEST_PING_CONN
+    runtime:
+      sort: "rtt"
+
+  - name: demo
+    url: "https://sub-a.example.invalid/m14-demo?token=SYNTHETIC_M14_PRIV_SECRET_DEMO"
+    owner: 9007199254740993
+
+  - name: probe_user
+    url: "https://sub-b.example.invalid/m14-owner-b?token=SYNTHETIC_M14_PRIV_SECRET_B"
+    owner: 9007199254740995
+    slaveid:
+      - beA
+    script:
+      - TEST_PING_RTT
+      - TEST_PING_CONN
+    runtime:
+      sort: "rtt"
+
+scriptConfig:
+  scripts:
+    - name: TEST_PING_RTT
+      type: gofunc
+      enable: true
+      rank: 10
+    - name: TEST_PING_CONN
+      type: gofunc
+      enable: true
+      rank: 20
+    - name: SPEED_AVERAGE
+      type: gofunc
+      enable: true
+      rank: 30
+    - name: SPEED_MAX
+      type: gofunc
+      enable: true
+      rank: 40
+    - name: SPEED_PER_SECOND
+      type: gofunc
+      enable: true
+      rank: 50
+    - name: UDP_TYPE
+      type: gofunc
+      enable: true
+      rank: 60
+
+runtime:
+  duration: 8
+  speedThreads: 1
+  sort: "rtt"
+  pingURL: "https://ping.example.invalid/generate_204"
+  pingAverageOver: 3
+  taskRetry: 1
+  taskTimeout: 8000
+  stunURL: "stun://stun.example.invalid:3478"
+  userMaxDuration: 15
+  adminMaxDuration: 30
+  userMaxThreads: 4
+  adminMaxThreads: 8
+  speedFiles:
+    - "https://dl.example.invalid/pool-100m.bin"
+    - "https://dl.example.invalid/pool-50m.bin"
+
+slaveConfig:
+  speedScheduling: pipeline
+  slaves:
+    - id: beA
+      type: miaospeed
+      address: "bea.example.invalid:443"
+      path: "/ws"
+      tls: true
+      skipCertVerify: false
+      mtls: false
+      reverse: false
+      invoker: "100001"
+      token: "synthetic-only-bea-token"
+      option:
+        apiVersion: 1
+        downloadURL: "https://fixed.example.invalid/bea-100m.bin"
+        downloadDuration: 8
+        downloadThreading: 1
+        pingAddress: "https://ping.example.invalid/generate_204"
+        pingAverageOver: 3
+        taskRetry: 1
+        taskTimeout: 8000
+        dnsServer:
+          - "198.51.100.53:53"
+          - "198.51.100.54:53"
+    - id: beB
+      type: miaospeed
+      address: "beb.example.invalid:443"
+      path: "/ws"
+      tls: true
+      skipCertVerify: false
+      mtls: false
+      reverse: false
+      invoker: "100001"
+      token: "synthetic-only-beb-token"
+      option:
+        apiVersion: 2
+        downloadDuration: 5
+        downloadThreading: 2
+        speedFiles:
+          - "https://dl.example.invalid/pool-100m.bin"
+          - "https://dl.example.invalid/pool-50m.bin"
+        pingAddress: "https://ping.example.invalid/generate_204"
+        pingAverageOver: 3
+        taskRetry: 1
+        taskTimeout: 8000
+        dnsServer:
+          - "203.0.113.53:53"
+          - "203.0.113.54:53"
+          - "203.0.113.55:53"
+    - id: beHidden
+      type: miaospeed
+      address: "behidden.example.invalid:443"
+      path: "/ws"
+      tls: true
+      skipCertVerify: false
+      mtls: false
+      reverse: false
+      hidden: true
+      invoker: "100001"
+      token: "synthetic-only-behidden-token"
+      option:
+        apiVersion: 2
+        downloadDuration: 5
+        downloadThreading: 1
+        pingAddress: "https://ping.example.invalid/generate_204"
+        pingAverageOver: 3
+        taskRetry: 1
+        taskTimeout: 8000

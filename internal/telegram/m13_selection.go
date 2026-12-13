@@ -1196,7 +1196,7 @@ func (ps *panelSession) renderM13ConfirmLocked(
 		plannedWork = *pv.Quota.WorkUnits
 	}
 	fmt.Fprintf(&b, "预计：%d 节点单元 / %d 工作单元\n", plannedNodes, plannedWork)
-	b.WriteString("（M13 阶段将以脱敏文字回传结果；基础结果图属 M14）")
+	b.WriteString("（确认后将在本人私聊回传基础结果图 PNG；若未配置本地有效中文字体或渲染受限将自动降级为脱敏文字）")
 
 	var rows [][]InlineKeyboardButton
 	if totalPages > 1 {

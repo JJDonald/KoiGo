@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"strconv"
 	"strings"
 	"sync"
@@ -263,7 +262,7 @@ func formatTaskTerminalSummary(
 	if !isDM {
 		b.WriteString("说明：群聊仅展示脱敏汇总，不含节点明细；请私聊发送 /status 查看本人详细结果。\n")
 	} else {
-		b.WriteString("说明：当前为 M13 脱敏文字回传（不含完整 IP、原始链接或规则名；基础结果图属 M14）。")
+		b.WriteString("说明：私聊结果已脱敏处理（不含完整 IP、原始链接或规则名；支持基础结果图 PNG 及安全文字降级）。")
 	}
 	return truncateRunes(strings.TrimSpace(b.String()), MaxMessageTextRunes)
 }
@@ -1063,6 +1062,7 @@ func (s *Service) finalizeAndDeliverTask(ps *panelSession, ownerID, taskID strin
 		costSum,
 		unitPlans,
 		sortMode,
+		true, // sortProven for active session
 		snapshotRef,
 		indexMap,
 		isReplay,
@@ -1112,6 +1112,7 @@ func (s *Service) deliverTaskTextResults(
 	costSum *store.TaskCostSummary,
 	unitPlans []command.UnitPlanSummary,
 	sortMode command.SortMode,
+	sortProven bool,
 	snapshotRef string,
 	indexMap []command.NodeIndexMapping,
 	isReplay bool,
@@ -1227,62 +1228,34 @@ func (s *Service) deliverTaskTextResults(
 		planByBackend[up.BackendAlias] = up
 	}
 
-	rowsPerPage := s.cfg.Policy.RenderLimits.RowsPerPage
-	if rowsPerPage <= 0 {
-		rowsPerPage = 32
-	}
 	maxPages := s.cfg.Policy.RenderLimits.MaxPagesPerTask
 	if maxPages <= 0 {
 		maxPages = 8
 	}
 
-	// 3. Deliver per-backend text results strictly in confirmed Ordinal order.
-	pagesSentThisTask := 0
-	for _, u := range snap.Units {
-		up, hasPlan := planByBackend[u.BackendID]
-		pages := formatBackendResultPages(snap, u, costSum, up, hasPlan, sortMode, provenOriginalByInput, rowsPerPage)
-		for pIdx, pageText := range pages {
-			pageNum := pIdx + 1
-			if pagesSentThisTask >= maxPages {
-				break
-			}
-			if s.testBeforeResultPage != nil {
-				s.testBeforeResultPage(snap.ID, u.BackendID, pageNum)
-			}
-			// Live zero-time M07 recheck BEFORE EVERY SINGLE PAGE (§3.4, A21 "第二页前撤权")!
-			if !s.recheckResultReadAuth(ctx, scope, actor, ownerID) {
-				suppressRemaining(u.BackendID, pageNum)
-				return
-			}
-
-			claimedPage, _, pErr := s.store.TryClaimTelegramResultDelivery(ctx, store.TelegramResultDelivery{
-				BotKeyHash:     s.botKeyHash,
-				TaskID:         snap.ID,
-				DestHash:       destHash,
-				BackendID:      u.BackendID,
-				PageIndex:      pageNum,
-				RenderVersion:  m13TextRenderVersion,
-				OwnerID:        ownerID,
-				DeliveryStatus: store.TelegramDeliveryPending,
-				LastSeq:        snap.Seq,
-				UpdatedAt:      s.now(),
-			}, false)
-			if pErr != nil {
-				s.logf("claim backend result delivery failed: %s", s.redactErr(pErr))
-				return
-			}
-			if !claimedPage {
-				continue // Already sent/unknown/suppressed -> NEVER duplicate!
-			}
-
-			status := s.sendOrEditDeliveryWithRetry(ctx, scope, nil, 0, actor, ownerID, snap.ID, destHash, u.BackendID, pageNum, snap.Seq, pageText, nil)
-			if status == store.TelegramDeliverySuppressed {
-				return // Revoked/expired during 429 retry wait -> abort remaining pages immediately!
-			}
-			if status == store.TelegramDeliverySent {
-				pagesSentThisTask++
-			}
+	// 3. Deliver per-backend results strictly in confirmed Ordinal order using ONE shared
+	// read-only UnitResultView across PNG rendering and safe text fallback (§4.1, §4.2, A22-A23).
+	remainingAutoPages := maxPages
+	var overflowUnits []*resultPagerUnit
+	for uIdx, u := range snap.Units {
+		var upPtr *command.UnitPlanSummary
+		if up, hasPlan := planByBackend[u.BackendID]; hasPlan {
+			cp := up
+			upPtr = &cp
 		}
+		view := s.buildUnitResultView(snap, u, costSum, upPtr, sortMode, sortProven, provenOriginalByInput)
+		suppressed, destBroken, overflow := s.deliverUnitResultDM(
+			ctx, ownerID, actor, scope, destHash, snap, u, uIdx+1, view, suppressRemaining, &remainingAutoPages,
+		)
+		if suppressed || destBroken {
+			return
+		}
+		if overflow != nil {
+			overflowUnits = append(overflowUnits, overflow)
+		}
+	}
+	if len(overflowUnits) > 0 {
+		s.sendResultOverflowPager(ctx, ownerID, actor, scope, snap, maxPages, overflowUnits)
 	}
 }
 
@@ -1489,309 +1462,6 @@ func (s *Service) sendOrEditDeliveryWithRetry(
 	return store.TelegramDeliveryFailed
 }
 
-// formatBackendResultPages builds deterministic, sanitized text result pages for ONE backend unit
-// strictly from persisted SQLite snapshots using command.SortViewIndices (§4.1).
-func formatBackendResultPages(
-	snap *store.TaskSnapshot,
-	u store.UnitSnapshot,
-	costSum *store.TaskCostSummary,
-	up command.UnitPlanSummary,
-	hasPlan bool,
-	sortMode command.SortMode,
-	provenOriginalByInput map[int]int,
-	rowsPerPage int,
-) []string {
-	if rowsPerPage <= 0 {
-		rowsPerPage = 32
-	}
-	effectiveSort := sortMode
-	if effectiveSort == "" {
-		effectiveSort = command.SortOrigin
-	}
-
-	// Build SortSlotView aligned strictly by SlotSnapshot.InputIndex!
-	views := make([]command.SortSlotView, len(u.Slots))
-	for i, sl := range u.Slots {
-		v := command.SortSlotView{InputIndex: sl.InputIndex}
-		if sl.Status == "completed" {
-			if rtt, ok := extractMetricFloat(sl.Metrics, string(miaospeed.MatrixRTTPing)); ok && rtt > 0 {
-				v.RTTMs = &rtt
-			}
-			if httpMs, ok := extractMetricFloat(sl.Metrics, string(miaospeed.MatrixHTTPPing)); ok && httpMs > 0 {
-				v.HTTPMs = &httpMs
-			}
-			if avg, ok := extractMetricFloat(sl.Metrics, string(miaospeed.MatrixAverageSpeed)); ok && avg > 0 {
-				v.AvgSpeedBps = &avg
-			}
-			if mx, ok := extractMetricFloat(sl.Metrics, string(miaospeed.MatrixMaxSpeed)); ok && mx > 0 {
-				v.MaxSpeedBps = &mx
-			}
-		}
-		views[i] = v
-	}
-	sortedOrder := command.SortViewIndices(views, effectiveSort)
-
-	isSpeed := snap.Mode == "speed"
-	indexLabel := "输入序"
-	if len(provenOriginalByInput) > 0 {
-		indexLabel = "原序号"
-	}
-
-	hasUDP := false
-	if hasPlan {
-		for _, m := range up.Matrices {
-			if m == string(miaospeed.MatrixUDPType) {
-				hasUDP = true
-				break
-			}
-		}
-	}
-
-	var unitCostLine string
-	if costSum != nil {
-		for _, qu := range costSum.Units {
-			if qu.UnitID == u.ID {
-				unitCostLine = fmt.Sprintf("本后端账目：计划 %d 节点 / %d 工作 · 状态 %s", qu.NodeCost, qu.WorkCost, qu.QuotaState)
-				break
-			}
-		}
-	}
-
-	// Format all data rows first, then paginate cleanly by BOTH rowsPerPage and m13MaxTextPageRunes.
-	formattedRows := make([]string, 0, len(sortedOrder))
-	for _, slotPos := range sortedOrder {
-		sl := u.Slots[slotPos]
-		num := sl.InputIndex + 1
-		if provenOrig, ok := provenOriginalByInput[sl.InputIndex]; ok {
-			num = provenOrig + 1
-		}
-		alias := sl.Name
-		if alias == "" {
-			alias = fmt.Sprintf("node#%d", sl.InputIndex)
-		}
-		formattedRows = append(formattedRows, formatSlotResultRow(num, alias, sl, isSpeed))
-	}
-
-	buildHeader := func(pageNum, totalPages int) string {
-		var h strings.Builder
-		modeStr := "延迟测试"
-		if isSpeed {
-			modeStr = "下载测速"
-		}
-		fmt.Fprintf(&h, "【KoiGo · %s · %s · %s】\n", u.BackendID, modeStr, formatTaskStatusCN(u.Status))
-		total := u.Stats.TotalNodes
-		if total == 0 {
-			total = len(u.Slots)
-		}
-		fmt.Fprintf(&h, "任务：%s · 有效 %d/%d · 排序：%s · 序号口径：%s",
-			snap.ID, u.Stats.UsableSlots, total, formatSortModeCN(string(effectiveSort)), indexLabel)
-		if totalPages > 1 {
-			fmt.Fprintf(&h, " · 第 %d/%d 页", pageNum, totalPages)
-		}
-		h.WriteByte('\n')
-		if isSpeed && hasPlan && up.DurationS > 0 && up.Threads > 0 {
-			fmt.Fprintf(&h, "执行参数：%d 秒 × %d 线程 · 单位：延迟 ms / 速度 MB/s（十进制 1e6 B/s）\n", up.DurationS, up.Threads)
-		} else if isSpeed {
-			h.WriteString("单位：延迟 ms / 速度 MB/s（十进制 1e6 B/s）\n")
-		} else {
-			h.WriteString("单位：RTT / HTTP 均为 ms（不下载，工作量 0）\n")
-		}
-		if u.ReasonCode != "" && u.Status != store.TaskSucceeded {
-			fmt.Fprintf(&h, "后端终态说明：%s\n", formatSafeReasonCodeCN(u.ReasonCode))
-		}
-		return h.String()
-	}
-
-	buildFooter := func() string {
-		var f strings.Builder
-		if unitCostLine != "" {
-			f.WriteString(unitCostLine + "\n")
-		}
-		if hasUDP {
-			f.WriteString("注：UDP 仅下发，暂不展示。\n")
-		}
-		return strings.TrimSpace(f.String())
-	}
-
-	footer := buildFooter()
-	if len(formattedRows) == 0 {
-		hdr := buildHeader(1, 1)
-		body := hdr + "（本后端无可展示节点记录）"
-		if footer != "" {
-			body += "\n" + footer
-		}
-		return []string{truncateRunes(body, MaxMessageTextRunes)}
-	}
-
-	// Chunk formattedRows respecting both rowsPerPage and rune budget.
-	var chunks [][]string
-	var cur []string
-	curRunes := 0
-	const rowBudget = 2800
-	for _, row := range formattedRows {
-		rowLen := len([]rune(row)) + 1
-		if len(cur) > 0 && (len(cur) >= rowsPerPage || curRunes+rowLen > rowBudget) {
-			chunks = append(chunks, cur)
-			cur = nil
-			curRunes = 0
-		}
-		cur = append(cur, row)
-		curRunes += rowLen
-	}
-	if len(cur) > 0 {
-		chunks = append(chunks, cur)
-	}
-
-	totalPages := len(chunks)
-	pages := make([]string, 0, totalPages)
-	for i, ch := range chunks {
-		var b strings.Builder
-		b.WriteString(buildHeader(i+1, totalPages))
-		for _, row := range ch {
-			b.WriteString(row)
-			b.WriteByte('\n')
-		}
-		if footer != "" {
-			b.WriteString(footer)
-		}
-		pages = append(pages, truncateRunes(strings.TrimSpace(b.String()), MaxMessageTextRunes))
-	}
-	return pages
-}
-
-func formatSlotResultRow(num int, alias string, sl store.SlotSnapshot, isSpeed bool) string {
-	rttStr := formatLatencyMetric(sl.Metrics, string(miaospeed.MatrixRTTPing), sl.Status)
-	httpStr := formatLatencyMetric(sl.Metrics, string(miaospeed.MatrixHTTPPing), sl.Status)
-	statusStr := formatSlotStatusCN(sl)
-
-	if isSpeed {
-		avgStr := formatSpeedMetricMBps(sl.Metrics, string(miaospeed.MatrixAverageSpeed), sl.Status)
-		maxStr := formatSpeedMetricMBps(sl.Metrics, string(miaospeed.MatrixMaxSpeed), sl.Status)
-		return fmt.Sprintf("#%d %s | RTT %s | HTTP %s | 均速 %s | 峰值 %s | %s",
-			num, alias, rttStr, httpStr, avgStr, maxStr, statusStr)
-	}
-	return fmt.Sprintf("#%d %s | RTT %s | HTTP %s | %s",
-		num, alias, rttStr, httpStr, statusStr)
-}
-
-func formatSlotStatusCN(sl store.SlotSnapshot) string {
-	switch sl.Status {
-	case "completed":
-		if sl.Usable {
-			return "可用"
-		}
-		return "不可用"
-	case "node_failed":
-		if sl.ReasonCode != "" {
-			return "失败(" + formatSafeReasonCodeCN(sl.ReasonCode) + ")"
-		}
-		return "失败"
-	case "conflict":
-		return "冲突"
-	case "missing":
-		return "缺失"
-	default:
-		return sl.Status
-	}
-}
-
-func extractMetricFloat(metrics []store.PublicMetric, metricType string) (float64, bool) {
-	for _, m := range metrics {
-		if m.Type != metricType {
-			continue
-		}
-		if m.Value == nil {
-			return 0, false
-		}
-		switch v := m.Value.(type) {
-		case float64:
-			if math.IsNaN(v) || math.IsInf(v, 0) {
-				return 0, false
-			}
-			return v, true
-		case int64:
-			return float64(v), true
-		case int:
-			return float64(v), true
-		case json.Number:
-			if f, err := v.Float64(); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
-				return f, true
-			}
-		}
-	}
-	return 0, false
-}
-
-func findMetric(metrics []store.PublicMetric, metricType string) (store.PublicMetric, bool) {
-	for _, m := range metrics {
-		if m.Type == metricType {
-			return m, true
-		}
-	}
-	return store.PublicMetric{}, false
-}
-
-func formatLatencyMetric(metrics []store.PublicMetric, metricType, slotStatus string) string {
-	if slotStatus == "missing" {
-		return "缺失"
-	}
-	if slotStatus == "conflict" {
-		return "冲突"
-	}
-	m, ok := findMetric(metrics, metricType)
-	if !ok {
-		if slotStatus == "node_failed" {
-			return "失败"
-		}
-		return "无数据"
-	}
-	if m.Value == nil || m.Quality == "no_data" || m.Quality == "missing" {
-		return "无数据"
-	}
-	if m.Quality == "failed" {
-		return "失败"
-	}
-	v, okNum := extractMetricFloat([]store.PublicMetric{m}, metricType)
-	if !okNum {
-		return "无数据"
-	}
-	if v <= 0 {
-		return "0ms(无效)"
-	}
-	return fmt.Sprintf("%.0fms", v)
-}
-
-func formatSpeedMetricMBps(metrics []store.PublicMetric, metricType, slotStatus string) string {
-	if slotStatus == "missing" {
-		return "缺失"
-	}
-	if slotStatus == "conflict" {
-		return "冲突"
-	}
-	m, ok := findMetric(metrics, metricType)
-	if !ok {
-		if slotStatus == "node_failed" {
-			return "失败"
-		}
-		return "无数据"
-	}
-	if m.Value == nil || m.Quality == "no_data" || m.Quality == "missing" {
-		return "无数据"
-	}
-	if m.Quality == "failed" {
-		return "失败"
-	}
-	bps, okNum := extractMetricFloat([]store.PublicMetric{m}, metricType)
-	if !okNum {
-		return "无数据"
-	}
-	if bps <= 0 {
-		return "0.00 MB/s(无效)"
-	}
-	// Decimal MB/s per §4.1: 12,500,000 B/s = 12.50 MB/s!
-	return fmt.Sprintf("%.2f MB/s", bps/1_000_000.0)
-}
-
 // Panel task action handlers ([刷新], [取消测速], [重新查看文字结果]).
 
 func (s *Service) handleM13TaskRefreshAction(
@@ -1970,7 +1640,7 @@ func (s *Service) handleM13TaskViewResultAction(
 	destHash := s.computeResultDestHash(scope, 0, "explicit-view-"+viewID)
 	s.deliverTaskTextResults(
 		s.outboundCtx, ownerID, actor.Identity, scope, 0, destHash,
-		nil, snap, costSum, unitPlans, sortMode, snapshotRef, indexMap, false, "", true,
+		nil, snap, costSum, unitPlans, sortMode, true, snapshotRef, indexMap, false, "", true,
 	)
 	return store.TelegramUpdateOutcomeCompleted, true
 }
@@ -2611,10 +2281,10 @@ func (s *Service) handleStatusPanelCallback(
 		costSum, _ := s.store.GetTaskCostSummary(s.outboundCtx, sp.ownerID, act.TaskID)
 		viewID, _ := generateRandomToken(6)
 		destHash := s.computeResultDestHash(actor.Scope, 0, "status-view-"+viewID)
-		// Historical /status view has no in-memory indexMap/sort proof -> uses safe SortOrigin + "输入序" (§4.1)!
+		// Historical /status view has no in-memory indexMap/sort proof -> uses safe SortOrigin + "输入序号" (§4.1)!
 		s.deliverTaskTextResults(
 			s.outboundCtx, sp.ownerID, actor.Identity, actor.Scope, 0, destHash,
-			nil, snap, costSum, nil, command.SortOrigin, "", nil, false, "", true,
+			nil, snap, costSum, nil, command.SortOrigin, false, "", nil, false, "", true,
 		)
 		return store.TelegramUpdateOutcomeCompleted, true
 	}

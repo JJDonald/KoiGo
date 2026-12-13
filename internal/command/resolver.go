@@ -1604,11 +1604,9 @@ func (r *Resolver) Resolve(ctx context.Context, in ResolveInput) *ResolvedPlan {
 			Effective:  "image",
 			Source:     outSrc,
 			Applicable: true,
-			Diagnostic: "output_image_render_deferred",
 		}
-		plan.preview.Capabilities.Renderable = false
-		addReason(&plan.preview.Capabilities.RenderReasons, "output_image_render_deferred")
-		addDiag("output_image_render_deferred", "info", "runtime", "已保留 image 输出偏好；结果绘图渲染属后续阶段，当前不承诺实际出图")
+		plan.preview.Capabilities.Renderable = len(plan.preview.Capabilities.RenderReasons) == 0
+		addDiag("output_image_basic", "info", "runtime", "已启用基础延迟/下载结果 PNG 出图；若缺少本地有效中文字体或渲染受限将自动降级为安全文字")
 	default:
 		unsupportedExec = true
 		plan.preview.Parameters.Output = StringParamView{

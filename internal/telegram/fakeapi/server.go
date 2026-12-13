@@ -7,9 +7,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image/png"
 	"io"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -26,6 +28,7 @@ type ServerOptions struct {
 	AutoDetectNotModified bool
 	StrictOffsetMode      bool
 	AllowGetFile          bool // defaults to false so M12 tests keep getFile strictly forbidden
+	AllowMedia            bool // defaults to false so M12/M13 tests keep sendPhoto/sendDocument strictly forbidden
 }
 
 // RegisteredFile defines one synthetic file served via /bot<token>/getFile and /file/bot<token>/<path>.
@@ -202,6 +205,28 @@ type RecordedAnswerCallback struct {
 	Params    telegram.AnswerCallbackQueryParams
 }
 
+// RecordedMediaUpload captures one audited M14 sendPhoto or sendDocument multipart upload.
+type RecordedMediaUpload struct {
+	Timestamp       time.Time
+	Method          string // "sendPhoto" | "sendDocument"
+	HTTPStatus      int
+	MessageID       int64
+	ChatID          int64
+	MessageThreadID int64
+	Caption         string
+	ParseMode       string
+	ProtectContent  bool
+	FieldName       string
+	Filename        string
+	ContentType     string
+	ByteSize        int
+	ValidPNG        bool
+	Width           int
+	Height          int
+	PNG             []byte
+	ReplyMarkup     *telegram.InlineKeyboardMarkup
+}
+
 // AuditSnapshot is a race-free copy of the server's call counters and recorded payloads.
 type AuditSnapshot struct {
 	GetMeCalls           int
@@ -212,6 +237,8 @@ type AuditSnapshot struct {
 	AnswerCallbackCalls  int
 	GetFileCalls         int
 	FileDownloadCalls    int
+	SendPhotoCalls       int
+	SendDocumentCalls    int
 	ForbiddenCalls       int
 	UnauthorizedCalls    int
 	NegativeOffsetCalls  int
@@ -227,6 +254,7 @@ type AuditSnapshot struct {
 	SentMessages             []RecordedSendMessage
 	EditedMessages           []RecordedEditMessage
 	AnsweredCallbacks        []RecordedAnswerCallback
+	UploadedMedia            []RecordedMediaUpload
 	Calls                    []CallRecord
 }
 
@@ -266,6 +294,7 @@ type Server struct {
 	autoDetectNotModified bool
 	strictOffsetMode      bool
 	allowGetFile          bool
+	allowMedia            bool
 
 	getMeFaults        []Fault
 	getWebhookFaults   []Fault
@@ -278,6 +307,8 @@ type Server struct {
 	answerFaults       []Fault
 	getFileFaults      []Fault
 	fileDownloadFaults []Fault
+	sendPhotoFaults    []Fault
+	sendDocumentFaults []Fault
 
 	filesByID   map[string]RegisteredFile
 	filesByPath map[string]RegisteredFile
@@ -314,6 +345,7 @@ func NewServer(opts ServerOptions) (*Server, error) {
 		autoDetectNotModified: opts.AutoDetectNotModified,
 		strictOffsetMode:      opts.StrictOffsetMode,
 		allowGetFile:          opts.AllowGetFile,
+		allowMedia:            opts.AllowMedia,
 		confirmedIDSet:        make(map[int64]bool),
 		droppedIDSet:          make(map[int64]bool),
 		filesByID:             make(map[string]RegisteredFile),
@@ -543,6 +575,27 @@ func (s *Server) EnqueueFileDownloadFault(f Fault) {
 	s.mu.Unlock()
 }
 
+// SetAllowMedia enables or disables M14 sendPhoto and sendDocument multipart uploads.
+func (s *Server) SetAllowMedia(allow bool) {
+	s.mu.Lock()
+	s.allowMedia = allow
+	s.mu.Unlock()
+}
+
+// EnqueueSendPhotoFault queues a one-shot fault for the next sendPhoto call.
+func (s *Server) EnqueueSendPhotoFault(f Fault) {
+	s.mu.Lock()
+	s.sendPhotoFaults = append(s.sendPhotoFaults, cloneFault(f))
+	s.mu.Unlock()
+}
+
+// EnqueueSendDocumentFault queues a one-shot fault for the next sendDocument call.
+func (s *Server) EnqueueSendDocumentFault(f Fault) {
+	s.mu.Lock()
+	s.sendDocumentFaults = append(s.sendDocumentFaults, cloneFault(f))
+	s.mu.Unlock()
+}
+
 // Audit returns a thread-safe deep copy of all counters and recorded payloads.
 func (s *Server) Audit() AuditSnapshot {
 	s.mu.Lock()
@@ -625,6 +678,17 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.mu.Unlock()
 		writeEnvelope(w, http.StatusUnauthorized, false, nil, http.StatusUnauthorized, "Unauthorized", nil)
 		return
+	}
+
+	// Handle M14 multipart media uploads before the 4 MiB JSON body cap so large PNGs up to 20 MiB parse cleanly.
+	if method == "sendPhoto" || method == "sendDocument" {
+		s.mu.Lock()
+		allow := s.allowMedia
+		s.mu.Unlock()
+		if allow {
+			s.handleMediaUpload(w, r, now, method)
+			return
+		}
 	}
 
 	rawBody, _ := io.ReadAll(io.LimitReader(r.Body, 4<<20))
@@ -1223,6 +1287,8 @@ func (s *Server) snapshotLocked() AuditSnapshot {
 		AnswerCallbackCalls:  s.audit.AnswerCallbackCalls,
 		GetFileCalls:         s.audit.GetFileCalls,
 		FileDownloadCalls:    s.audit.FileDownloadCalls,
+		SendPhotoCalls:       s.audit.SendPhotoCalls,
+		SendDocumentCalls:    s.audit.SendDocumentCalls,
 		ForbiddenCalls:       s.audit.ForbiddenCalls,
 		UnauthorizedCalls:    s.audit.UnauthorizedCalls,
 		NegativeOffsetCalls:  s.audit.NegativeOffsetCalls,
@@ -1273,6 +1339,15 @@ func (s *Server) snapshotLocked() AuditSnapshot {
 	}
 	if len(s.audit.AnsweredCallbacks) > 0 {
 		snap.AnsweredCallbacks = append([]RecordedAnswerCallback(nil), s.audit.AnsweredCallbacks...)
+	}
+	if len(s.audit.UploadedMedia) > 0 {
+		snap.UploadedMedia = make([]RecordedMediaUpload, len(s.audit.UploadedMedia))
+		for i, u := range s.audit.UploadedMedia {
+			cp := u
+			cp.PNG = cloneBytes(u.PNG)
+			cp.ReplyMarkup = cloneMarkup(u.ReplyMarkup)
+			snap.UploadedMedia[i] = cp
+		}
 	}
 	if len(s.audit.Calls) > 0 {
 		snap.Calls = make([]CallRecord, len(s.audit.Calls))
@@ -1510,4 +1585,200 @@ func (s *Server) handleFileDownload(w http.ResponseWriter, r *http.Request, now 
 	}
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(reg.Content)
+}
+
+func (s *Server) handleMediaUpload(w http.ResponseWriter, r *http.Request, now time.Time, method string) {
+	expectedField := "photo"
+	if method == "sendDocument" {
+		expectedField = "document"
+	}
+	mr, err := r.MultipartReader()
+	if err != nil {
+		writeEnvelope(w, http.StatusBadRequest, false, nil, http.StatusBadRequest, "Bad Request: multipart/form-data required", nil)
+		return
+	}
+
+	const maxTotalMultipartBytes int64 = 24 << 20
+	var totalRead int64
+	var (
+		chatID         int64
+		threadID       int64
+		caption        string
+		parseMode      string
+		protectContent bool
+		fileField      string
+		filename       string
+		fileCT         string
+		fileBytes      []byte
+		markup         *telegram.InlineKeyboardMarkup
+	)
+
+	for {
+		part, pErr := mr.NextPart()
+		if pErr == io.EOF {
+			break
+		}
+		if pErr != nil {
+			writeEnvelope(w, http.StatusBadRequest, false, nil, http.StatusBadRequest, "Bad Request: malformed multipart stream", nil)
+			return
+		}
+		name := part.FormName()
+		rem := maxTotalMultipartBytes - totalRead
+		if rem <= 0 {
+			_ = part.Close()
+			writeEnvelope(w, http.StatusRequestEntityTooLarge, false, nil, http.StatusRequestEntityTooLarge, "Request Entity Too Large", nil)
+			return
+		}
+		data, rErr := io.ReadAll(io.LimitReader(part, rem+1))
+		_ = part.Close()
+		if rErr != nil {
+			writeEnvelope(w, http.StatusBadRequest, false, nil, http.StatusBadRequest, "Bad Request: failed reading multipart part", nil)
+			return
+		}
+		totalRead += int64(len(data))
+		if totalRead > maxTotalMultipartBytes {
+			writeEnvelope(w, http.StatusRequestEntityTooLarge, false, nil, http.StatusRequestEntityTooLarge, "Request Entity Too Large", nil)
+			return
+		}
+
+		switch name {
+		case "chat_id":
+			v, parseErr := strconv.ParseInt(strings.TrimSpace(string(data)), 10, 64)
+			if parseErr != nil {
+				writeEnvelope(w, http.StatusBadRequest, false, nil, http.StatusBadRequest, "Bad Request: invalid chat_id", nil)
+				return
+			}
+			chatID = v
+		case "message_thread_id":
+			v, parseErr := strconv.ParseInt(strings.TrimSpace(string(data)), 10, 64)
+			if parseErr != nil {
+				writeEnvelope(w, http.StatusBadRequest, false, nil, http.StatusBadRequest, "Bad Request: invalid message_thread_id", nil)
+				return
+			}
+			threadID = v
+		case "caption":
+			caption = string(data)
+		case "parse_mode":
+			parseMode = string(data)
+		case "protect_content":
+			protectContent = strings.EqualFold(strings.TrimSpace(string(data)), "true")
+		case "reply_markup":
+			if len(bytes.TrimSpace(data)) > 0 {
+				var rm telegram.InlineKeyboardMarkup
+				if jErr := telegram.DecodeJSONLossless(data, &rm); jErr != nil {
+					writeEnvelope(w, http.StatusBadRequest, false, nil, http.StatusBadRequest, "Bad Request: invalid reply_markup JSON", nil)
+					return
+				}
+				markup = &rm
+			}
+		case expectedField:
+			fileField = name
+			filename = part.FileName()
+			fileCT = part.Header.Get("Content-Type")
+			fileBytes = data
+		}
+	}
+
+	if chatID == 0 || fileField != expectedField || len(fileBytes) == 0 {
+		writeEnvelope(w, http.StatusBadRequest, false, nil, http.StatusBadRequest, "Bad Request: missing chat_id or media payload", nil)
+		return
+	}
+
+	var validPNG bool
+	var imgW, imgH int
+	if cfg, dErr := png.DecodeConfig(bytes.NewReader(fileBytes)); dErr == nil && cfg.Width > 0 && cfg.Height > 0 {
+		validPNG = true
+		imgW = cfg.Width
+		imgH = cfg.Height
+	}
+
+	s.mu.Lock()
+	if method == "sendPhoto" {
+		s.audit.SendPhotoCalls++
+	} else {
+		s.audit.SendDocumentCalls++
+	}
+	recordCallbackDataMax(&s.audit.MaxCallbackDataBytes, markup)
+
+	var fault *Fault
+	if method == "sendPhoto" && len(s.sendPhotoFaults) > 0 {
+		f := s.sendPhotoFaults[0]
+		s.sendPhotoFaults = s.sendPhotoFaults[1:]
+		fault = &f
+	} else if method == "sendDocument" && len(s.sendDocumentFaults) > 0 {
+		f := s.sendDocumentFaults[0]
+		s.sendDocumentFaults = s.sendDocumentFaults[1:]
+		fault = &f
+	}
+
+	s.nextMessageID++
+	msgID := s.nextMessageID
+	meCopy := s.me
+	msg := telegram.Message{
+		MessageID:       msgID,
+		MessageThreadID: threadID,
+		From:            &meCopy,
+		Date:            now.Unix(),
+		Chat:            telegram.Chat{ID: chatID},
+		IsTopicMessage:  threadID > 0,
+		Text:            caption,
+		ReplyMarkup:     cloneMarkup(markup),
+		ProtectContent:  protectContent,
+	}
+
+	status := http.StatusOK
+	if fault != nil {
+		status = faultStatus(*fault)
+	} else {
+		s.messages[messageKey{chatID: chatID, messageID: msgID}] = storedMessage{
+			msg:        msg,
+			markupJSON: marshalMarkupStable(markup),
+		}
+	}
+
+	rec := RecordedMediaUpload{
+		Timestamp:       now,
+		Method:          method,
+		HTTPStatus:      status,
+		MessageID:       msgID,
+		ChatID:          chatID,
+		MessageThreadID: threadID,
+		Caption:         caption,
+		ParseMode:       parseMode,
+		ProtectContent:  protectContent,
+		FieldName:       fileField,
+		Filename:        filename,
+		ContentType:     fileCT,
+		ByteSize:        len(fileBytes),
+		ValidPNG:        validPNG,
+		Width:           imgW,
+		Height:          imgH,
+		PNG:             cloneBytes(fileBytes),
+		ReplyMarkup:     cloneMarkup(markup),
+	}
+	s.audit.UploadedMedia = append(s.audit.UploadedMedia, rec)
+	summaryJSON, _ := json.Marshal(map[string]any{
+		"chat_id":           chatID,
+		"message_thread_id": threadID,
+		"filename":          filename,
+		"byte_size":         len(fileBytes),
+		"valid_png":         validPNG,
+		"width":             imgW,
+		"height":            imgH,
+		"protect_content":   protectContent,
+	})
+	s.audit.Calls = append(s.audit.Calls, CallRecord{
+		Timestamp:  now,
+		Method:     method,
+		HTTPStatus: status,
+		Payload:    summaryJSON,
+	})
+	s.broadcastAuditLocked()
+	s.mu.Unlock()
+
+	if fault != nil {
+		writeFault(w, *fault)
+		return
+	}
+	writeEnvelope(w, http.StatusOK, true, msg, 0, "", nil)
 }

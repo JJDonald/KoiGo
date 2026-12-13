@@ -18,6 +18,7 @@ import (
 	"github.com/JJDonald/KoiGo/internal/importer"
 	"github.com/JJDonald/KoiGo/internal/miaospeed"
 	"github.com/JJDonald/KoiGo/internal/migrate"
+	"github.com/JJDonald/KoiGo/internal/render"
 	"github.com/JJDonald/KoiGo/internal/scheduler"
 	"github.com/JJDonald/KoiGo/internal/store"
 )
@@ -83,86 +84,99 @@ type ServiceOptions struct {
 	SubStoreAliases     []string // optional enabled Sub-Store resource aliases configured on serve
 	RuntimeDiagnostics  []RuntimeDiagnostic
 	ProgressMinInterval time.Duration // optional override for tests (defaults to Config.ProgressMinInterval or 3s)
+
+	// Optional M14 rendering dependency overrides (when nil, initialized strictly from Config.ResourcesRoot & RenderLimits).
+	Renderer              *render.Renderer
+	RenderOptionsOverride *render.RenderOptions
 }
 
 // ServiceStats holds thread-safe, strictly sanitized operational counters.
 type ServiceStats struct {
-	UpdatesReceived   int64
-	UpdatesProcessed  int64
-	UpdatesDeduped    int64
-	UpdatesIgnored    int64
-	CallbacksAnswered int64
-	CallbacksDeduped  int64
-	CallbacksRejected int64
-	SessionsCreated   int64
-	SessionsConfirmed int64
-	SessionsCancelled int64
-	SessionsExpired   int64
-	MessagesSent      int64
-	MessagesEdited    int64
-	PreparesStarted   int64
-	PreparesSucceeded int64
-	PreparesBlocked   int64
-	TasksAdmitted     int64
-	TasksReplayed     int64
-	TasksCancelled    int64
-	ResultsDelivered  int64
-	ResultsSuppressed int64
-	GetFileCalls      int64
-	FileDownloads     int64
+	UpdatesReceived    int64
+	UpdatesProcessed   int64
+	UpdatesDeduped     int64
+	UpdatesIgnored     int64
+	CallbacksAnswered  int64
+	CallbacksDeduped   int64
+	CallbacksRejected  int64
+	SessionsCreated    int64
+	SessionsConfirmed  int64
+	SessionsCancelled  int64
+	SessionsExpired    int64
+	MessagesSent       int64
+	MessagesEdited     int64
+	PreparesStarted    int64
+	PreparesSucceeded  int64
+	PreparesBlocked    int64
+	TasksAdmitted      int64
+	TasksReplayed      int64
+	TasksCancelled     int64
+	ResultsDelivered   int64
+	ResultsSuppressed  int64
+	GetFileCalls       int64
+	FileDownloads      int64
+	MediaPhotosSent    int64
+	MediaDocumentsSent int64
+	RenderFallbacks    int64
 }
 
 type atomicStats struct {
-	updatesReceived   atomic.Int64
-	updatesProcessed  atomic.Int64
-	updatesDeduped    atomic.Int64
-	updatesIgnored    atomic.Int64
-	callbacksAnswered atomic.Int64
-	callbacksDeduped  atomic.Int64
-	callbacksRejected atomic.Int64
-	sessionsCreated   atomic.Int64
-	sessionsConfirmed atomic.Int64
-	sessionsCancelled atomic.Int64
-	sessionsExpired   atomic.Int64
-	messagesSent      atomic.Int64
-	messagesEdited    atomic.Int64
-	preparesStarted   atomic.Int64
-	preparesSucceeded atomic.Int64
-	preparesBlocked   atomic.Int64
-	tasksAdmitted     atomic.Int64
-	tasksReplayed     atomic.Int64
-	tasksCancelled    atomic.Int64
-	resultsDelivered  atomic.Int64
-	resultsSuppressed atomic.Int64
-	getFileCalls      atomic.Int64
-	fileDownloads     atomic.Int64
+	updatesReceived    atomic.Int64
+	updatesProcessed   atomic.Int64
+	updatesDeduped     atomic.Int64
+	updatesIgnored     atomic.Int64
+	callbacksAnswered  atomic.Int64
+	callbacksDeduped   atomic.Int64
+	callbacksRejected  atomic.Int64
+	sessionsCreated    atomic.Int64
+	sessionsConfirmed  atomic.Int64
+	sessionsCancelled  atomic.Int64
+	sessionsExpired    atomic.Int64
+	messagesSent       atomic.Int64
+	messagesEdited     atomic.Int64
+	preparesStarted    atomic.Int64
+	preparesSucceeded  atomic.Int64
+	preparesBlocked    atomic.Int64
+	tasksAdmitted      atomic.Int64
+	tasksReplayed      atomic.Int64
+	tasksCancelled     atomic.Int64
+	resultsDelivered   atomic.Int64
+	resultsSuppressed  atomic.Int64
+	getFileCalls       atomic.Int64
+	fileDownloads      atomic.Int64
+	mediaPhotosSent    atomic.Int64
+	mediaDocumentsSent atomic.Int64
+	renderFallbacks    atomic.Int64
 }
 
 func (a *atomicStats) snapshot() ServiceStats {
 	return ServiceStats{
-		UpdatesReceived:   a.updatesReceived.Load(),
-		UpdatesProcessed:  a.updatesProcessed.Load(),
-		UpdatesDeduped:    a.updatesDeduped.Load(),
-		UpdatesIgnored:    a.updatesIgnored.Load(),
-		CallbacksAnswered: a.callbacksAnswered.Load(),
-		CallbacksDeduped:  a.callbacksDeduped.Load(),
-		CallbacksRejected: a.callbacksRejected.Load(),
-		SessionsCreated:   a.sessionsCreated.Load(),
-		SessionsConfirmed: a.sessionsConfirmed.Load(),
-		SessionsCancelled: a.sessionsCancelled.Load(),
-		SessionsExpired:   a.sessionsExpired.Load(),
-		MessagesSent:      a.messagesSent.Load(),
-		MessagesEdited:    a.messagesEdited.Load(),
-		PreparesStarted:   a.preparesStarted.Load(),
-		PreparesSucceeded: a.preparesSucceeded.Load(),
-		PreparesBlocked:   a.preparesBlocked.Load(),
-		TasksAdmitted:     a.tasksAdmitted.Load(),
-		TasksReplayed:     a.tasksReplayed.Load(),
-		TasksCancelled:    a.tasksCancelled.Load(),
-		ResultsDelivered:  a.resultsDelivered.Load(),
-		ResultsSuppressed: a.resultsSuppressed.Load(),
-		GetFileCalls:      a.getFileCalls.Load(),
-		FileDownloads:     a.fileDownloads.Load(),
+		UpdatesReceived:    a.updatesReceived.Load(),
+		UpdatesProcessed:   a.updatesProcessed.Load(),
+		UpdatesDeduped:     a.updatesDeduped.Load(),
+		UpdatesIgnored:     a.updatesIgnored.Load(),
+		CallbacksAnswered:  a.callbacksAnswered.Load(),
+		CallbacksDeduped:   a.callbacksDeduped.Load(),
+		CallbacksRejected:  a.callbacksRejected.Load(),
+		SessionsCreated:    a.sessionsCreated.Load(),
+		SessionsConfirmed:  a.sessionsConfirmed.Load(),
+		SessionsCancelled:  a.sessionsCancelled.Load(),
+		SessionsExpired:    a.sessionsExpired.Load(),
+		MessagesSent:       a.messagesSent.Load(),
+		MessagesEdited:     a.messagesEdited.Load(),
+		PreparesStarted:    a.preparesStarted.Load(),
+		PreparesSucceeded:  a.preparesSucceeded.Load(),
+		PreparesBlocked:    a.preparesBlocked.Load(),
+		TasksAdmitted:      a.tasksAdmitted.Load(),
+		TasksReplayed:      a.tasksReplayed.Load(),
+		TasksCancelled:     a.tasksCancelled.Load(),
+		ResultsDelivered:   a.resultsDelivered.Load(),
+		ResultsSuppressed:  a.resultsSuppressed.Load(),
+		GetFileCalls:       a.getFileCalls.Load(),
+		FileDownloads:      a.fileDownloads.Load(),
+		MediaPhotosSent:    a.mediaPhotosSent.Load(),
+		MediaDocumentsSent: a.mediaDocumentsSent.Load(),
+		RenderFallbacks:    a.renderFallbacks.Load(),
 	}
 }
 
@@ -170,14 +184,22 @@ func (a *atomicStats) snapshot() ServiceStats {
 // single-poller safe offset management, trusted identity routing, built-in
 // basic commands, M09 candidate preview routing, and strict button sessions.
 type Service struct {
-	cfg        config.ResolvedTelegramConfig
-	botID      int64
-	store      *store.Store
-	authorizer *access.TelegramAuthorizer
-	catalog    *migrate.StaticCatalog
-	resolver   *command.Resolver
-	client     BotAPI
-	fileClient FileBotAPI
+	cfg         config.ResolvedTelegramConfig
+	botID       int64
+	store       *store.Store
+	authorizer  *access.TelegramAuthorizer
+	catalog     *migrate.StaticCatalog
+	resolver    *command.Resolver
+	client      BotAPI
+	fileClient  FileBotAPI
+	mediaClient MediaBotAPI
+
+	// Optional M14 basic PNG rendering components.
+	renderer             *render.Renderer
+	renderFallbackReason string
+	renderSpeedUnit      render.SpeedUnit
+	renderLocation       *time.Location
+	renderOptsOverride   *render.RenderOptions
 
 	// Optional M13 execution runtime components.
 	previewOnly         bool
@@ -211,6 +233,7 @@ type Service struct {
 
 	sessions     *sessionManager
 	statusPanels *statusPanelManager
+	resultPagers *resultPagerManager
 	stats        atomicStats
 
 	lifecycleMu    sync.Mutex
@@ -246,6 +269,9 @@ type Service struct {
 	// testBeforeResultPage is an optional unexported hook (nil in production) invoked before
 	// each terminal result page delivery for deterministic mid-delivery revocation tests (A21).
 	testBeforeResultPage func(taskID, backendID string, pageIndex int)
+	// testAfterRenderPage is an optional unexported hook (nil in production) invoked immediately
+	// after PNG rendering completes and before live M07 auth recheck / media upload (A23).
+	testAfterRenderPage func(taskID, backendID string, pageIndex int)
 }
 
 // NewService constructs a validated M12 Telegram Bot Service without performing network I/O.
@@ -364,54 +390,88 @@ func NewService(opts ServiceOptions) (*Service, error) {
 	if fc, ok := client.(FileBotAPI); ok {
 		fileClient = fc
 	}
+	var mediaClient MediaBotAPI
+	if mc, ok := client.(MediaBotAPI); ok {
+		mediaClient = mc
+	}
 
-	return &Service{
-		cfg:                 cfg,
-		botID:               cfg.ExpectedBotID,
-		store:               opts.Store,
-		authorizer:          opts.Authorizer,
-		catalog:             opts.Catalog,
-		resolver:            opts.Resolver,
-		client:              client,
-		fileClient:          fileClient,
-		previewOnly:         opts.PreviewOnly,
-		admitter:            opts.Admitter,
-		scheduler:           opts.Scheduler,
-		broker:              opts.Broker,
-		health:              opts.Health,
-		sourceReader:        opts.SourceReader,
-		subconverterPolicy:  subCvtPolicy,
-		subStoreAliases:     append([]string(nil), opts.SubStoreAliases...),
-		runtimeDiagnostics:  append([]RuntimeDiagnostic(nil), opts.RuntimeDiagnostics...),
-		progressMinInterval: progressInterval,
-		botKeyHash:          ComputeBotKeyHash(cfg.HMACRoot, cfg.ExpectedBotID),
-		callbackSecret:      config.DeriveTelegramDomainSecret(cfg.HMACRoot, config.TelegramHMACDomainCallback),
-		sessionSecret:       config.DeriveTelegramDomainSecret(cfg.HMACRoot, config.TelegramHMACDomainSession),
-		idemSecret:          config.DeriveTelegramDomainSecret(cfg.HMACRoot, config.TelegramHMACDomainIdempotency),
-		clock:               opts.Clock,
-		pageSize:            pageSize,
-		previewItems:        previewItems,
-		compatInfo:          compat,
-		retryBaseDelay:      retryBase,
-		retryMaxDelay:       retryMax,
-		longIdleThreshold:   longIdleThreshold,
-		logger:              opts.Logger,
-		tokenRedactor:       tokenRedactor,
-		endpointRedactor:    endpointRedactor,
-		sessions:            newSessionManager(),
-		statusPanels:        newStatusPanelManager(),
-		outboundCtx:         outboundCtx,
-		outboundCancel:      outboundCancel,
-		retryCtx:            retryCtx,
-		retryCancel:         retryCancel,
-		prepareCtx:          prepareCtx,
-		prepareCancel:       prepareCancel,
-		subCtx:              subCtx,
-		subCancel:           subCancel,
-		errCh:               make(chan error, 1),
-		maxWorkers:          workerCount,
-		workerSem:           make(chan struct{}, workerCount),
-	}, nil
+	m14Renderer, renderFallbackReason := initM14Renderer(cfg, opts.Renderer)
+	speedUnit, okUnit := render.ParseSpeedUnit(cfg.Policy.RenderLimits.SpeedUnit)
+	if !okUnit {
+		speedUnit = render.SpeedUnitDecimalMBps
+	}
+	renderLoc := time.UTC
+	if tz := strings.TrimSpace(cfg.Policy.RenderLimits.Timezone); tz != "" {
+		if loaded, tzErr := time.LoadLocation(tz); tzErr == nil && loaded != nil {
+			renderLoc = loaded
+		}
+	}
+	var renderOptsCopy *render.RenderOptions
+	if opts.RenderOptionsOverride != nil {
+		cp := *opts.RenderOptionsOverride
+		renderOptsCopy = &cp
+	}
+
+	svc := &Service{
+		cfg:                  cfg,
+		botID:                cfg.ExpectedBotID,
+		store:                opts.Store,
+		authorizer:           opts.Authorizer,
+		catalog:              opts.Catalog,
+		resolver:             opts.Resolver,
+		client:               client,
+		fileClient:           fileClient,
+		mediaClient:          mediaClient,
+		renderer:             m14Renderer,
+		renderFallbackReason: renderFallbackReason,
+		renderSpeedUnit:      speedUnit,
+		renderLocation:       renderLoc,
+		renderOptsOverride:   renderOptsCopy,
+		previewOnly:          opts.PreviewOnly,
+		admitter:             opts.Admitter,
+		scheduler:            opts.Scheduler,
+		broker:               opts.Broker,
+		health:               opts.Health,
+		sourceReader:         opts.SourceReader,
+		subconverterPolicy:   subCvtPolicy,
+		subStoreAliases:      append([]string(nil), opts.SubStoreAliases...),
+		runtimeDiagnostics:   append([]RuntimeDiagnostic(nil), opts.RuntimeDiagnostics...),
+		progressMinInterval:  progressInterval,
+		botKeyHash:           ComputeBotKeyHash(cfg.HMACRoot, cfg.ExpectedBotID),
+		callbackSecret:       config.DeriveTelegramDomainSecret(cfg.HMACRoot, config.TelegramHMACDomainCallback),
+		sessionSecret:        config.DeriveTelegramDomainSecret(cfg.HMACRoot, config.TelegramHMACDomainSession),
+		idemSecret:           config.DeriveTelegramDomainSecret(cfg.HMACRoot, config.TelegramHMACDomainIdempotency),
+		clock:                opts.Clock,
+		pageSize:             pageSize,
+		previewItems:         previewItems,
+		compatInfo:           compat,
+		retryBaseDelay:       retryBase,
+		retryMaxDelay:        retryMax,
+		longIdleThreshold:    longIdleThreshold,
+		logger:               opts.Logger,
+		tokenRedactor:        tokenRedactor,
+		endpointRedactor:     endpointRedactor,
+		sessions:             newSessionManager(),
+		statusPanels:         newStatusPanelManager(),
+		resultPagers:         newResultPagerManager(),
+		outboundCtx:          outboundCtx,
+		outboundCancel:       outboundCancel,
+		retryCtx:             retryCtx,
+		retryCancel:          retryCancel,
+		prepareCtx:           prepareCtx,
+		prepareCancel:        prepareCancel,
+		subCtx:               subCtx,
+		subCancel:            subCancel,
+		errCh:                make(chan error, 1),
+		maxWorkers:           workerCount,
+		workerSem:            make(chan struct{}, workerCount),
+	}
+	if svc.renderer != nil && svc.renderer.Ready() {
+		svc.logf("m14 png renderer ready (font=%s)", svc.renderer.FontLabel())
+	} else if strings.TrimSpace(cfg.ResourcesRoot) != "" && renderFallbackReason != "" {
+		svc.logf("m14 png renderer unavailable (%s); falling back to safe text delivery", renderFallbackReason)
+	}
+	return svc, nil
 }
 
 // isExecutionEnabled reports whether M13 real execution (Prepare -> Confirm -> Admit ->
@@ -599,6 +659,9 @@ func (s *Service) Shutdown(ctx context.Context) error {
 	s.sessions.clearAll()
 	if s.statusPanels != nil {
 		s.statusPanels.clearAll()
+	}
+	if s.resultPagers != nil {
+		s.resultPagers.clearAll()
 	}
 
 	drainDone := make(chan struct{})

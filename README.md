@@ -2,7 +2,7 @@
 
 KoiGo 是一个用 Go 开发的测速控制中心。目标是让 Telegram 机器人和 Web 工作台共用同一套任务队列、权限和结果，实际测速由已有的 Miaospeed 后端执行。
 
-**当前阶段：[v0.3.4 Telegram 测试机器人](docs/v0.3.4-spec.md)** · [开发交接](docs/handoff.md) · [M12 使用说明](docs/v0.3.4-m12-usage.md) · [M13 使用与合成演示说明](docs/v0.3.4-m13-usage.md)。第一批 **M12（Issue #25，A15–A17）** 已于 [`99ec5be`](https://github.com/JJDonald/KoiGo/commit/99ec5be) 通过 Astra 第六轮中期独立验收；第二批 **M13（Issue #26，A18–A21：正式配置驱动执行链路、交互多选确认、共享调度队列与持久化事件流、取消/撤权/到期/重启恢复、安全文字结果与 `/status` 找回）** 已于 [`f5ed2e7`](https://github.com/JJDonald/KoiGo/commit/f5ed2e7) 通过 Astra 第四轮独立验收（A18–A21 全部通过，M13-R01 至 R08 全部关闭，Linux 双 `umask` 全量 Race 15/15）；现以 `f5ed2e7` 为已验收基线，准备进入 **M14（Issue #27，A22–A24：延迟与下载基础 PNG、媒体投递及端到端回环演示）**。全程仅用合成数据、隔离库与本机回环，未批准接入真实 Telegram 或生产环境。
+**当前阶段：[v0.3.4 Telegram 测试机器人](docs/v0.3.4-spec.md)** · [开发交接](docs/handoff.md) · [M12 使用说明](docs/v0.3.4-m12-usage.md) · [M13 使用与合成演示说明](docs/v0.3.4-m13-usage.md) · [M14 使用与端到端演示说明](docs/v0.3.4-m14-usage.md)。第一批 **M12（Issue #25，A15–A17）** 已于 [`99ec5be`](https://github.com/JJDonald/KoiGo/commit/99ec5be) 通过 Astra 第六轮中期独立验收；第二批 **M13（Issue #26，A18–A21）** 已于 [`f5ed2e7`](https://github.com/JJDonald/KoiGo/commit/f5ed2e7) 通过 Astra 第四轮独立验收；第三批 **M14（Issue #27，A22–A24：延迟与下载基础 PNG 渲染、媒体投递、`3999/4000` 路由、超页按需翻页及 `v034-bot-demo` 端到端回环演示）** 已完成本地实现与合成回归，待 Astra 独立验收。全程仅用合成数据、隔离库与本机回环，未批准接入真实 Telegram 或生产环境。
 
 [v0.3.3 指令、订阅与多后端任务构建](docs/v0.3.3-spec.md) 已于 [`760050e`](https://github.com/JJDonald/KoiGo/commit/760050e) 通过第四轮综合独立验收（M09–M11，A07–A14 全通过，R01–R04 全部关闭）。[使用与演示说明](docs/v0.3.3-usage.md)
 
@@ -26,6 +26,7 @@ go vet ./...
 go build -o bin/koigo ./cmd/koigo
 ```
 
+- **[v0.3.4 M14 基础 PNG 出图、媒体投递与端到端演示说明（A22–A24）](docs/v0.3.4-m14-usage.md)** · **[v0.3.4 端到端合成演示](examples/v034-bot-demo/main.go)** · **[M14 合成服务配置示例](examples/serve-telegram-m14.synthetic.yaml)** · **[M14 合成 Koipy 样例](examples/koipy-m14-bot.synthetic.yaml)**
 - **[v0.3.4 M13 完整文字闭环与端到端合成演示说明（A18–A21）](docs/v0.3.4-m13-usage.md)** · **[M13 端到端合成演示](examples/v034-m13-bot-demo/main.go)** · **[M13 合成服务配置示例](examples/serve-telegram-m13.synthetic.yaml)** · **[M13 合成 Koipy 样例](examples/koipy-m13-bot.synthetic.yaml)**
 - **[v0.3.4 M12 Telegram 适配与本机回环演示说明（A15–A17）](docs/v0.3.4-m12-usage.md)** · **[M12 本机回环演示](examples/v034-m12-bot-demo/main.go)** · **[M12 合成服务配置示例](examples/serve-telegram-m12.synthetic.yaml)** · **[M12 合成 Koipy 样例](examples/koipy-m12-bot.synthetic.yaml)**
 - **[v0.3.3 完整使用与三模式调度说明（M09–M11）](docs/v0.3.3-usage.md)** · **[A14 端到端离线回环演示](examples/v033-e2e-demo/main.go)**

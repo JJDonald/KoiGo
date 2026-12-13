@@ -1,17 +1,33 @@
 # 开发交接：v0.3.4 · Telegram 测试机器人
 
-**M12（Issue #25，A15–A17）已于 [`99ec5be`](https://github.com/JJDonald/KoiGo/commit/99ec5be) 通过 Astra 第六轮中期独立验收（A15–A17 全部通过，R01–R06 全部关闭）；M13（Issue #26，A18–A21 文字闭环）已于 [`f5ed2e7`](https://github.com/JJDonald/KoiGo/commit/f5ed2e7) 通过 Astra 第四轮独立验收（A18–A21 全部通过，M13-R01 至 R08 全部关闭，Linux 双 umask 全量 Race 15/15 通过，Issue #26 已关闭）。当前以 `f5ed2e7` 为 M13 已验收基线，准备进入 M14（Issue #27，A22–A24：延迟与下载基础 PNG、媒体投递及端到端回环演示）。**
+**M12（Issue #25，A15–A17）已于 [`99ec5be`](https://github.com/JJDonald/KoiGo/commit/99ec5be) 通过 Astra 第六轮中期独立验收；M13（Issue #26，A18–A21 文字闭环）已于 [`f5ed2e7`](https://github.com/JJDonald/KoiGo/commit/f5ed2e7) 通过 Astra 第四轮独立验收；M14（Issue #27，A22–A24：延迟与下载基础 PNG、媒体投递及 `v034-bot-demo` 端到端回环演示）已完成本地实现、双 umask Race 与回环演示自检，待 Astra 独立验收（Issue #27 保持开放）。**
 
-先读 [v0.3.4 开发与验收规范](v0.3.4-spec.md) 第 0–5 节，结合 [M13 使用与合成演示说明](v0.3.4-m13-usage.md)、[M12 使用说明](v0.3.4-m12-usage.md)、[Koipy 指令与交互](koipy-inventory.md)、[身份权限](v0.3.2-spec.md)、[M09 指令接口](v0.3.3-m09-usage.md)、[任务计划与调度](v0.3.3-usage.md) 和 [HTTP/SSE 契约](v0.2-api.md)。
+先读 [v0.3.4 开发与验收规范](v0.3.4-spec.md) 第 0–5 节，结合 [M14 使用与端到端演示说明](v0.3.4-m14-usage.md)、[M13 使用与合成演示说明](v0.3.4-m13-usage.md)、[M12 使用说明](v0.3.4-m12-usage.md)、[Koipy 指令与交互](koipy-inventory.md)、[身份权限](v0.3.2-spec.md)、[M09 指令接口](v0.3.3-m09-usage.md)、[任务计划与调度](v0.3.3-usage.md) 和 [HTTP/SSE 契约](v0.2-api.md)。
 
 |任务|交付与验收|开工条件|
 |---|---|---|
 |M12 · A15–A17|`serve` 可选 Bot 入口、可信身份、基本命令、安全确认更新、本人按钮与会话。用本机 Bot API 替身演示，测速指令止于 M09 候选预览。|**已于 `99ec5be` 通过 Astra 第六轮中期独立验收（A15–A17 全通过，R01–R06 全关闭，Issue #25 已关闭）**|
 |M13 · A18–A21|正式配置驱动后端注册、缺项多选补全、受控读取、同一计划确认与准入、共享事件流和队列、取消、撤权、恢复与安全文字结果回传。|**已于 `f5ed2e7` 通过 Astra 第四轮独立验收（A18–A21 全通过，M13-R01 至 R08 全关闭，Issue #26 已关闭）**|
-|M14 · A22–A24|延迟与下载基础 PNG、媒体投递及端到端回环演示。|**已满足开工条件（基线 `f5ed2e7`，Issue #27），待启动**|
+|M14 · A22–A24|延迟与下载基础 PNG、媒体投递及端到端回环演示。|**本地实现与合成回归已完成（基于 `f5ed2e7`，Issue #27 保持开放），待 Astra 独立验收**|
 
 - M14 完整保留已验收的 M07、M09、M10、M11、M12（`99ec5be`）与 M13（`f5ed2e7`）全部功能与安全契约，禁止接入真实 Bot Token、真实私人订阅、生产数据库及真实测速后端，不产生实际外部测速流量；测试仅用合成配置、隔离库和本机回环。独立实网联调、真实下载及部署均需另行授权。
 - 各任务分别提交 SHA、演示命令、结果、未覆盖项及规范 §5.1 的构建、静态检查和 Linux 双 umask Race 回归。
+
+### v0.3.4 M14 交付记录（Issue #27 待 Astra 独立验收）
+
+> **边界说明**：本轮已完成 M14（A22–A24）本地实现、真实字体样张人工目视核查、合成端到端演示与 Linux 双 `umask` 全量 Race 回归，**尚未通过独立验收，不提前进入 v0.3.5**。全程零真实 Bot Token、零真实 Telegram、零真实私人订阅、零生产库操作、零实际外部测速流量。
+
+- **文档与合成样例**：[v0.3.4 M14 使用、字体配置与端到端演示说明](v0.3.4-m14-usage.md) · [v0.3.4 端到端合成演示程序](../examples/v034-bot-demo/main.go)（`go run ./examples/v034-bot-demo`，自动清理 `0700` 临时目录，支持 `--font` / `--out-dir` / `--synthetic-font`）· [M14 合成服务配置示例](../examples/serve-telegram-m14.synthetic.yaml) · [M14 合成 Koipy 样例](../examples/koipy-m14-bot.synthetic.yaml)。
+- **渲染内核（`internal/render`）**：
+  - `view.go`：PNG 与文字共享单次 `command.SortViewIndices` 排序与统计的只读 `UnitResultView`（含 `DesensitizedViewSummary` 脱敏摘要）、`(unit_id, input_index)` 对齐、默认十进制 `MB/s` 与可选 `Mbps`/`MiB/s`、`SPEED_PER_SECOND` 逐秒样本缺口保留（不填零插值）、`0ms(无效)`/`超时`/`失败`/`冲突`/`缺失` 严格语义区分、空结果或无有效节点（`usable == 0`）拒绝出假绿图自动回退文字、历史查看 `输入序号`/`输入序` 降级、计划与结算费用不一致双列展示、控制符与双向覆盖字符清洗。
+  - `font.go`：严格限定在本地 `telegram.resources_root` 内加载 `.ttf`/`.otf`/`.ttc`（阻断 URL、`..`、绝对路径、符号链接逃逸、`> 48 MiB`），启动预检 CJK/ASCII 字形覆盖率拒绝纯西文字体，按像素宽度安全截断 UTF-8 长名并安全替换缺失字形/Emoji。
+  - `pool.go` & `png.go` & `route.go`：独立有界绘图并发池、预分配宽高与总像素校验、`max_encoded_bytes` 超限自动折半重分页、纯内存 `png.Encode`（零临时文件、零 `tEXt`/`zTXt`/`iTXt` 元数据块）、`3999`/`4000` 非裁剪 `sendPhoto`/`sendDocument` 路由（兼顾 `W+H <= 10000`、宽高比 `<= 20` 与 10/20 MiB 体积阈值）、固定安全文件名与 `<= 1024` 字符说明。
+  - `testfont/synthfont.go`：纯 Go 原创 TrueType CJK/西文合成测试字体生成器，仅用于无系统字体离线单测与无头演示兜底，仓库不随附第三方受版权保护字体。
+- **配置、客户端、模拟服务端与 Bot 接入**：
+  - `internal/config/telegram_serve.go` 扩展可选 `render_limits.{font_path,mono_font_path,max_encoded_bytes,photo_max_dimension,speed_unit,timezone}` 并严格校验本地相对路径与时区；`internal/command/resolver.go` 更新 `output=image` 基础出图能力标记，保留 `json`/`video`/`realtime` 等既有约束。
+  - `internal/telegram/types.go`、`client.go` 新增可选 `MediaBotAPI`（`SendPhoto`/`SendDocument` `multipart/form-data` 上传、PNG 魔数/文件名/说明/大小预检与统一严校验信封，保留 M12 6 方法 `BotAPI` 与 M13 `FileBotAPI` 不变）；`internal/telegram/fakeapi/server.go` 新增默认关闭的 `AllowMedia` multipart 审记与故障注入。
+  - `internal/telegram/m14_render.go`、`service.go`、`m13_execution.go`、`session.go`、`commands.go` 接入私聊 PNG 投递（测试群保持零图汇总）、渲染后/429 后实时零时间 M07 复检、`unknown` 零重试/零补发文字、`sendPhoto` 明确拒收单次降级 `sendDocument`、403/失效会话/失效话题止损不改发、超 `max_pages_per_task` 发起人签名按需翻页面板。
+- **回归测试**：新增 `internal/render/render_test.go`、`internal/config/m14_examples_test.go`、`internal/telegram/m14_media_client_test.go`、`internal/telegram/m14_acceptance_test.go`（A22–A23 全项）与 `cmd/koigo/serve_telegram_m14_test.go`（正式配置 `koigo serve` PNG 投递与重启 `/status` 零重测查看）。
 
 ### v0.3.4 M13 已验收记录（Issue #26 已关闭，基线 `f5ed2e7`）
 

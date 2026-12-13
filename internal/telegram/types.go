@@ -202,6 +202,34 @@ type AnswerCallbackQueryParams struct {
 	CacheTime       int    `json:"cache_time"`
 }
 
+// SendPhotoParams are multipart request parameters for M14 Bot API sendPhoto.
+type SendPhotoParams struct {
+	ChatID              int64                 `json:"chat_id"`
+	MessageThreadID     int64                 `json:"message_thread_id,omitempty"`
+	Filename            string                `json:"filename"`
+	Photo               []byte                `json:"-"`
+	Caption             string                `json:"caption,omitempty"`
+	ParseMode           string                `json:"parse_mode,omitempty"`
+	DisableNotification bool                  `json:"disable_notification,omitempty"`
+	ProtectContent      bool                  `json:"protect_content,omitempty"`
+	ReplyParameters     *ReplyParameters      `json:"reply_parameters,omitempty"`
+	ReplyMarkup         *InlineKeyboardMarkup `json:"reply_markup,omitempty"`
+}
+
+// SendDocumentParams are multipart request parameters for M14 Bot API sendDocument.
+type SendDocumentParams struct {
+	ChatID              int64                 `json:"chat_id"`
+	MessageThreadID     int64                 `json:"message_thread_id,omitempty"`
+	Filename            string                `json:"filename"`
+	Document            []byte                `json:"-"`
+	Caption             string                `json:"caption,omitempty"`
+	ParseMode           string                `json:"parse_mode,omitempty"`
+	DisableNotification bool                  `json:"disable_notification,omitempty"`
+	ProtectContent      bool                  `json:"protect_content,omitempty"`
+	ReplyParameters     *ReplyParameters      `json:"reply_parameters,omitempty"`
+	ReplyMarkup         *InlineKeyboardMarkup `json:"reply_markup,omitempty"`
+}
+
 // DecodeJSONLossless decodes a single JSON value from data into dst with UseNumber
 // enabled so signed 64-bit integer IDs never pass through float64.
 func DecodeJSONLossless(data []byte, dst any) error {

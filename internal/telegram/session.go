@@ -1571,10 +1571,15 @@ func (s *Service) handleCallbackQuery(ctx context.Context, cq *CallbackQuery) (s
 		return store.TelegramUpdateOutcomeRejected, true
 	}
 
-	// Step 2b: Route /status panel callbacks independently of draft sessions.
+	// Step 2b: Route /status panel & M14 result pagination callbacks independently of draft sessions.
 	if s.statusPanels != nil {
 		if sp := s.statusPanels.get(tok.SessionID); sp != nil {
 			return s.handleStatusPanelCallback(ctx, actor, sp, tok, answer)
+		}
+	}
+	if s.resultPagers != nil {
+		if rp := s.resultPagers.get(tok.SessionID); rp != nil {
+			return s.handleResultPagerCallback(ctx, actor, rp, tok, answer)
 		}
 	}
 

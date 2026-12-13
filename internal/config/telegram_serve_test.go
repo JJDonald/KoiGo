@@ -1455,3 +1455,75 @@ telegram:
 		t.Fatalf("incomplete policy must deny task execution: %+v", dec)
 	}
 }
+
+func TestTelegramRenderLimitsM14Validation(t *testing.T) {
+	setupTelegramTestEnv(t)
+	baseDir := t.TempDir()
+
+	validYAML := baseServeYAMLPrefix + `
+telegram:
+  enabled: true
+  token_env: "TEST_TG_BOT_TOK"
+  expected_bot_id: "9007199254740993"
+  catalog_path: "./koipy.yaml"
+  resources_root: "./resources"
+  data_key_env: "TEST_TG_DATA_KEY"
+  index_key_env: "TEST_TG_INDEX_KEY"
+  policy:
+    render_limits:
+      rows_per_page: 24
+      max_pixels_per_page: 12000000
+      max_concurrency: 2
+      max_pages_per_task: 8
+      font_path: "fonts/NotoSansSC-Regular.otf"
+      mono_font_path: "fonts/JetBrainsMono-Regular.ttf"
+      max_encoded_bytes: 10485760
+      photo_max_dimension: 4000
+      speed_unit: "mbps"
+      timezone: "Asia/Shanghai"
+`
+	cfg, err := ParseServeConfig([]byte(validYAML), baseDir)
+	if err != nil {
+		t.Fatalf("valid M14 render_limits failed: %v", err)
+	}
+	rl := cfg.Telegram.Policy.RenderLimits
+	if rl.FontPath != "fonts/NotoSansSC-Regular.otf" || rl.MonoFontPath != "fonts/JetBrainsMono-Regular.ttf" ||
+		rl.MaxEncodedBytes != 10485760 || rl.PhotoMaxDimension != 4000 ||
+		rl.SpeedUnit != "mbps" || rl.Timezone != "Asia/Shanghai" {
+		t.Fatalf("unexpected resolved render_limits: %+v", rl)
+	}
+
+	badCases := []struct {
+		name  string
+		block string
+		want  string
+	}{
+		{"remote font url", `font_path: "https://cdn.example/font.ttf"`, "font_path"},
+		{"traversal font path", `font_path: "../escape.ttf"`, "font_path"},
+		{"abs font path", `font_path: "/usr/share/fonts/noto.ttf"`, "font_path"},
+		{"bad font ext", `font_path: "fonts/icon.png"`, "font_path"},
+		{"bad mono font", `mono_font_path: "../mono.ttf"`, "mono_font_path"},
+		{"bad speed_unit", `speed_unit: "knots"`, "speed_unit"},
+		{"bad timezone", `timezone: "Mars/Olympus"`, "timezone"},
+		{"excess max_encoded_bytes", `max_encoded_bytes: 999999999`, "max_encoded_bytes"},
+		{"negative photo_max_dimension", `photo_max_dimension: -1`, "photo_max_dimension"},
+	}
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := baseServeYAMLPrefix + `
+telegram:
+  enabled: true
+  token_env: "TEST_TG_BOT_TOK"
+  expected_bot_id: "9007199254740993"
+  catalog_path: "./koipy.yaml"
+  data_key_env: "TEST_TG_DATA_KEY"
+  index_key_env: "TEST_TG_INDEX_KEY"
+  policy:
+    render_limits:
+      ` + tc.block + "\n"
+			if _, err := ParseServeConfig([]byte(raw), baseDir); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("case %s: got err=%v, want containing %q", tc.name, err, tc.want)
+			}
+		})
+	}
+}

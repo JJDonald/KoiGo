@@ -16,7 +16,7 @@ import (
 const (
 	// KoiGoBotAppVersion is the sanitized application version reported by /version and /about.
 	// It intentionally never includes host OS, architecture, Go runtime paths, or local config details.
-	KoiGoBotAppVersion = "0.3.4-m12"
+	KoiGoBotAppVersion = "0.3.4"
 )
 
 // BotCompatibilityInfo captures non-secret Koipy `bot` compatibility flags so KoiGo can
@@ -392,11 +392,11 @@ func (s *Service) buildHelpText(actor ExtractedActor, subj access.ResolvedTelegr
 
 	b.WriteString("\n能力边界说明：\n")
 	if execMode {
-		b.WriteString("• 当前已开放：基础查询、缺项补齐、受控读取与费用确认、共享调度与进度取消、脱敏文字结果回传及私聊 /status 任务找回。\n")
-		b.WriteString("• 暂未开放：基础结果图 PNG 绘制与图片发送（M14）、脚本/解锁/AI/完整拓扑（M15–M18）、规则增删与 /re / /invite / /uspeed。\n")
+		b.WriteString("• 当前已开放：基础查询、缺项补齐、受控读取与费用确认、共享调度与进度取消、基础延迟/下载结果 PNG 出图（缺本地有效中文字体或渲染受限时自动降级安全文字）及私聊 /status 任务找回。\n")
+		b.WriteString("• 暂未开放：脚本/解锁/AI/完整拓扑与多后端同图对比（v0.3.5）、规则增删与 /re / /invite / /uspeed。\n")
 	} else {
 		b.WriteString("• 当前已开放：基础查询、M09 指令解析与候选预览、严格仅本人交互面板（翻页/选择/返回/确认预览/取消）。\n")
-		b.WriteString("• 暂未开放：实际订阅读取与提交（M13）、基础结果图（M14）、脚本/解锁/AI/完整拓扑（M15–M18）、规则增删与 /re / /invite / /uspeed。\n")
+		b.WriteString("• 暂未开放：实际订阅读取与提交（M13）、基础结果图（M14）、脚本/解锁/AI/完整拓扑（v0.3.5）、规则增删与 /re / /invite / /uspeed。\n")
 	}
 	if actor.Scope.IsGroup() {
 		if s.cfg.IsGroupAllowed(actor.Scope.ChatID) {
@@ -455,7 +455,7 @@ func (s *Service) handleVersionAboutCommand(ctx context.Context, actor Extracted
 		fmt.Fprintf(&b, "KoiGo 版本：%s\n", KoiGoBotAppVersion)
 		b.WriteString("协议支持：Miaospeed API v1 / v2（正向 WebSocket；API v3 / 上行测速未开放）\n")
 		if s.isExecutionEnabled() {
-			b.WriteString("当前阶段：M13 Telegram Bot 缺项补全、受控执行与文字结果闭环（图片绘图属 M14）")
+			b.WriteString("当前阶段：v0.3.4 Telegram Bot 完整闭环（受控执行、基础延迟/下载 PNG 出图与安全文字降级）")
 		} else {
 			b.WriteString("当前阶段：M12 Telegram Bot 基础接入、候选预览与严格会话控制")
 		}
@@ -463,7 +463,7 @@ func (s *Service) handleVersionAboutCommand(ctx context.Context, actor Extracted
 		fmt.Fprintf(&b, "关于 KoiGo（%s）\n", KoiGoBotAppVersion)
 		b.WriteString("KoiGo 是基于安全最小权限与受控执行设计的多后端测速控制服务。\n")
 		b.WriteString("协议支持：Miaospeed API v1 / v2（正向 WebSocket，默认保护内容，禁止隐式认主与跨用户代操作）。\n")
-		b.WriteString("开源许可摘要：项目依赖 Go 标准库（BSD-3-Clause）、modernc.org/sqlite（BSD-3-Clause）与 gopkg.in/yaml.v3（MIT / Apache-2.0）。")
+		b.WriteString("开源许可摘要：项目依赖 Go 标准库（BSD-3-Clause）、golang.org/x/image（BSD-3-Clause）、modernc.org/sqlite（BSD-3-Clause）与 gopkg.in/yaml.v3（MIT / Apache-2.0）。")
 	}
 	_, sendErr, retryAfter := s.sendTextMessageWithRateLimitRetry(ctx, actor.Scope, b.String(), nil, true, nil)
 	return s.classifySendOutcome(sendErr, store.TelegramUpdateOutcomeCompleted, retryAfter)

@@ -9,8 +9,10 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
+	_ "time/tzdata"
 
 	"github.com/JJDonald/KoiGo/internal/access"
 	"github.com/JJDonald/KoiGo/internal/management"
@@ -30,10 +32,15 @@ const (
 	DefaultTelegramProgressMinInterval = 3 * time.Second
 	MinTelegramProgressMinInterval     = 1 * time.Second
 
-	DefaultTelegramRenderRowsPerPage      = 32
-	DefaultTelegramRenderMaxPixelsPerPage = int64(16_000_000)
-	DefaultTelegramRenderMaxConcurrency   = 1
-	DefaultTelegramRenderMaxPagesPerTask  = 8
+	DefaultTelegramRenderRowsPerPage       = 32
+	DefaultTelegramRenderMaxPixelsPerPage  = int64(16_000_000)
+	DefaultTelegramRenderMaxConcurrency    = 1
+	DefaultTelegramRenderMaxPagesPerTask   = 8
+	DefaultTelegramRenderMaxEncodedBytes   = int64(20 << 20)
+	MaxTelegramRenderEncodedBytes          = int64(50 << 20)
+	DefaultTelegramRenderPhotoMaxDimension = 4000
+	DefaultTelegramRenderSpeedUnit         = "decimal_mbps"
+	DefaultTelegramRenderTimezone          = "UTC"
 
 	// Explicit domain labels for service-HMAC-derived Telegram secrets (never derived from Bot Token).
 	TelegramHMACDomainRoot        = "telegram-root"
@@ -122,20 +129,32 @@ type ResolvedTelegramSubconverterConfig struct {
 	AllowedOwners            []string
 }
 
-// TelegramRenderLimitsConfig configures bounded canvas, concurrency, and pagination limits for M14 rendering.
+// TelegramRenderLimitsConfig configures bounded canvas, concurrency, font, unit, and pagination limits for M14 rendering.
 type TelegramRenderLimitsConfig struct {
-	RowsPerPage      int   `yaml:"rows_per_page" json:"rows_per_page"`
-	MaxPixelsPerPage int64 `yaml:"max_pixels_per_page" json:"max_pixels_per_page"`
-	MaxConcurrency   int   `yaml:"max_concurrency" json:"max_concurrency"`
-	MaxPagesPerTask  int   `yaml:"max_pages_per_task" json:"max_pages_per_task"`
+	RowsPerPage       int    `yaml:"rows_per_page" json:"rows_per_page"`
+	MaxPixelsPerPage  int64  `yaml:"max_pixels_per_page" json:"max_pixels_per_page"`
+	MaxConcurrency    int    `yaml:"max_concurrency" json:"max_concurrency"`
+	MaxPagesPerTask   int    `yaml:"max_pages_per_task" json:"max_pages_per_task"`
+	FontPath          string `yaml:"font_path" json:"font_path"`
+	MonoFontPath      string `yaml:"mono_font_path" json:"mono_font_path"`
+	MaxEncodedBytes   int64  `yaml:"max_encoded_bytes" json:"max_encoded_bytes"`
+	PhotoMaxDimension int    `yaml:"photo_max_dimension" json:"photo_max_dimension"`
+	SpeedUnit         string `yaml:"speed_unit" json:"speed_unit"`
+	Timezone          string `yaml:"timezone" json:"timezone"`
 }
 
 // ResolvedTelegramRenderLimits holds validated, defaulted rendering bounds for Telegram results.
 type ResolvedTelegramRenderLimits struct {
-	RowsPerPage      int
-	MaxPixelsPerPage int64
-	MaxConcurrency   int
-	MaxPagesPerTask  int
+	RowsPerPage       int
+	MaxPixelsPerPage  int64
+	MaxConcurrency    int
+	MaxPagesPerTask   int
+	FontPath          string
+	MonoFontPath      string
+	MaxEncodedBytes   int64
+	PhotoMaxDimension int
+	SpeedUnit         string
+	Timezone          string
 }
 
 // ResolvedTelegramPolicy holds the validated M07 access policy alongside trusted target allowlists,
@@ -602,6 +621,31 @@ func resolveTelegramPolicy(
 	if pc.RenderLimits.MaxPagesPerTask < 0 {
 		return ResolvedTelegramPolicy{}, fmt.Errorf("serve config telegram.policy.render_limits.max_pages_per_task (%d) must be >= 0", pc.RenderLimits.MaxPagesPerTask)
 	}
+	if pc.RenderLimits.MaxEncodedBytes < 0 || pc.RenderLimits.MaxEncodedBytes > MaxTelegramRenderEncodedBytes {
+		return ResolvedTelegramPolicy{}, fmt.Errorf("serve config telegram.policy.render_limits.max_encoded_bytes (%d) must be within [0, %d]", pc.RenderLimits.MaxEncodedBytes, MaxTelegramRenderEncodedBytes)
+	}
+	if pc.RenderLimits.PhotoMaxDimension < 0 {
+		return ResolvedTelegramPolicy{}, fmt.Errorf("serve config telegram.policy.render_limits.photo_max_dimension (%d) must be >= 0", pc.RenderLimits.PhotoMaxDimension)
+	}
+	normFontPath, err := validateRelativeRenderFontPath("telegram.policy.render_limits.font_path", pc.RenderLimits.FontPath)
+	if err != nil {
+		return ResolvedTelegramPolicy{}, err
+	}
+	normMonoFontPath, err := validateRelativeRenderFontPath("telegram.policy.render_limits.mono_font_path", pc.RenderLimits.MonoFontPath)
+	if err != nil {
+		return ResolvedTelegramPolicy{}, err
+	}
+	normSpeedUnit, err := normalizeRenderSpeedUnit(pc.RenderLimits.SpeedUnit)
+	if err != nil {
+		return ResolvedTelegramPolicy{}, err
+	}
+	normTZ := strings.TrimSpace(pc.RenderLimits.Timezone)
+	if normTZ == "" {
+		normTZ = DefaultTelegramRenderTimezone
+	}
+	if _, tzErr := time.LoadLocation(normTZ); tzErr != nil {
+		return ResolvedTelegramPolicy{}, fmt.Errorf("serve config telegram.policy.render_limits.timezone %q is invalid: %w", normTZ, tzErr)
+	}
 
 	var allowedBackends []string
 	if len(pc.AllowedBackends) > 0 {
@@ -710,10 +754,16 @@ func resolveTelegramPolicy(
 	}
 
 	rl := ResolvedTelegramRenderLimits{
-		RowsPerPage:      pc.RenderLimits.RowsPerPage,
-		MaxPixelsPerPage: pc.RenderLimits.MaxPixelsPerPage,
-		MaxConcurrency:   pc.RenderLimits.MaxConcurrency,
-		MaxPagesPerTask:  pc.RenderLimits.MaxPagesPerTask,
+		RowsPerPage:       pc.RenderLimits.RowsPerPage,
+		MaxPixelsPerPage:  pc.RenderLimits.MaxPixelsPerPage,
+		MaxConcurrency:    pc.RenderLimits.MaxConcurrency,
+		MaxPagesPerTask:   pc.RenderLimits.MaxPagesPerTask,
+		FontPath:          normFontPath,
+		MonoFontPath:      normMonoFontPath,
+		MaxEncodedBytes:   pc.RenderLimits.MaxEncodedBytes,
+		PhotoMaxDimension: pc.RenderLimits.PhotoMaxDimension,
+		SpeedUnit:         normSpeedUnit,
+		Timezone:          normTZ,
 	}
 	if rl.RowsPerPage == 0 {
 		rl.RowsPerPage = DefaultTelegramRenderRowsPerPage
@@ -726,6 +776,12 @@ func resolveTelegramPolicy(
 	}
 	if rl.MaxPagesPerTask == 0 {
 		rl.MaxPagesPerTask = DefaultTelegramRenderMaxPagesPerTask
+	}
+	if rl.MaxEncodedBytes == 0 {
+		rl.MaxEncodedBytes = DefaultTelegramRenderMaxEncodedBytes
+	}
+	if rl.PhotoMaxDimension == 0 {
+		rl.PhotoMaxDimension = DefaultTelegramRenderPhotoMaxDimension
 	}
 
 	return ResolvedTelegramPolicy{
@@ -821,4 +877,45 @@ func isValidEnvVarName(name string) bool {
 		}
 	}
 	return true
+}
+
+func validateRelativeRenderFontPath(field, raw string) (string, error) {
+	p := strings.TrimSpace(raw)
+	if p == "" {
+		return "", nil
+	}
+	if strings.ContainsRune(p, 0) {
+		return "", fmt.Errorf("serve config %s must not contain NUL bytes", field)
+	}
+	lower := strings.ToLower(p)
+	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") ||
+		strings.HasPrefix(lower, "file://") || strings.HasPrefix(lower, "ftp://") {
+		return "", fmt.Errorf("serve config %s must be a local relative path inside telegram.resources_root, never a URL", field)
+	}
+	if filepath.IsAbs(p) || strings.HasPrefix(p, "/") || strings.HasPrefix(p, `\`) {
+		return "", fmt.Errorf("serve config %s must be relative to telegram.resources_root, never an absolute path", field)
+	}
+	clean := filepath.Clean(p)
+	if clean == "." || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("serve config %s must not traverse outside telegram.resources_root", field)
+	}
+	switch strings.ToLower(filepath.Ext(clean)) {
+	case ".ttf", ".otf", ".ttc":
+	default:
+		return "", fmt.Errorf("serve config %s must reference a local .ttf, .otf, or .ttc font file", field)
+	}
+	return filepath.ToSlash(clean), nil
+}
+
+func normalizeRenderSpeedUnit(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "decimal_mbps", "mb/s", "mbs":
+		return DefaultTelegramRenderSpeedUnit, nil
+	case "mbps", "bit", "mbit/s":
+		return "mbps", nil
+	case "binary_mibps", "binary", "mib/s":
+		return "binary_mibps", nil
+	default:
+		return "", fmt.Errorf("serve config telegram.policy.render_limits.speed_unit %q is invalid (allowed: decimal_mbps, mbps, binary_mibps)", strings.TrimSpace(raw))
+	}
 }

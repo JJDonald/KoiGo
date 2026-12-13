@@ -8,8 +8,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net"
 	"net/http"
+	"net/textproto"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -30,9 +32,15 @@ const (
 	MaxCallbackDataBytes   = 64
 	MaxCallbackAnswerRunes = 200
 	MaxMessageTextRunes    = 4096
+	MaxCaptionRunes        = 1024
+	MaxMediaPhotoBytes     = 10 << 20 // 10 MiB Telegram photo limit
+	MaxMediaDocumentBytes  = 20 << 20 // 20 MiB KoiGo conservative PNG document cap
+	MaxSafeFilenameBytes   = 64
 
 	// DefaultRequestTimeout is the default timeout for normal Bot API RPC calls.
 	DefaultRequestTimeout = 15 * time.Second
+	// MinMediaUploadTimeout is the minimum timeout budget for multipart PNG uploads.
+	MinMediaUploadTimeout = 30 * time.Second
 
 	// MinPollReadTimeout is the minimum read timeout margin above GetUpdatesParams.Timeout.
 	MinPollReadTimeout = 10 * time.Second
@@ -52,6 +60,7 @@ var (
 	ErrInvalidFileRequest            = errors.New("telegram: invalid file request parameters")
 	ErrFileTooLarge                  = errors.New("telegram: file exceeds configured byte limit")
 	ErrFileDownloadRedirectForbidden = errors.New("telegram: file download redirect is forbidden")
+	ErrInvalidMediaRequest           = errors.New("telegram: invalid media upload parameters")
 
 	// Sentinel Bot API protocol/service errors matched by (*APIError).Unwrap().
 	ErrUnauthorized       = errors.New("telegram: unauthorized (401)")
@@ -82,6 +91,14 @@ type FileBotAPI interface {
 	BotAPI
 	GetFile(ctx context.Context, fileID string) (TelegramFile, error)
 	DownloadFile(ctx context.Context, filePath string, maxBytes int64) ([]byte, error)
+}
+
+// MediaBotAPI extends BotAPI with M14 controlled PNG multipart upload (sendPhoto / sendDocument).
+// Keeping BotAPI and FileBotAPI unchanged preserves M12/M13 test doubles and strict method isolation.
+type MediaBotAPI interface {
+	BotAPI
+	SendPhoto(ctx context.Context, params SendPhotoParams) (Message, error)
+	SendDocument(ctx context.Context, params SendDocumentParams) (Message, error)
 }
 
 // APIError represents an error returned by the Telegram Bot API envelope (including
@@ -222,8 +239,9 @@ type HTTPClient struct {
 }
 
 var (
-	_ BotAPI     = (*HTTPClient)(nil)
-	_ FileBotAPI = (*HTTPClient)(nil)
+	_ BotAPI      = (*HTTPClient)(nil)
+	_ FileBotAPI  = (*HTTPClient)(nil)
+	_ MediaBotAPI = (*HTTPClient)(nil)
 )
 
 // NewHTTPClient constructs a validated Telegram Bot API HTTP long-polling client.
@@ -591,6 +609,154 @@ func validateTelegramRelativeFilePath(filePath string) error {
 	return nil
 }
 
+var (
+	pngMagicSignature = []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}
+	safePNGNameRe     = regexp.MustCompile(`^[A-Za-z0-9._-]+\.png$`)
+)
+
+func validateMediaUpload(method, filename string, data []byte, maxBytes int64, caption string, markup *InlineKeyboardMarkup) error {
+	if len(filename) == 0 || len(filename) > MaxSafeFilenameBytes || !safePNGNameRe.MatchString(filename) || strings.Contains(filename, "..") {
+		return fmt.Errorf("%w: %s filename must be a safe ASCII .png basename", ErrInvalidMediaRequest, method)
+	}
+	if len(data) < len(pngMagicSignature) || !bytes.Equal(data[:len(pngMagicSignature)], pngMagicSignature) {
+		return fmt.Errorf("%w: %s payload must be a valid PNG byte stream", ErrInvalidMediaRequest, method)
+	}
+	if int64(len(data)) > maxBytes {
+		return fmt.Errorf("%w: %s payload (%d bytes) exceeds limit (%d bytes)", ErrInvalidMediaRequest, method, len(data), maxBytes)
+	}
+	if utf8.RuneCountInString(caption) > MaxCaptionRunes {
+		return fmt.Errorf("%w: %s caption exceeds %d runes", ErrInvalidMediaRequest, method, MaxCaptionRunes)
+	}
+	if err := validateInlineKeyboard(markup); err != nil {
+		return err
+	}
+	return nil
+}
+
+// SendPhoto uploads an in-memory PNG via Telegram Bot API sendPhoto multipart/form-data (§4.2).
+func (c *HTTPClient) SendPhoto(ctx context.Context, params SendPhotoParams) (Message, error) {
+	if params.ChatID == 0 {
+		return Message{}, fmt.Errorf("%w: sendPhoto chat_id is required", ErrInvalidMediaRequest)
+	}
+	if err := validateMediaUpload("sendPhoto", params.Filename, params.Photo, MaxMediaPhotoBytes, params.Caption, params.ReplyMarkup); err != nil {
+		return Message{}, err
+	}
+	return c.doMultipartMedia(ctx, "sendPhoto", "photo", params.ChatID, params.MessageThreadID, params.Filename, params.Photo, params.Caption, params.ParseMode, params.DisableNotification, params.ProtectContent, params.ReplyParameters, params.ReplyMarkup)
+}
+
+// SendDocument uploads an in-memory lossless PNG via Telegram Bot API sendDocument multipart/form-data (§4.2).
+func (c *HTTPClient) SendDocument(ctx context.Context, params SendDocumentParams) (Message, error) {
+	if params.ChatID == 0 {
+		return Message{}, fmt.Errorf("%w: sendDocument chat_id is required", ErrInvalidMediaRequest)
+	}
+	if err := validateMediaUpload("sendDocument", params.Filename, params.Document, MaxMediaDocumentBytes, params.Caption, params.ReplyMarkup); err != nil {
+		return Message{}, err
+	}
+	return c.doMultipartMedia(ctx, "sendDocument", "document", params.ChatID, params.MessageThreadID, params.Filename, params.Document, params.Caption, params.ParseMode, params.DisableNotification, params.ProtectContent, params.ReplyParameters, params.ReplyMarkup)
+}
+
+func (c *HTTPClient) doMultipartMedia(
+	ctx context.Context,
+	method, fileField string,
+	chatID, threadID int64,
+	filename string,
+	payload []byte,
+	caption, parseMode string,
+	disableNotification, protectContent bool,
+	replyParams *ReplyParameters,
+	replyMarkup *InlineKeyboardMarkup,
+) (Message, error) {
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+
+	writeField := func(name, val string) error {
+		return mw.WriteField(name, val)
+	}
+	if err := writeField("chat_id", strconv.FormatInt(chatID, 10)); err != nil {
+		return Message{}, fmt.Errorf("telegram %s: build multipart: %w", method, err)
+	}
+	if threadID > 0 {
+		if err := writeField("message_thread_id", strconv.FormatInt(threadID, 10)); err != nil {
+			return Message{}, fmt.Errorf("telegram %s: build multipart: %w", method, err)
+		}
+	}
+	if caption != "" {
+		if err := writeField("caption", caption); err != nil {
+			return Message{}, fmt.Errorf("telegram %s: build multipart: %w", method, err)
+		}
+	}
+	if parseMode != "" {
+		if err := writeField("parse_mode", parseMode); err != nil {
+			return Message{}, fmt.Errorf("telegram %s: build multipart: %w", method, err)
+		}
+	}
+	if disableNotification {
+		if err := writeField("disable_notification", "true"); err != nil {
+			return Message{}, fmt.Errorf("telegram %s: build multipart: %w", method, err)
+		}
+	}
+	if protectContent {
+		if err := writeField("protect_content", "true"); err != nil {
+			return Message{}, fmt.Errorf("telegram %s: build multipart: %w", method, err)
+		}
+	}
+	if replyParams != nil {
+		rawRP, err := json.Marshal(replyParams)
+		if err != nil {
+			return Message{}, fmt.Errorf("telegram %s: marshal reply_parameters: %s", method, c.redactString(err.Error()))
+		}
+		if err := writeField("reply_parameters", string(rawRP)); err != nil {
+			return Message{}, fmt.Errorf("telegram %s: build multipart: %w", method, err)
+		}
+	}
+	if replyMarkup != nil {
+		rawRM, err := json.Marshal(replyMarkup)
+		if err != nil {
+			return Message{}, fmt.Errorf("telegram %s: marshal reply_markup: %s", method, c.redactString(err.Error()))
+		}
+		if err := writeField("reply_markup", string(rawRM)); err != nil {
+			return Message{}, fmt.Errorf("telegram %s: build multipart: %w", method, err)
+		}
+	}
+
+	h := make(textproto.MIMEHeader)
+	h.Set("Content-Disposition", fmt.Sprintf(`form-data; name="%s"; filename="%s"`, fileField, filename))
+	h.Set("Content-Type", "image/png")
+	part, err := mw.CreatePart(h)
+	if err != nil {
+		return Message{}, fmt.Errorf("telegram %s: create file part: %w", method, err)
+	}
+	if _, err := part.Write(payload); err != nil {
+		return Message{}, fmt.Errorf("telegram %s: write file part: %w", method, err)
+	}
+	if err := mw.Close(); err != nil {
+		return Message{}, fmt.Errorf("telegram %s: finalize multipart: %w", method, err)
+	}
+
+	timeout := c.requestTimeout
+	if timeout < MinMediaUploadTimeout {
+		timeout = MinMediaUploadTimeout
+	}
+
+	var out Message
+	if err := c.doHTTPMethod(ctx, method, mw.FormDataContentType(), bytes.NewReader(body.Bytes()), &out, timeout); err != nil {
+		return Message{}, err
+	}
+	if out.MessageID <= 0 {
+		return Message{}, &redactedError{
+			msg:   fmt.Sprintf("telegram %s: response missing valid message_id", method),
+			cause: ErrUncertainResponse,
+		}
+	}
+	if out.Chat.ID != chatID {
+		return Message{}, &redactedError{
+			msg:   fmt.Sprintf("telegram %s: response chat_id missing or mismatched", method),
+			cause: ErrUncertainResponse,
+		}
+	}
+	return out, nil
+}
+
 type apiEnvelope struct {
 	OK          *bool               `json:"ok"`
 	Result      json.RawMessage     `json:"result"`
@@ -600,12 +766,6 @@ type apiEnvelope struct {
 }
 
 func (c *HTTPClient) doMethod(ctx context.Context, method string, payload any, out any, timeout time.Duration) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	reqCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
 	var bodyReader io.Reader
 	if payload != nil {
 		rawBody, err := json.Marshal(payload)
@@ -616,13 +776,22 @@ func (c *HTTPClient) doMethod(ctx context.Context, method string, payload any, o
 	} else {
 		bodyReader = bytes.NewReader([]byte("{}"))
 	}
+	return c.doHTTPMethod(ctx, method, "application/json", bodyReader, out, timeout)
+}
+
+func (c *HTTPClient) doHTTPMethod(ctx context.Context, method, contentType string, bodyReader io.Reader, out any, timeout time.Duration) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 
 	endpoint := fmt.Sprintf("%s/bot%s/%s", c.baseURL, c.token, method)
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bodyReader)
 	if err != nil {
 		return c.wrapTransportError(method, err)
 	}
-	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Content-Type", contentType)
 	req.Header.Set("Accept", "application/json")
 
 	resp, err := c.httpClient.Do(req)
