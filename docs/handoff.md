@@ -2,7 +2,7 @@
 
 **M12（Issue #25，A15–A17）已于 [`99ec5be`](https://github.com/JJDonald/KoiGo/commit/99ec5be) 通过 Astra 第六轮中期独立验收；M13（Issue #26，A18–A21 文字闭环）已于 [`f5ed2e7`](https://github.com/JJDonald/KoiGo/commit/f5ed2e7) 通过 Astra 第四轮独立验收；M14（Issue #27，A22–A24：延迟与下载基础 PNG、媒体投递及 `v034-bot-demo` 端到端回环演示）已于 [`6a8ac59`](https://github.com/JJDonald/KoiGo/commit/6a8ac59) 通过 Astra 第四轮独立验收（A22–A24 全部通过，M14-R01 至 R09 历轮问题全部关闭，Linux 双 `umask` 全量 Race 16/16，Issue #27 已关闭）。M12、M13、M14 均已分别完成独立验收，现以 `6a8ac59` 为已验收代码基线，准备进入 v0.3.4 综合验收（暂不进入 v0.3.5，不进行实网联调或生产部署）。**
 
-先读 [v0.3.4 开发与验收规范](v0.3.4-spec.md) 第 0–5 节，结合 [M14 使用与端到端演示说明](v0.3.4-m14-usage.md)、[M13 使用与合成演示说明](v0.3.4-m13-usage.md)、[M12 使用说明](v0.3.4-m12-usage.md)、[Koipy 指令与交互](koipy-inventory.md)、[身份权限](v0.3.2-spec.md)、[M09 指令接口](v0.3.3-m09-usage.md)、[任务计划与调度](v0.3.3-usage.md) 和 [HTTP/SSE 契约](v0.2-api.md)。
+先读 [v0.3.4 开发与验收规范](v0.3.4-spec.md) 第 0–5 节与 **[v0.3.4 统一使用手册与 A15–A24 综合验收索引](v0.3.4-usage.md)**，结合 [M14 使用与端到端演示说明](v0.3.4-m14-usage.md)、[M13 使用与合成演示说明](v0.3.4-m13-usage.md)、[M12 使用说明](v0.3.4-m12-usage.md)、[Koipy 指令与交互](koipy-inventory.md)、[身份权限](v0.3.2-spec.md)、[M09 指令接口](v0.3.3-m09-usage.md)、[任务计划与调度](v0.3.3-usage.md) 和 [HTTP/SSE 契约](v0.2-api.md)。
 
 |任务|交付与验收|开工条件|
 |---|---|---|
