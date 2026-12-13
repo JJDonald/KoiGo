@@ -1,21 +1,21 @@
 # 开发交接：v0.3.4 · Telegram 测试机器人
 
-**Neon 当前只开发 M12（A15–A17）。** 从最新 `main` 拉取本规范，已验收代码基线为 [`760050e`](https://github.com/JJDonald/KoiGo/commit/760050e)。交付 M12 后暂停，等待 Astra 中期独立验收，不提前实施 M13/M14。
+**M12（Issue #25，A15–A17）已于 [`99ec5be`](https://github.com/JJDonald/KoiGo/commit/99ec5be) 通过 Astra 第六轮中期独立验收（A15–A17 全部通过，R01–R06 全部关闭，Linux 双 umask 全量 Race 15/15 通过）。当前正式进入 M13（Issue #26，A18–A21）开发阶段**，已验收代码基线为 `99ec5be`。本轮只开发 M13（文字闭环），交付后停下等待 Astra 独立验收，暂不进入 M14（图片绘制与图片发送）。
 
-先读 [v0.3.4 开发与验收规范](v0.3.4-spec.md) 第 0–2、5–6 节，结合 [Koipy 指令与交互](koipy-inventory.md)、[身份权限](v0.3.2-spec.md)、[M09 指令接口](v0.3.3-m09-usage.md)、[任务计划与调度](v0.3.3-usage.md) 和 [HTTP/SSE 契约](v0.2-api.md)。
+先读 [v0.3.4 开发与验收规范](v0.3.4-spec.md) 第 0–3、5 节，结合 [M12 使用说明](v0.3.4-m12-usage.md)、[Koipy 指令与交互](koipy-inventory.md)、[身份权限](v0.3.2-spec.md)、[M09 指令接口](v0.3.3-m09-usage.md)、[任务计划与调度](v0.3.3-usage.md) 和 [HTTP/SSE 契约](v0.2-api.md)。
 
 |任务|交付与验收|开工条件|
 |---|---|---|
-|M12 · A15–A17|`serve` 可选 Bot 入口、可信身份、基本命令、安全确认更新、本人按钮与会话。用本机 Bot API 替身演示，测速指令止于 M09 候选预览。|**本机回环交付及 R01–R06 加固完成，暂停等待 Astra 独立复验**|
-|M13 · A18–A21|补齐选择、同一计划确认与准入、共享事件流和队列、取消、撤权及恢复。先交付文字闭环。|M12 中期验收通过后|
-|M14 · A22–A24|延迟与下载基础 PNG、媒体投递及端到端回环演示。|M13 完成并单独提交后|
+|M12 · A15–A17|`serve` 可选 Bot 入口、可信身份、基本命令、安全确认更新、本人按钮与会话。用本机 Bot API 替身演示，测速指令止于 M09 候选预览。|**已于 `99ec5be` 通过 Astra 第六轮中期独立验收（A15–A17 全通过，R01–R06 全关闭，Issue #25 已关闭）**|
+|M13 · A18–A21|正式配置驱动后端注册、缺项多选补全、受控读取、同一计划确认与准入、共享事件流和队列、取消、撤权、恢复与安全文字结果回传。|**进行中（Issue #26），基线 `99ec5be`**|
+|M14 · A22–A24|延迟与下载基础 PNG、媒体投递及端到端回环演示。|M13 完成并通过独立验收后|
 
-- M12 不读取订阅、不测速、不计费、不绘图。不接触真实 Token、Webhook、菜单、生产库或真实网络资源。测试仅用合成配置、隔离库和本机回环。独立实网联调、真实下载及部署均需另行授权。
-- 各任务分别提交 SHA、演示命令、结果、未覆盖项及规范 §5.1 的构建、静态检查和 Linux 双 umask Race 回归。M14 完成后停下等待综合独立验收。
+- M13 完整复用 M07、M09、M10、M11、M12 模块与安全契约，禁止接入真实 Bot Token、真实私人订阅、生产数据库及真实测速后端，不产生实际外部测速流量；测试仅用合成配置、隔离库和本机回环。独立实网联调、真实下载及部署均需另行授权。
+- 各任务分别提交 SHA、演示命令、结果、未覆盖项及规范 §5.1 的构建、静态检查和 Linux 双 umask Race 回归。M13 完成后停下等待 Astra 独立验收，不提前开发 M14。
 
-### v0.3.4 M12 交付进度（Issue #25，A15–A17 及 R01–R06 加固已完成，等待 Astra 独立复验）
+### v0.3.4 M12 已验收记录（Issue #25 已关闭，基线 `99ec5be`）
 
-> **停步与安全边界声明**：M12 实现、第一轮审阅 R01–R05、第二轮审阅 R03/R04/R05/R06、第三轮审阅 R06-A/R06-B/R04-B、第四轮审阅 R06-A1/R06-A2 与第五轮审阅 R06-A3 跨回复类型 429 截止时间统一加固（SQLite schema 保持增量 v7 零结构变更：统一 `telegram_origin_receipts` 与 `telegram_send_backoffs` 同原始消息 `retry_not_before` 契约，100% 无损兼容 v1–v6 升级）及本机回环验证已完成（最终集成提交 SHA 随交付说明报告），**到此暂停等待 Astra 独立复验**；**未进入 M13/M14**，不读取外部订阅、不调用 `getFile`、不创建测速任务、不扣减配额、不出图；全程仅使用合成配置、隔离临时库与 `127.0.0.1` 本机回环 Bot API 替身，**未接入真实 Telegram 或生产环境，不代表生产上线或实网联调批准**。
+> **验收与安全边界声明**：M12 实现及六轮审阅加固（A15–A17 全部通过、R01–R06 全部关闭，含第五轮 R06-A3 跨回复类型 429 截止时间统一加固，SQLite schema 保持增量 v7 零结构变更、100% 无损兼容 v1–v6 升级，连续两次限流、两次异常退出、双向权限切换及 Linux 双 umask 全量 Race 15/15 通过）已于 **`99ec5be`** 正式通过 Astra 中期独立验收，Issue #25 已关闭。全部 M12 验收仅基于合成配置、隔离临时库与 `127.0.0.1` 本机回环 Bot API 替身，**未接入真实 Telegram 或生产环境，不代表生产上线或实网联调批准**。M13 开发必须完整保留 M12 已验收的全部功能与安全契约。
 
 - **文档与合成样例**：[v0.3.4 M12 使用与回环演示说明](v0.3.4-m12-usage.md)（已同步 §1.3 启动边界、schema v4 → v5 → v6 → v7 增量升级、R01–R06 及 R06-A1/R06-A2/R06-A3/R06-B/R04-B 说明）· [M12 本机回环演示程序](../examples/v034-m12-bot-demo/main.go)（仓库根目录直接运行 `go run ./examples/v034-m12-bot-demo`，自动清理 `0700` 临时目录，退出码 `0`）· [M12 合成服务配置示例](../examples/serve-telegram-m12.synthetic.yaml) · [M12 合成 Koipy 目录样例](../examples/koipy-m12-bot.synthetic.yaml)。
 - **A15 启动与隔离**：`internal/config/telegram_serve.go` 与 `internal/config/serve.go` 定义默认关闭的严格 `telegram` 配置契约、环境变量隔离密钥、分域 HMAC（绝不从 Bot Token 派生）、M08 关闭时独立隔离库校验及后端可选能力字段；`internal/store/telegram.go` 与增量 schema v4 → v5 → v6 → v7 新增脱敏游标、四类收据表与普通回复发送退避表 `telegram_send_backoffs`（v6 增量添加 `telegram_origin_receipts.retry_not_before` 与 `RecordTelegramOriginPreDeliveryFailure`，v7 新增独占 `rate_limited` 投递态、`RecordTelegramOriginRateLimited`、`TransitionTelegramOriginToInFlight`、`Get/Upsert/DeleteTelegramSendBackoff` 以及 R06-A3 统一原语 `GetEffectiveTelegramSendBackoff`、`ClearTelegramOriginSendBackoff` 与跨表原子迁移/单调 `MAX`，`TryClaimTelegramOriginReceiptWithLegacyScopes` 原子兼容真实 v4 升级库历史孤儿会话）；`internal/telegram/client.go` 与 `service.go` 实现受限 6 方法 Bot API 客户端（零 `deleteWebhook`/`setMyCommands`/`getFile`、禁 3xx 重定向、校验 `ok` 信封、显式区分 `ErrUncertainResponse`/`FromTelegramEnvelope`/`IsExplicitTelegramRejection` 并严格核验 `sendMessage`/`editMessageText` 返回的 `message_id` 与 `chat.id`）、`Service.Start` 只读 Bot 预检阶段 Fail-Closed 零写拒启与有序停机；`cmd/koigo/serve.go` 复用单实例锁、单次共享 `RecoverOnStartup` 与既有服务生命周期。
