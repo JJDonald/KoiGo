@@ -802,10 +802,24 @@ func TestM06_A03_IdempotencyConcurrencyRollbackRecoveryAndRevocationReplay(t *te
 			case ApplyStatusReplayed:
 				replayedCount++
 			case ApplyStatusBlocked:
-				if len(reps[i].Findings) > 0 && reps[i].Findings[0].Code == "target_locked" {
+				hasTargetLocked := false
+				var unexpectedBlockers []PlanFinding
+				for _, f := range reps[i].Findings {
+					if f.Impact == ImpactDynamicBlock || f.Impact == ImpactError || f.Severity == SeverityError {
+						if f.Code == "target_locked" && f.Impact == ImpactDynamicBlock && f.Severity == SeverityBlocker {
+							hasTargetLocked = true
+						} else {
+							unexpectedBlockers = append(unexpectedBlockers, f)
+						}
+					} else if f.Severity == SeverityBlocker && f.Impact != ImpactStaticOnlyBlock && f.Impact != ImpactDynamicQuarantine {
+						unexpectedBlockers = append(unexpectedBlockers, f)
+					}
+				}
+				if codes[i] == ExitBlocked && hasTargetLocked && len(unexpectedBlockers) == 0 {
 					lockedCount++
 				} else {
-					t.Fatalf("worker %d unexpected blocked reason: %+v", i, reps[i])
+					t.Fatalf("worker %d unexpected blocked reason (code=%d hasTargetLocked=%v unexpectedBlockers=%+v): %+v",
+						i, codes[i], hasTargetLocked, unexpectedBlockers, reps[i])
 				}
 			default:
 				t.Fatalf("worker %d unexpected status=%s code=%d rep=%+v", i, reps[i].Status, codes[i], reps[i])
