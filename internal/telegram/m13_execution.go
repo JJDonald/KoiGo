@@ -1702,6 +1702,7 @@ func newStatusPanelManager() *statusPanelManager {
 
 func (m *statusPanelManager) put(sp *statusPanel) {
 	m.mu.Lock()
+	m.pruneExpiredLocked(sp.createdAt)
 	m.panels[sp.id] = sp
 	m.mu.Unlock()
 }
@@ -1710,6 +1711,38 @@ func (m *statusPanelManager) get(id string) *statusPanel {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return m.panels[id]
+}
+
+func (m *statusPanelManager) count() int {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return len(m.panels)
+}
+
+func (m *statusPanelManager) pruneExpired(now time.Time) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.pruneExpiredLocked(now)
+}
+
+func (m *statusPanelManager) pruneExpiredLocked(now time.Time) int {
+	if now.IsZero() {
+		return 0
+	}
+	reaped := 0
+	for id, sp := range m.panels {
+		sp.mu.Lock()
+		expired := !now.Before(sp.expiresAt) && !sp.retryActive
+		if expired {
+			sp.deliveredActions = nil
+		}
+		sp.mu.Unlock()
+		if expired {
+			delete(m.panels, id)
+			reaped++
+		}
+	}
+	return reaped
 }
 
 func (m *statusPanelManager) clearAll() {

@@ -33,6 +33,7 @@ const (
 
 	defaultReceiptRetention    = 14 * 24 * time.Hour
 	defaultStartupPruneMaxRows = 200
+	defaultPagerReapInterval   = 30 * time.Second
 )
 
 var (
@@ -88,6 +89,9 @@ type ServiceOptions struct {
 	// Optional M14 rendering dependency overrides (when nil, initialized strictly from Config.ResourcesRoot & RenderLimits).
 	Renderer              *render.Renderer
 	RenderOptionsOverride *render.RenderOptions
+	OnUnitViewRendered    func(render.DesensitizedViewSummary) // optional read-only runtime view audit hook (M14-R06)
+	PagerTTL              time.Duration                        // optional on-demand result pager TTL (default 10m)
+	PagerReapInterval     time.Duration                        // optional expired pager/status panel background GC interval (default 30s)
 }
 
 // ServiceStats holds thread-safe, strictly sanitized operational counters.
@@ -200,6 +204,9 @@ type Service struct {
 	renderSpeedUnit      render.SpeedUnit
 	renderLocation       *time.Location
 	renderOptsOverride   *render.RenderOptions
+	onUnitViewRendered   func(render.DesensitizedViewSummary)
+	pagerTTL             time.Duration
+	pagerReapInterval    time.Duration
 
 	// Optional M13 execution runtime components.
 	previewOnly         bool
@@ -411,6 +418,14 @@ func NewService(opts ServiceOptions) (*Service, error) {
 		cp := *opts.RenderOptionsOverride
 		renderOptsCopy = &cp
 	}
+	pagerTTL := opts.PagerTTL
+	if pagerTTL <= 0 {
+		pagerTTL = m14PagerSessionTTL
+	}
+	pagerReapInterval := opts.PagerReapInterval
+	if pagerReapInterval <= 0 {
+		pagerReapInterval = defaultPagerReapInterval
+	}
 
 	svc := &Service{
 		cfg:                  cfg,
@@ -427,6 +442,9 @@ func NewService(opts ServiceOptions) (*Service, error) {
 		renderSpeedUnit:      speedUnit,
 		renderLocation:       renderLoc,
 		renderOptsOverride:   renderOptsCopy,
+		onUnitViewRendered:   opts.OnUnitViewRendered,
+		pagerTTL:             pagerTTL,
+		pagerReapInterval:    pagerReapInterval,
 		previewOnly:          opts.PreviewOnly,
 		admitter:             opts.Admitter,
 		scheduler:            opts.Scheduler,
@@ -591,6 +609,8 @@ func (s *Service) Start(ctx context.Context) error {
 	s.lifecycleMu.Unlock()
 
 	s.logf("startup preflight passed; polling started (offset=%d reanchor=%t)", initialOffset, initialReanchor)
+	s.bgWG.Add(1)
+	go s.runExpiredPanelReaper()
 	go s.runPoller(pollCtx, initialOffset, persistedCursorOffset, persistedLastUpdateID, hasCursor, initialReanchor, lastActivityAt)
 	return nil
 }
@@ -721,6 +741,48 @@ func (s *Service) CompatNotes() []string {
 // ActiveSessionCount returns the number of currently active in-memory interactive sessions.
 func (s *Service) ActiveSessionCount() int {
 	return s.sessions.activeCount()
+}
+
+// ActiveResultPagerCount returns the number of currently active in-memory M14 on-demand result pagers.
+func (s *Service) ActiveResultPagerCount() int {
+	if s.resultPagers == nil {
+		return 0
+	}
+	return s.resultPagers.count()
+}
+
+// ActiveStatusPanelCount returns the number of currently active in-memory /status panels.
+func (s *Service) ActiveStatusPanelCount() int {
+	if s.statusPanels == nil {
+		return 0
+	}
+	return s.statusPanels.count()
+}
+
+// runExpiredPanelReaper periodically reclaims unclicked expired result pagers and /status panels
+// without waiting for a user click (M14-R06).
+func (s *Service) runExpiredPanelReaper() {
+	defer s.bgWG.Done()
+	interval := s.pagerReapInterval
+	if interval <= 0 {
+		interval = defaultPagerReapInterval
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.subCtx.Done():
+			return
+		case <-ticker.C:
+			now := s.now()
+			if s.resultPagers != nil {
+				s.resultPagers.pruneExpired(now)
+			}
+			if s.statusPanels != nil {
+				s.statusPanels.pruneExpired(now)
+			}
+		}
+	}
 }
 
 // BotKeyHash returns the restart-stable, domain-separated keyed hash for this Bot identity.

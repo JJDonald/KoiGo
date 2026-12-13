@@ -403,6 +403,7 @@ func (f *m13FakeBotAPI) lastAnswerText() string {
 type m13CountableSourceReader struct {
 	imp          *importer.Service
 	subBodyByURL map[string][]byte
+	defaultBody  []byte
 	fetchDelay   time.Duration
 	onFetchHTTPS func(rawURL string)
 	subFetches   atomic.Int64
@@ -430,7 +431,11 @@ func (r *m13CountableSourceReader) FetchHTTPSSnapshot(ctx context.Context, _ *ac
 	}
 	body, ok := r.subBodyByURL[rawURL]
 	if !ok {
-		body = []byte(m13SyntheticNodesYAML)
+		if len(r.defaultBody) > 0 {
+			body = r.defaultBody
+		} else {
+			body = []byte(m13SyntheticNodesYAML)
+		}
 	}
 	return r.imp.ParseAndValidateDocumentSnapshot(body, hardMax)
 }

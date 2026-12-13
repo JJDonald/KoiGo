@@ -271,7 +271,9 @@ func BuildUnitView(in BuildUnitViewInput) UnitResultView {
 	sortViews := make([]command.SortSlotView, len(slots))
 	for i, sl := range slots {
 		v := command.SortSlotView{InputIndex: sl.InputIndex}
-		if sl.Status == "completed" {
+		// M14-R05 / Spec §4.1: Overall unusable slots (e.g. zero_download on a speed task even with
+		// a positive RTT) MUST sort strictly to the tail after all usable slots regardless of sort key!
+		if sl.Status == "completed" && sl.Usable {
 			if rtt, ok := extractMetricFloat(sl.Metrics, string(miaospeed.MatrixRTTPing)); ok && rtt > 0 {
 				v.RTTMs = &rtt
 			}
@@ -822,21 +824,29 @@ func FormatUnitTextPages(view UnitResultView, rowsPerPage, maxRunesPerPage int) 
 		return []string{truncateRunes(body, maxRunesPerPage)}
 	}
 
+	// Compute exact header/footer rune overhead dynamically so complete lines NEVER silently truncate!
+	sampleHdrRunes := utf8.RuneCountInString(buildHeader(999, 999))
+	footerRunes := utf8.RuneCountInString(footer)
+	rowBudget := maxRunesPerPage - sampleHdrRunes - footerRunes - 16
+	if rowBudget < 200 {
+		rowBudget = 200
+	}
 	var chunks [][]string
 	var cur []string
 	curRunes := 0
-	rowBudget := maxRunesPerPage - 1200
-	if rowBudget < 800 {
-		rowBudget = 800
-	}
 	for _, row := range formattedRows {
-		rowLen := len([]rune(row)) + 1
+		rowText := row
+		rowLen := utf8.RuneCountInString(rowText) + 1
+		if rowLen > rowBudget {
+			rowText = truncateRunes(rowText, rowBudget-1)
+			rowLen = utf8.RuneCountInString(rowText) + 1
+		}
 		if len(cur) > 0 && (len(cur) >= rowsPerPage || curRunes+rowLen > rowBudget) {
 			chunks = append(chunks, cur)
 			cur = nil
 			curRunes = 0
 		}
-		cur = append(cur, row)
+		cur = append(cur, rowText)
 		curRunes += rowLen
 	}
 	if len(cur) > 0 {
@@ -855,14 +865,25 @@ func FormatUnitTextPages(view UnitResultView, rowsPerPage, maxRunesPerPage int) 
 		if footer != "" {
 			b.WriteString(footer)
 		}
-		pages = append(pages, truncateRunes(strings.TrimSpace(b.String()), maxRunesPerPage))
+		pages = append(pages, strings.TrimSpace(b.String()))
 	}
 	return pages
 }
 
-// FormatUnitTextSlice formats a specific row range [rowStart, rowEnd) of view as one fallback text page
-// aligned with PNG pagination pageNum/totalPages so per-page render fallback matches page numbering.
+// FormatUnitTextSlice formats a specific row range [rowStart, rowEnd) of view as one fallback text page.
+// Prefer FormatUnitTextSlicePages whenever the slice may exceed maxRunes so rows are NEVER truncated (M14-R01-A).
 func FormatUnitTextSlice(view UnitResultView, pageNum, totalPages, rowStart, rowEnd, maxRunes int) string {
+	pages := FormatUnitTextSlicePages(view, pageNum, totalPages, rowStart, rowEnd, maxRunes)
+	if len(pages) == 0 {
+		return ""
+	}
+	return pages[0]
+}
+
+// FormatUnitTextSlicePages splits view.Rows[rowStart:rowEnd] strictly along COMPLETE ROW boundaries
+// into 1..K sanitized text pages each <= maxRunes, guaranteeing ZERO truncated lines and ZERO
+// silently dropped rows even when 50+ rows fall back to text (M14-R01-A).
+func FormatUnitTextSlicePages(view UnitResultView, pageNum, totalPages, rowStart, rowEnd, maxRunes int) []string {
 	if maxRunes <= 0 {
 		maxRunes = 4096
 	}
@@ -875,55 +896,114 @@ func FormatUnitTextSlice(view UnitResultView, pageNum, totalPages, rowStart, row
 	if rowStart > rowEnd {
 		rowStart = rowEnd
 	}
-	sub := view
-	sub.Rows = view.Rows[rowStart:rowEnd]
+	sliceRows := view.Rows[rowStart:rowEnd]
 	isSpeed := view.Mode == "speed"
 
-	var b strings.Builder
-	fmt.Fprintf(&b, "【%s · %s · %s · %s】\n", view.Brand, view.BackendAlias, view.ModeLabel, view.StatusLabel)
-	fmt.Fprintf(&b, "任务：%s · 有效 %d/%d · 排序：%s · 序号口径：%s",
-		view.TaskID, view.UsableCount, view.TotalCount, view.SortLabel, view.IndexLabel)
-	if totalPages > 1 {
-		fmt.Fprintf(&b, " · 第 %d/%d 页", pageNum, totalPages)
-	}
-	b.WriteByte('\n')
-	if isSpeed && view.PlanProven && view.DurationS > 0 && view.Threads > 0 {
-		fmt.Fprintf(&b, "执行参数：%d 秒 × %d 线程 · 单位：延迟 ms / 速度 %s\n", view.DurationS, view.Threads, view.SpeedUnitDesc)
-	} else if isSpeed {
-		fmt.Fprintf(&b, "单位：延迟 ms / 速度 %s\n", view.SpeedUnitDesc)
-	} else {
-		b.WriteString("单位：RTT / HTTP 均为 ms（不下载，工作量 0）\n")
-	}
-	if view.ReasonLabel != "" {
-		fmt.Fprintf(&b, "后端终态说明：%s\n", view.ReasonLabel)
-	}
-	if len(sub.Rows) == 0 {
-		b.WriteString("（本页无可展示节点记录）\n")
-	} else {
-		for _, r := range sub.Rows {
-			if isSpeed {
-				fmt.Fprintf(&b, "#%d %s | RTT %s | HTTP %s | 均速 %s | 峰值 %s | %s\n",
-					r.DisplayIndex, r.Name, r.RTT.Display, r.HTTP.Display, r.AvgSpeed.Display, r.MaxSpeed.Display, r.StatusText)
-			} else {
-				fmt.Fprintf(&b, "#%d %s | RTT %s | HTTP %s | %s\n",
-					r.DisplayIndex, r.Name, r.RTT.Display, r.HTTP.Display, r.StatusText)
-			}
+	buildHeader := func(partNum, totalParts int) string {
+		var b strings.Builder
+		fmt.Fprintf(&b, "【%s · %s · %s · %s】\n", view.Brand, view.BackendAlias, view.ModeLabel, view.StatusLabel)
+		fmt.Fprintf(&b, "任务：%s · 有效 %d/%d · 排序：%s · 序号口径：%s",
+			view.TaskID, view.UsableCount, view.TotalCount, view.SortLabel, view.IndexLabel)
+		if totalPages > 1 {
+			fmt.Fprintf(&b, " · 第 %d/%d 页", pageNum, totalPages)
 		}
+		if totalParts > 1 {
+			fmt.Fprintf(&b, "（文字分片 %d/%d）", partNum, totalParts)
+		}
+		b.WriteByte('\n')
+		if isSpeed && view.PlanProven && view.DurationS > 0 && view.Threads > 0 {
+			fmt.Fprintf(&b, "执行参数：%d 秒 × %d 线程 · 单位：延迟 ms / 速度 %s\n", view.DurationS, view.Threads, view.SpeedUnitDesc)
+		} else if isSpeed {
+			fmt.Fprintf(&b, "单位：延迟 ms / 速度 %s\n", view.SpeedUnitDesc)
+		} else {
+			b.WriteString("单位：RTT / HTTP 均为 ms（不下载，工作量 0）\n")
+		}
+		if view.ReasonLabel != "" {
+			fmt.Fprintf(&b, "后端终态说明：%s\n", view.ReasonLabel)
+		}
+		return b.String()
 	}
+
+	var footerB strings.Builder
 	if view.HasCostSummary {
 		if view.CostMismatch {
-			fmt.Fprintf(&b, "本后端账目：计划 %d 节点 / %d 工作 · 结算 %d 节点 / %d 工作（%s）\n",
+			fmt.Fprintf(&footerB, "本后端账目：计划 %d 节点 / %d 工作 · 结算 %d 节点 / %d 工作（%s）\n",
 				view.PlannedNodes, view.PlannedWork, view.SettledNodes, view.SettledWork, view.QuotaState)
 		} else {
-			fmt.Fprintf(&b, "本后端账目：计划 %d 节点 / %d 工作 · 状态 %s\n",
+			fmt.Fprintf(&footerB, "本后端账目：计划 %d 节点 / %d 工作 · 状态 %s\n",
 				view.PlannedNodes, view.PlannedWork, view.QuotaState)
 		}
 	}
 	if view.HasUDP && view.UDPNote != "" {
-		b.WriteString("注：" + view.UDPNote + "。\n")
+		footerB.WriteString("注：" + view.UDPNote + "。\n")
 	}
-	fmt.Fprintf(&b, "统计时间：%s %s", view.TimestampText, view.TimezoneName)
-	return truncateRunes(strings.TrimSpace(b.String()), maxRunes)
+	fmt.Fprintf(&footerB, "统计时间：%s %s", view.TimestampText, view.TimezoneName)
+	footer := strings.TrimSpace(footerB.String())
+
+	if len(sliceRows) == 0 {
+		body := buildHeader(1, 1) + "（本页无可展示节点记录）"
+		if footer != "" {
+			body += "\n" + footer
+		}
+		return []string{truncateRunes(strings.TrimSpace(body), maxRunes)}
+	}
+
+	formatted := make([]string, 0, len(sliceRows))
+	for _, r := range sliceRows {
+		if isSpeed {
+			formatted = append(formatted, fmt.Sprintf("#%d %s | RTT %s | HTTP %s | 均速 %s | 峰值 %s | %s",
+				r.DisplayIndex, r.Name, r.RTT.Display, r.HTTP.Display, r.AvgSpeed.Display, r.MaxSpeed.Display, r.StatusText))
+		} else {
+			formatted = append(formatted, fmt.Sprintf("#%d %s | RTT %s | HTTP %s | %s",
+				r.DisplayIndex, r.Name, r.RTT.Display, r.HTTP.Display, r.StatusText))
+		}
+	}
+
+	// Calculate exact overhead using worst-case multi-part header + footer so every assembled page <= maxRunes.
+	sampleHdrRunes := utf8.RuneCountInString(buildHeader(99, 99))
+	footerRunes := utf8.RuneCountInString(footer)
+	rowBudget := maxRunes - sampleHdrRunes - footerRunes - 16
+	if rowBudget < 200 {
+		rowBudget = 200
+	}
+
+	var chunks [][]string
+	var cur []string
+	curRunes := 0
+	for _, row := range formatted {
+		rowText := row
+		rowLen := utf8.RuneCountInString(rowText) + 1
+		if rowLen > rowBudget {
+			rowText = truncateRunes(rowText, rowBudget-1)
+			rowLen = utf8.RuneCountInString(rowText) + 1
+		}
+		if len(cur) > 0 && curRunes+rowLen > rowBudget {
+			chunks = append(chunks, cur)
+			cur = nil
+			curRunes = 0
+		}
+		cur = append(cur, rowText)
+		curRunes += rowLen
+	}
+	if len(cur) > 0 {
+		chunks = append(chunks, cur)
+	}
+
+	totalParts := len(chunks)
+	out := make([]string, 0, totalParts)
+	for i, ch := range chunks {
+		var b strings.Builder
+		b.WriteString(buildHeader(i+1, totalParts))
+		for _, row := range ch {
+			b.WriteString(row)
+			b.WriteByte('\n')
+		}
+		if footer != "" {
+			b.WriteString(footer)
+		}
+		out = append(out, strings.TrimSpace(b.String()))
+	}
+	return out
 }
 
 // FormatTaskStatusCN returns the localized Chinese label for a store.TaskStatus.
@@ -1016,27 +1096,38 @@ func FormatSortModeCN(mode string) string {
 
 // DesensitizedRowSummary is a safe non-secret snapshot of one rendered row for A22 verification.
 type DesensitizedRowSummary struct {
-	DisplayIndex  int    `json:"display_index"`
-	InputIndex    int    `json:"input_index"`
-	Name          string `json:"name"`
-	RTT           string `json:"rtt"`
-	HTTP          string `json:"http"`
-	AvgSpeed      string `json:"avg_speed,omitempty"`
-	MaxSpeed      string `json:"max_speed,omitempty"`
-	SparkValidPts int    `json:"spark_valid_pts,omitempty"`
-	SparkGapPts   int    `json:"spark_gap_pts,omitempty"`
-	Status        string `json:"status"`
+	DisplayIndex  int      `json:"display_index"`
+	InputIndex    int      `json:"input_index"`
+	OriginalIndex *int     `json:"original_index,omitempty"`
+	Usable        bool     `json:"usable"`
+	SlotStatus    string   `json:"slot_status"`
+	Name          string   `json:"name"`
+	RTT           string   `json:"rtt"`
+	RawRTTMs      *float64 `json:"raw_rtt_ms,omitempty"`
+	HTTP          string   `json:"http"`
+	RawHTTPMs     *float64 `json:"raw_http_ms,omitempty"`
+	AvgSpeed      string   `json:"avg_speed,omitempty"`
+	RawAvgBps     *float64 `json:"raw_avg_bps,omitempty"`
+	MaxSpeed      string   `json:"max_speed,omitempty"`
+	RawMaxBps     *float64 `json:"raw_max_bps,omitempty"`
+	SparkValidPts int      `json:"spark_valid_pts,omitempty"`
+	SparkGapPts   int      `json:"spark_gap_pts,omitempty"`
+	Status        string   `json:"status"`
 }
 
-// DesensitizedViewSummary exposes the exact desensitized rendering input for A22 verification
+// DesensitizedViewSummary exposes the exact desensitized rendering input for A22/M14-R06 verification
 // (never relying solely on PNG byte hashes to verify rendered content).
 type DesensitizedViewSummary struct {
 	TaskID         string                   `json:"task_id"`
+	UnitID         string                   `json:"unit_id,omitempty"`
 	BackendAlias   string                   `json:"backend_alias"`
 	Mode           string                   `json:"mode"`
 	Status         string                   `json:"status"`
 	SortMode       string                   `json:"sort_mode"`
+	SortProven     bool                     `json:"sort_proven"`
+	IndexProven    bool                     `json:"index_proven"`
 	IndexLabel     string                   `json:"index_label"`
+	PlanProven     bool                     `json:"plan_proven"`
 	SpeedUnit      string                   `json:"speed_unit,omitempty"`
 	UsableCount    int                      `json:"usable_count"`
 	TotalCount     int                      `json:"total_count"`
@@ -1055,29 +1146,52 @@ func (v UnitResultView) Summary() DesensitizedViewSummary {
 	for _, r := range v.Rows {
 		validPts := countValidSamples(r.SpeedSeries)
 		gapPts := len(r.SpeedSeries) - validPts
+		var origCopy *int
+		if r.OriginalIndex != nil {
+			o := *r.OriginalIndex
+			origCopy = &o
+		}
+		copyFloat := func(p *float64) *float64 {
+			if p == nil {
+				return nil
+			}
+			f := *p
+			return &f
+		}
 		row := DesensitizedRowSummary{
 			DisplayIndex:  r.DisplayIndex,
 			InputIndex:    r.InputIndex,
+			OriginalIndex: origCopy,
+			Usable:        r.Usable,
+			SlotStatus:    r.SlotStatus,
 			Name:          r.Name,
 			RTT:           r.RTT.Display,
+			RawRTTMs:      copyFloat(r.RTT.Raw),
 			HTTP:          r.HTTP.Display,
+			RawHTTPMs:     copyFloat(r.HTTP.Raw),
 			SparkValidPts: validPts,
 			SparkGapPts:   gapPts,
 			Status:        r.StatusText,
 		}
 		if v.Mode == "speed" {
 			row.AvgSpeed = r.AvgSpeed.Display
+			row.RawAvgBps = copyFloat(r.AvgSpeed.Raw)
 			row.MaxSpeed = r.MaxSpeed.Display
+			row.RawMaxBps = copyFloat(r.MaxSpeed.Raw)
 		}
 		rows = append(rows, row)
 	}
 	out := DesensitizedViewSummary{
 		TaskID:         v.TaskID,
+		UnitID:         v.UnitID,
 		BackendAlias:   v.BackendAlias,
 		Mode:           v.Mode,
 		Status:         string(v.Status),
 		SortMode:       v.SortMode,
+		SortProven:     v.SortProven,
+		IndexProven:    v.IndexProven,
 		IndexLabel:     v.IndexLabel,
+		PlanProven:     v.PlanProven,
 		UsableCount:    v.UsableCount,
 		TotalCount:     v.TotalCount,
 		HasDisplayable: v.HasDisplayableData,

@@ -705,3 +705,237 @@ func TestRenderPNGDecodeTruncationPaginationLimitsAndPool(t *testing.T) {
 		t.Fatalf("pool(1) peak concurrency = %d, want 1", peak.Load())
 	}
 }
+
+func TestM14_R05_UnusableZeroDownloadSortedToTailOnRTTSort(t *testing.T) {
+	fin := time.Date(2026, 12, 13, 12, 40, 0, 0, time.UTC)
+	// Exact Astra M14-R05 counterexample:
+	// Download task sorted by RTT ascending; node 0 has usable=false, zero_download, RTT=22ms
+	// while normal usable nodes have RTT=45ms and RTT=70ms.
+	unit := store.UnitSnapshot{
+		ID:         "unit_r05",
+		BackendID:  "beA",
+		Status:     store.TaskSucceeded,
+		ReasonCode: "",
+		Stats:      store.UnitPublicStats{TotalNodes: 3, CompletedSlots: 3, UsableSlots: 2},
+		Slots: []store.SlotSnapshot{
+			{
+				InputIndex: 0,
+				Name:       "零下载快RTT节点",
+				Status:     "completed",
+				Usable:     false,
+				ReasonCode: miaospeed.ReasonZeroDownload,
+				Metrics: []store.PublicMetric{
+					{Type: string(miaospeed.MatrixRTTPing), Value: uint16(22), Quality: "valid"},
+					{Type: string(miaospeed.MatrixHTTPPing), Value: uint16(40), Quality: "valid"},
+					{Type: string(miaospeed.MatrixAverageSpeed), Value: uint64(0), Quality: "no_data", Reason: miaospeed.ReasonZeroDownload},
+					{Type: string(miaospeed.MatrixMaxSpeed), Value: uint64(0), Quality: "no_data", Reason: miaospeed.ReasonZeroDownload},
+				},
+			},
+			{
+				InputIndex: 1,
+				Name:       "可用慢节点",
+				Status:     "completed",
+				Usable:     true,
+				Metrics: []store.PublicMetric{
+					{Type: string(miaospeed.MatrixRTTPing), Value: uint16(70), Quality: "valid"},
+					{Type: string(miaospeed.MatrixHTTPPing), Value: uint16(120), Quality: "valid"},
+					{Type: string(miaospeed.MatrixAverageSpeed), Value: uint64(15_000_000), Quality: "valid"},
+					{Type: string(miaospeed.MatrixMaxSpeed), Value: uint64(22_000_000), Quality: "valid"},
+				},
+			},
+			{
+				InputIndex: 2,
+				Name:       "可用快节点",
+				Status:     "completed",
+				Usable:     true,
+				Metrics: []store.PublicMetric{
+					{Type: string(miaospeed.MatrixRTTPing), Value: uint16(45), Quality: "valid"},
+					{Type: string(miaospeed.MatrixHTTPPing), Value: uint16(85), Quality: "valid"},
+					{Type: string(miaospeed.MatrixAverageSpeed), Value: uint64(20_000_000), Quality: "valid"},
+					{Type: string(miaospeed.MatrixMaxSpeed), Value: uint64(30_000_000), Quality: "valid"},
+				},
+			},
+		},
+	}
+	snap := &store.TaskSnapshot{
+		ID:         "task_r05",
+		Status:     store.TaskSucceeded,
+		Mode:       "speed",
+		CreatedAt:  fin.Add(-5 * time.Second),
+		FinishedAt: &fin,
+		Units:      []store.UnitSnapshot{unit},
+	}
+
+	view := BuildUnitView(BuildUnitViewInput{
+		Snapshot:   snap,
+		Unit:       unit,
+		SortMode:   command.SortRTTAsc,
+		SortProven: true,
+	})
+	if len(view.Rows) != 3 {
+		t.Fatalf("len(Rows) = %d, want 3", len(view.Rows))
+	}
+	wantInputs := []int{2, 1, 0}
+	for i, want := range wantInputs {
+		if view.Rows[i].InputIndex != want {
+			t.Fatalf("row[%d] got input=%d (%s, usable=%v, rtt=%s), want input=%d; full rows=%+v",
+				i, view.Rows[i].InputIndex, view.Rows[i].Name, view.Rows[i].Usable, view.Rows[i].RTT.Display, want, view.Summary().Rows)
+		}
+	}
+	if view.Rows[2].Usable || view.Rows[2].RTT.Display != "22ms" || view.Rows[2].AvgSpeed.Display != "0.00 MB/s(无效)" {
+		t.Fatalf("tail unusable row unexpected: %+v", view.Rows[2])
+	}
+
+	// Verify HTTP ascending also keeps overall unusable zero_download node strictly at tail.
+	viewHTTP := BuildUnitView(BuildUnitViewInput{
+		Snapshot:   snap,
+		Unit:       unit,
+		SortMode:   command.SortHTTPAsc,
+		SortProven: true,
+	})
+	if viewHTTP.Rows[0].InputIndex != 2 || viewHTTP.Rows[1].InputIndex != 1 || viewHTTP.Rows[2].InputIndex != 0 {
+		t.Fatalf("HTTP sort placed unusable zero_download ahead of usable nodes: %+v", viewHTTP.Summary().Rows)
+	}
+
+	// Verify ping task where a slot is usable (HTTP=50ms valid) even with RTT=0 still ranks properly on HTTP sort,
+	// while going to tail on RTT sort (because RTT metric itself is non-positive).
+	pingUnit := store.UnitSnapshot{
+		ID:        "unit_r05_ping",
+		BackendID: "beA",
+		Status:    store.TaskSucceeded,
+		Stats:     store.UnitPublicStats{TotalNodes: 2, CompletedSlots: 2, UsableSlots: 2},
+		Slots: []store.SlotSnapshot{
+			{
+				InputIndex: 0,
+				Name:       "仅HTTP可用节点",
+				Status:     "completed",
+				Usable:     true,
+				Metrics: []store.PublicMetric{
+					{Type: string(miaospeed.MatrixRTTPing), Value: uint16(0), Quality: "no_data", Reason: miaospeed.ReasonZeroLatency},
+					{Type: string(miaospeed.MatrixHTTPPing), Value: uint16(50), Quality: "valid"},
+				},
+			},
+			{
+				InputIndex: 1,
+				Name:       "双延迟可用节点",
+				Status:     "completed",
+				Usable:     true,
+				Metrics: []store.PublicMetric{
+					{Type: string(miaospeed.MatrixRTTPing), Value: uint16(35), Quality: "valid"},
+					{Type: string(miaospeed.MatrixHTTPPing), Value: uint16(90), Quality: "valid"},
+				},
+			},
+		},
+	}
+	pingSnap := *snap
+	pingSnap.Mode = "ping"
+	pingSnap.Units = []store.UnitSnapshot{pingUnit}
+	vpHTTP := BuildUnitView(BuildUnitViewInput{Snapshot: &pingSnap, Unit: pingUnit, SortMode: command.SortHTTPAsc, SortProven: true})
+	if vpHTTP.Rows[0].InputIndex != 0 || vpHTTP.Rows[1].InputIndex != 1 {
+		t.Fatalf("ping HTTP sort failed: %+v", vpHTTP.Summary().Rows)
+	}
+	vpRTT := BuildUnitView(BuildUnitViewInput{Snapshot: &pingSnap, Unit: pingUnit, SortMode: command.SortRTTAsc, SortProven: true})
+	if vpRTT.Rows[0].InputIndex != 1 || vpRTT.Rows[1].InputIndex != 0 {
+		t.Fatalf("ping RTT sort failed: %+v", vpRTT.Summary().Rows)
+	}
+}
+
+func TestM14_R01_RepaginateFromIndexAndCompleteLineTextSplit(t *testing.T) {
+	fin := time.Date(2026, 12, 13, 12, 45, 0, 0, time.UTC)
+	slots := make([]store.SlotSnapshot, 100)
+	for i := 0; i < 100; i++ {
+		slots[i] = store.SlotSnapshot{
+			InputIndex: i,
+			Name:       strings.Repeat("中文测速节点标签", 4) + "_" + string(rune('A'+(i%26))) + "_" + strings.Repeat("0123456789", 2),
+			Status:     "completed",
+			Usable:     true,
+			Metrics: []store.PublicMetric{
+				{Type: string(miaospeed.MatrixRTTPing), Value: uint16(20 + i), Quality: "valid"},
+				{Type: string(miaospeed.MatrixHTTPPing), Value: uint16(50 + i), Quality: "valid"},
+				{Type: string(miaospeed.MatrixAverageSpeed), Value: uint64(10_000_000 + i*100_000), Quality: "valid"},
+				{Type: string(miaospeed.MatrixMaxSpeed), Value: uint64(20_000_000 + i*100_000), Quality: "valid"},
+			},
+		}
+	}
+	unit := store.UnitSnapshot{
+		ID:        "unit_100",
+		BackendID: "beA",
+		Status:    store.TaskSucceeded,
+		Stats:     store.UnitPublicStats{TotalNodes: 100, CompletedSlots: 100, UsableSlots: 100},
+		Slots:     slots,
+	}
+	snap := &store.TaskSnapshot{
+		ID:         "task_r01_100",
+		Status:     store.TaskSucceeded,
+		Mode:       "speed",
+		CreatedAt:  fin.Add(-10 * time.Second),
+		FinishedAt: &fin,
+		Units:      []store.UnitSnapshot{unit},
+	}
+	view := BuildUnitView(BuildUnitViewInput{
+		Snapshot:   snap,
+		Unit:       unit,
+		SortMode:   command.SortOrigin,
+		SortProven: true,
+	})
+
+	// 1. RepaginateFromIndex on page 2 (curIdx=1) preserves page 1 [0..50) and splits [50..100) into [50..75) and [75..100).
+	opts := DefaultRenderOptions()
+	opts.RowsPerPage = 50
+	plans, err := PlanPagination(view, opts)
+	if err != nil || len(plans) != 2 {
+		t.Fatalf("initial PlanPagination(50): err=%v len=%d", err, len(plans))
+	}
+	rep, err := RepaginateFromIndex(view, plans, 1, 25, opts)
+	if err != nil {
+		t.Fatalf("RepaginateFromIndex: %v", err)
+	}
+	if len(rep) != 3 {
+		t.Fatalf("len(rep) = %d, want 3", len(rep))
+	}
+	if rep[0].RowStart != 0 || rep[0].RowEnd != 50 ||
+		rep[1].RowStart != 50 || rep[1].RowEnd != 75 || rep[1].PageNum != 2 || rep[1].TotalPages != 3 ||
+		rep[2].RowStart != 75 || rep[2].RowEnd != 100 || rep[2].PageNum != 3 || rep[2].TotalPages != 3 {
+		t.Fatalf("unexpected repaginated plans: %+v", rep)
+	}
+
+	// 2. FormatUnitTextSlicePages on 50 long rows [50..100) MUST split along COMPLETE ROW boundaries
+	// into >= 2 chunks, each <= 4096 runes, with ZERO truncated lines and ZERO missing rows #51..#100!
+	chunks := FormatUnitTextSlicePages(view, 2, 2, 50, 100, 4096)
+	if len(chunks) < 2 {
+		t.Fatalf("expected >= 2 text chunks for 50 long rows, got %d", len(chunks))
+	}
+	seenRows := make(map[int]bool, 50)
+	for ci, ch := range chunks {
+		if rc := utf8.RuneCountInString(ch); rc > 4096 {
+			t.Fatalf("chunk[%d] exceeded 4096 runes: %d", ci, rc)
+		}
+		if !strings.Contains(ch, "文字分片") {
+			t.Fatalf("chunk[%d] missing 文字分片 header: %s", ci, ch)
+		}
+		for _, line := range strings.Split(ch, "\n") {
+			if !strings.HasPrefix(line, "#") {
+				continue
+			}
+			// Every row line MUST be complete (end with "| 可用", NEVER cut mid-line!).
+			if !strings.HasSuffix(line, "| 可用") {
+				t.Fatalf("chunk[%d] contains truncated row line: %q", ci, line)
+			}
+			var idx int
+			if _, sErr := strings.CutPrefix(line, "#"); sErr {
+				fields := strings.Fields(line[1:])
+				if len(fields) > 0 {
+					for _, chNum := range fields[0] {
+						idx = idx*10 + int(chNum-'0')
+					}
+					seenRows[idx] = true
+				}
+			}
+		}
+	}
+	for wantIdx := 51; wantIdx <= 100; wantIdx++ {
+		if !seenRows[wantIdx] {
+			t.Fatalf("row #%d missing after FormatUnitTextSlicePages (seen %d/50 rows)", wantIdx, len(seenRows))
+		}
+	}
+}

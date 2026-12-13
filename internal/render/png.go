@@ -240,6 +240,58 @@ func PlanPagination(view UnitResultView, opts RenderOptions) ([]PagePlan, error)
 	return plans, nil
 }
 
+// PlanSlicePagination plans PNG pages for view.Rows[startRow:] using opts (typically with a reduced
+// RowsPerPage), assigning sequential 1-based PageNum starting at startPageNum and TotalPages =
+// (startPageNum - 1) + len(newPlans), while enforcing MaxWidth, MaxHeight, and MaxPixelsPerPage
+// BEFORE allocating any canvas (M14-R01-A/B).
+func PlanSlicePagination(view UnitResultView, startRow int, startPageNum int, opts RenderOptions) ([]PagePlan, error) {
+	if startRow < 0 || startRow >= len(view.Rows) {
+		return nil, ErrNoDisplayableUnitData
+	}
+	if startPageNum < 1 {
+		startPageNum = 1
+	}
+	sub := view
+	sub.Rows = view.Rows[startRow:]
+	subPlans, err := PlanPagination(sub, opts)
+	if err != nil {
+		return nil, err
+	}
+	newTotal := (startPageNum - 1) + len(subPlans)
+	out := make([]PagePlan, len(subPlans))
+	for i, sp := range subPlans {
+		sp.PageNum = startPageNum + i
+		sp.TotalPages = newTotal
+		sp.RowStart += startRow
+		sp.RowEnd += startRow
+		out[i] = sp
+	}
+	return out, nil
+}
+
+// RepaginateFromIndex preserves already-emitted prefix plans[:curIdx] unchanged and re-plans
+// all remaining rows view.Rows[plans[curIdx].RowStart:] using newRowsPerPage while strictly
+// re-validating MaxWidth, MaxHeight, and MaxPixelsPerPage BEFORE allocating any canvas (M14-R01-A/B).
+func RepaginateFromIndex(view UnitResultView, plans []PagePlan, curIdx int, newRowsPerPage int, opts RenderOptions) ([]PagePlan, error) {
+	if curIdx < 0 || curIdx >= len(plans) {
+		return nil, ErrDimensionExceeded
+	}
+	if newRowsPerPage < 1 {
+		newRowsPerPage = 1
+	}
+	opts = normalizeRenderOptions(opts)
+	opts.RowsPerPage = newRowsPerPage
+
+	subPlans, err := PlanSlicePagination(view, plans[curIdx].RowStart, curIdx+1, opts)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]PagePlan, 0, curIdx+len(subPlans))
+	out = append(out, plans[:curIdx]...)
+	out = append(out, subPlans...)
+	return out, nil
+}
+
 // RenderPage renders ONE pre-planned page inside the bounded render pool into an in-memory PNG.
 func (r *Renderer) RenderPage(ctx context.Context, view UnitResultView, plan PagePlan, opts RenderOptions) (RenderedPage, error) {
 	if !r.Ready() {

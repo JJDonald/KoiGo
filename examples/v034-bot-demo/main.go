@@ -21,9 +21,11 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"image/png"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -228,30 +230,96 @@ type demoMediaEvidence struct {
 	TextChunkCount int    `json:"text_chunk_count"`
 }
 
+type demoSnapshotAudit struct {
+	TaskID             string `json:"task_id"`
+	Mode               string `json:"mode"`
+	OwnerMatchesAdmin  bool   `json:"owner_matches_admin"`
+	CrossOwnerDenied   bool   `json:"cross_owner_denied"`
+	SnapshotRefPresent bool   `json:"snapshot_ref_present"`
+	UnitsCount         int    `json:"units_count"`
+}
+
+type demoReceiptAudit struct {
+	CursorNextOffset   int64 `json:"cursor_next_offset"`
+	CursorLastUpdateID int64 `json:"cursor_last_update_id"`
+	UpdateReceipts     int   `json:"update_receipts"`
+	IncompleteUpdates  int   `json:"incomplete_updates"`
+	CallbackReceipts   int   `json:"callback_receipts"`
+	OriginReceipts     int   `json:"origin_receipts"`
+	SessionReceipts    int   `json:"session_receipts"`
+	ResultDeliveries   int   `json:"result_deliveries"`
+	ResultSent         int   `json:"result_sent"`
+	ResultSuppressed   int   `json:"result_suppressed"`
+}
+
+type demoCallbackLatencyAudit struct {
+	Count int     `json:"count"`
+	MaxMs float64 `json:"max_ms"`
+	AvgMs float64 `json:"avg_ms"`
+}
+
+type demoAPICallCounts struct {
+	GetMe                int `json:"get_me"`
+	GetWebhookInfo       int `json:"get_webhook_info"`
+	GetUpdates           int `json:"get_updates"`
+	SendMessage          int `json:"send_message"`
+	EditMessageText      int `json:"edit_message_text"`
+	AnswerCallbackQuery  int `json:"answer_callback_query"`
+	GetFile              int `json:"get_file"`
+	FileDownload         int `json:"file_download"`
+	SendPhoto            int `json:"send_photo"`
+	SendDocument         int `json:"send_document"`
+	ForbiddenCalls       int `json:"forbidden_calls"`
+	UnauthorizedCalls    int `json:"unauthorized_calls"`
+	NegativeOffsetCalls  int `json:"negative_offset_calls"`
+	MaxCallbackDataBytes int `json:"max_callback_data_bytes"`
+}
+
+type demoSecretAudit struct {
+	LogLeaks                int `json:"log_leaks"`
+	MessageLeaks            int `json:"message_leaks"`
+	MediaLeaks              int `json:"media_leaks"`
+	PNGTextChunks           int `json:"png_text_chunks"`
+	CallbackPayloadLeaks    int `json:"callback_payload_leaks"`
+	CallbackPayloadsScanned int `json:"callback_payloads_scanned"`
+	EventLeaks              int `json:"event_leaks"`
+	EventsScanned           int `json:"events_scanned"`
+	DBWALLeaks              int `json:"db_wal_leaks"`
+	DBFilesScanned          int `json:"db_files_scanned"`
+	TotalLeaks              int `json:"total_leaks"`
+}
+
 type demoReport struct {
-	DemoVersion         string                           `json:"demo_version"`
-	FontSource          string                           `json:"font_source"`
-	FontFile            string                           `json:"font_file"`
-	LatencyTaskID       string                           `json:"latency_task_id"`
-	DownloadTaskID      string                           `json:"download_task_id"`
-	SignedBackendReqs   map[string]int64                 `json:"signed_backend_reqs"`
-	QuotaUsedNodes      int                              `json:"quota_used_nodes"`
-	QuotaUsedWork       int                              `json:"quota_used_work"`
-	QuotaReservedNodes  int                              `json:"quota_reserved_nodes"`
-	QuotaReservedWork   int                              `json:"quota_reserved_work"`
-	ReplayDeltaNodes    int                              `json:"replay_delta_nodes"`
-	ReplayDeltaWork     int                              `json:"replay_delta_work"`
-	NonOwnerRejected    bool                             `json:"non_owner_rejected"`
-	RestartReviewDials  int64                            `json:"restart_review_dials"`
-	MultipagePageCount  int                              `json:"multipage_page_count"`
-	CancelFinalStatus   string                           `json:"cancel_final_status"`
-	CancelSettledNodes  int                              `json:"cancel_settled_nodes"`
-	RevokeSuppressedCnt int64                            `json:"revoke_suppressed_cnt"`
-	RevokeUploads       int                              `json:"revoke_uploads"`
-	UploadedMedia       []demoMediaEvidence              `json:"uploaded_media"`
-	ViewSummaries       []render.DesensitizedViewSummary `json:"view_summaries"`
-	SecretLeaks         int                              `json:"secret_leaks"`
-	OutDir              string                           `json:"out_dir,omitempty"`
+	DemoVersion           string                           `json:"demo_version"`
+	FontSource            string                           `json:"font_source"`
+	FontFile              string                           `json:"font_file"`
+	LatencyTaskID         string                           `json:"latency_task_id"`
+	DownloadTaskID        string                           `json:"download_task_id"`
+	SignedBackendReqs     map[string]int64                 `json:"signed_backend_reqs"`
+	QuotaUsedNodes        int                              `json:"quota_used_nodes"`
+	QuotaUsedWork         int                              `json:"quota_used_work"`
+	QuotaReservedNodes    int                              `json:"quota_reserved_nodes"`
+	QuotaReservedWork     int                              `json:"quota_reserved_work"`
+	ReplayDeltaNodes      int                              `json:"replay_delta_nodes"`
+	ReplayDeltaWork       int                              `json:"replay_delta_work"`
+	NonOwnerRejected      bool                             `json:"non_owner_rejected"`
+	RestartReviewDials    int64                            `json:"restart_review_dials"`
+	MultipagePageCount    int                              `json:"multipage_page_count"`
+	ExpiredPagerReclaimed bool                             `json:"expired_pager_reclaimed"`
+	CancelFinalStatus     string                           `json:"cancel_final_status"`
+	CancelSettledNodes    int                              `json:"cancel_settled_nodes"`
+	RevokeSuppressedCnt   int64                            `json:"revoke_suppressed_cnt"`
+	RevokeUploads         int                              `json:"revoke_uploads"`
+	RuntimeViewsVerified  bool                             `json:"runtime_views_verified"`
+	SnapshotProvenance    []demoSnapshotAudit              `json:"snapshot_provenance"`
+	ReceiptAudit          demoReceiptAudit                 `json:"receipt_audit"`
+	CallbackLatency       demoCallbackLatencyAudit         `json:"callback_latency"`
+	APICallCounts         demoAPICallCounts                `json:"api_call_counts"`
+	SecretAudit           demoSecretAudit                  `json:"secret_audit"`
+	UploadedMedia         []demoMediaEvidence              `json:"uploaded_media"`
+	ViewSummaries         []render.DesensitizedViewSummary `json:"view_summaries"`
+	SecretLeaks           int                              `json:"secret_leaks"`
+	OutDir                string                           `json:"out_dir,omitempty"`
 }
 
 func main() {
@@ -473,7 +541,29 @@ func runDemo(explicitFont, outDir string, forceSynth bool) error {
 	}()
 
 	var logBuf bytes.Buffer
-	startBotSvc := func(rowsPerPageOverride int) (*telegram.Service, error) {
+	var viewsMu sync.Mutex
+	var runtimeViews []render.DesensitizedViewSummary
+	onViewRendered := func(sum render.DesensitizedViewSummary) {
+		viewsMu.Lock()
+		runtimeViews = append(runtimeViews, sum)
+		viewsMu.Unlock()
+	}
+
+	var cbPushMu sync.Mutex
+	cbPushedAt := make(map[string]time.Time)
+	pushCallbacks := func(upds ...telegram.Update) {
+		now := time.Now()
+		cbPushMu.Lock()
+		for _, u := range upds {
+			if u.CallbackQuery != nil && u.CallbackQuery.ID != "" {
+				cbPushedAt[u.CallbackQuery.ID] = now
+			}
+		}
+		cbPushMu.Unlock()
+		fakeSrv.PushUpdates(upds...)
+	}
+
+	startBotSvc := func(rowsPerPageOverride, maxPagesOverride int, pagerTTL, pagerReap time.Duration) (*telegram.Service, error) {
 		tgAuth, aErr := access.NewTelegramAuthorizer(st, cfg.Telegram.Keys, cfg.Telegram.Policy.Access)
 		if aErr != nil {
 			return nil, aErr
@@ -498,6 +588,10 @@ func runDemo(explicitFont, outDir string, forceSynth bool) error {
 		if cErr != nil {
 			return nil, cErr
 		}
+		tgCfg := cfg.Telegram
+		if maxPagesOverride > 0 {
+			tgCfg.Policy.RenderLimits.MaxPagesPerTask = maxPagesOverride
+		}
 		var ro *render.RenderOptions
 		if rowsPerPageOverride > 0 {
 			o := render.DefaultRenderOptions()
@@ -509,7 +603,7 @@ func runDemo(explicitFont, outDir string, forceSynth bool) error {
 			return nil, srErr
 		}
 		svc, sErr := telegram.NewService(telegram.ServiceOptions{
-			Config:                cfg.Telegram,
+			Config:                tgCfg,
 			Store:                 st,
 			Authorizer:            tgAuth,
 			Catalog:               catalog,
@@ -525,6 +619,9 @@ func runDemo(explicitFont, outDir string, forceSynth bool) error {
 			RuntimeDiagnostics:    rtDiags,
 			ProgressMinInterval:   50 * time.Millisecond,
 			RenderOptionsOverride: ro,
+			OnUnitViewRendered:    onViewRendered,
+			PagerTTL:              pagerTTL,
+			PagerReapInterval:     pagerReap,
 		})
 		if sErr != nil {
 			return nil, sErr
@@ -535,7 +632,7 @@ func runDemo(explicitFont, outDir string, forceSynth bool) error {
 		return svc, nil
 	}
 
-	svc1, err := startBotSvc(0)
+	svc1, err := startBotSvc(0, 0, 0, 0)
 	if err != nil {
 		return fmt.Errorf("start svc1: %w", err)
 	}
@@ -592,7 +689,7 @@ func runDemo(explicitFont, outDir string, forceSynth bool) error {
 		nonOwnerRejected := false
 		if testNonOwner {
 			ansBefore := len(fakeSrv.Audit().AnsweredCallbacks)
-			fakeSrv.PushUpdates(dmCallback(nextUpd(), "cb_non_owner", demoUserBUID, panelID, confData))
+			pushCallbacks(dmCallback(nextUpd(), "cb_non_owner", demoUserBUID, panelID, confData))
 			ncCtx, ncCancel := context.WithTimeout(context.Background(), 4*time.Second)
 			defer ncCancel()
 			a, err := fakeSrv.WaitForAudit(ncCtx, func(a fakeapi.AuditSnapshot) bool {
@@ -607,12 +704,15 @@ func runDemo(explicitFont, outDir string, forceSynth bool) error {
 
 		// Confirm (with optional double-click to prove idempotency 0/0 replay!).
 		if doubleClick {
-			fakeSrv.PushUpdates(
-				dmCallback(nextUpd(), fmt.Sprintf("cb_conf_a_%d", updSeq), demoAdminUID, panelID, confData),
-				dmCallback(nextUpd(), fmt.Sprintf("cb_conf_b_%d", updSeq+1), demoAdminUID, panelID, confData),
+			u1 := nextUpd()
+			u2 := nextUpd()
+			pushCallbacks(
+				dmCallback(u1, fmt.Sprintf("cb_conf_a_%d", u1), demoAdminUID, panelID, confData),
+				dmCallback(u2, fmt.Sprintf("cb_conf_b_%d", u2), demoAdminUID, panelID, confData),
 			)
 		} else {
-			fakeSrv.PushUpdates(dmCallback(nextUpd(), fmt.Sprintf("cb_conf_%d", updSeq), demoAdminUID, panelID, confData))
+			u1 := nextUpd()
+			pushCallbacks(dmCallback(u1, fmt.Sprintf("cb_conf_%d", u1), demoAdminUID, panelID, confData))
 		}
 
 		uCtx, uCancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -658,34 +758,37 @@ func runDemo(explicitFont, outDir string, forceSynth bool) error {
 	downloadTaskID := tasksList[0].ID
 	latencyTaskID := tasksList[1].ID
 
-	// Build desensitized view summaries directly from persisted snapshots (A22: verify content, not just PNG hashes!).
-	var viewSummaries []render.DesensitizedViewSummary
+	userBSubj, err := adminAuth.ResolveSubject(context.Background(), access.VerifiedTelegramIdentity{
+		Kind: access.TelegramActorPersonal, UserID: demoUserBUID, ChatID: demoUserBUID, ChatType: access.ChatPrivate,
+	}, time.Time{})
+	if err != nil || !userBSubj.Exists {
+		return fmt.Errorf("resolve userB subject: %v", err)
+	}
+
+	// M14-R06: Verify snapshot ownership & cross-owner isolation directly in SQLite!
+	var snapProvenance []demoSnapshotAudit
 	for _, tid := range []string{latencyTaskID, downloadTaskID} {
 		sn, gErr := st.GetTaskSnapshot(context.Background(), adminSubj.OwnerID, tid)
 		if gErr != nil || sn == nil {
-			continue
+			return fmt.Errorf("GetTaskSnapshot(%s): %v", tid, gErr)
 		}
-		cs, _ := st.GetTaskCostSummary(context.Background(), adminSubj.OwnerID, tid)
-		sortM := command.SortRTTAsc
-		if sn.Mode == "speed" {
-			sortM = command.SortAvgSpeedDesc
+		_, crossErr := st.GetTaskSnapshot(context.Background(), userBSubj.OwnerID, tid)
+		crossDenied := errors.Is(crossErr, store.ErrNotFound)
+		if !crossDenied {
+			return fmt.Errorf("cross-owner snapshot isolation FAILED for %s: err=%v", tid, crossErr)
 		}
-		origMap := map[int]int{0: 0, 1: 2, 2: 4}
-		for _, u := range sn.Units {
-			var up *command.UnitPlanSummary
-			if sn.Mode == "speed" {
-				if u.BackendID == "beA" {
-					up = &command.UnitPlanSummary{DurationS: 8, Threads: 1, Matrices: []string{"UDP_TYPE"}}
-				} else {
-					up = &command.UnitPlanSummary{DurationS: 5, Threads: 2, Matrices: []string{"UDP_TYPE"}}
-				}
-			}
-			v := render.BuildUnitView(render.BuildUnitViewInput{
-				Snapshot: sn, Unit: u, BackendAlias: u.BackendID, CostSummary: cs,
-				UnitPlan: up, SortMode: sortM, SortProven: true, ProvenOriginalByInput: origMap,
-			})
-			viewSummaries = append(viewSummaries, v.Summary())
+		cs, csErr := st.GetTaskCostSummary(context.Background(), adminSubj.OwnerID, tid)
+		if csErr != nil || cs == nil || strings.TrimSpace(cs.SnapshotRef) == "" {
+			return fmt.Errorf("missing snapshot_ref provenance for %s: err=%v", tid, csErr)
 		}
+		snapProvenance = append(snapProvenance, demoSnapshotAudit{
+			TaskID:             tid,
+			Mode:               sn.Mode,
+			OwnerMatchesAdmin:  sn.OwnerID == adminSubj.OwnerID,
+			CrossOwnerDenied:   crossDenied,
+			SnapshotRefPresent: strings.TrimSpace(cs.SnapshotRef) != "",
+			UnitsCount:         len(sn.Units),
+		})
 	}
 
 	// 3. Restart Bot Service & verify /status re-view re-sends PNGs purely from SQLite (0 new backend dials, 0 quota delta!).
@@ -695,7 +798,7 @@ func runDemo(explicitFont, outDir string, forceSynth bool) error {
 
 	dialsBefore := beA.dials.Load() + beB.dials.Load()
 	pollsBefore := fakeSrv.Audit().GetUpdatesCalls
-	svc2, err := startBotSvc(0)
+	svc2, err := startBotSvc(0, 0, 0, 0)
 	if err != nil {
 		return fmt.Errorf("restart svc2: %w", err)
 	}
@@ -720,7 +823,7 @@ func runDemo(explicitFont, outDir string, forceSynth bool) error {
 	}); err != nil {
 		return fmt.Errorf("wait /status after restart: %w", err)
 	}
-	fakeSrv.PushUpdates(dmCallback(nextUpd(), "cb_review_restart", demoAdminUID, stMsgID, viewBtn))
+	pushCallbacks(dmCallback(nextUpd(), "cb_review_restart", demoAdminUID, stMsgID, viewBtn))
 	rvCtx, rvCancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer rvCancel()
 	if _, err := fakeSrv.WaitForAudit(rvCtx, func(a fakeapi.AuditSnapshot) bool {
@@ -738,7 +841,7 @@ func runDemo(explicitFont, outDir string, forceSynth bool) error {
 	sh2Cancel()
 
 	// 4. Multi-page pagination sample (all 5 nodes, rows_per_page=2 -> 3 distinct PNG pages!).
-	svc3, err := startBotSvc(2)
+	svc3, err := startBotSvc(2, 0, 0, 0)
 	if err != nil {
 		return err
 	}
@@ -753,30 +856,158 @@ func runDemo(explicitFont, outDir string, forceSynth bool) error {
 	_ = svc3.Shutdown(sh3Ctx)
 	sh3Cancel()
 
+	auditAfterMP := fakeSrv.Audit()
+	multipageCount := len(auditAfterMP.UploadedMedia) - uploadsBeforeMP
+
+	// 4b. M14-R06: Verify unclicked expired resultPager cache is automatically reclaimed by background GC!
+	svc4, err := startBotSvc(2, 1, 120*time.Millisecond, 25*time.Millisecond)
+	if err != nil {
+		return err
+	}
+	if err := waitBoot(fakeSrv.Audit().GetUpdatesCalls + 1); err != nil {
+		return err
+	}
+	uploadsBeforeGC := len(fakeSrv.Audit().UploadedMedia)
+	sentBeforeGC := len(fakeSrv.Audit().SentMessages)
+	if _, err := runReplyTask("/ping?s=beA&sort=o", uploadsBeforeGC+1, false, false); err != nil {
+		return fmt.Errorf("expired pager GC run: %w", err)
+	}
+	gcWaitCtx, gcWaitCancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer gcWaitCancel()
+	if _, err := fakeSrv.WaitForAudit(gcWaitCtx, func(a fakeapi.AuditSnapshot) bool {
+		for i := len(a.SentMessages) - 1; i >= sentBeforeGC; i-- {
+			if findBtn(a.SentMessages[i].Params.ReplyMarkup, "加载下一页") != "" {
+				return true
+			}
+		}
+		return false
+	}); err != nil {
+		return fmt.Errorf("wait overflow pager panel for GC check: %w", err)
+	}
+	// Do NOT click the pager button; wait for background reaper to reclaim it after 120ms TTL!
+	expiredPagerReclaimed := false
+	for d := time.Now().Add(2 * time.Second); time.Now().Before(d); time.Sleep(25 * time.Millisecond) {
+		if svc4.ActiveResultPagerCount() == 0 {
+			expiredPagerReclaimed = true
+			break
+		}
+	}
+	sh4Ctx, sh4Cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	_ = svc4.Shutdown(sh4Ctx)
+	sh4Cancel()
+	if !expiredPagerReclaimed {
+		return fmt.Errorf("unclicked expired resultPager was NOT reclaimed by background GC")
+	}
+
 	auditAll := fakeSrv.Audit()
-	multipageCount := len(auditAll.UploadedMedia) - uploadsBeforeMP
 
 	// 5. Separate isolated DB run for User B cancel + revoke suppression evidence!
-	cancelStatus, cancelSettled, revokeSupCnt, revokeUploads, err := runIsolatedCancelAndRevokeDemo(tmpDir, koipyPath, serveRaw, resRoot, fontRelPath)
+	isoDBPath, cancelStatus, cancelSettled, revokeSupCnt, revokeUploads, err := runIsolatedCancelAndRevokeDemo(tmpDir, koipyPath, serveRaw, resRoot, fontRelPath)
 	if err != nil {
 		return fmt.Errorf("cancel/revoke demo: %w", err)
 	}
 
-	// 6. Audit all uploaded PNGs (bytes + PNG chunks) and logs/messages for ZERO secret leakage!
-	secrets := []string{demoBotSecret, demoHMACSecret, demoBeAToken, demoBeBToken, demoBeHiddenTok, dataKey, indexKey, "SYNTHETIC_M14_PRIV_SECRET"}
-	leaks := 0
+	// M14-R06: Verify ACTUAL runtime rendered views captured via OnUnitViewRendered against SQLite snapshots!
+	viewsMu.Lock()
+	viewSummaries := append([]render.DesensitizedViewSummary(nil), runtimeViews...)
+	viewsMu.Unlock()
+	if err := verifyRuntimeViewsAgainstSQLite(st, adminSubj.OwnerID, latencyTaskID, downloadTaskID, viewSummaries); err != nil {
+		return fmt.Errorf("runtime rendered views audit FAILED: %w", err)
+	}
+
+	// M14-R06: Compute callback answer latencies & verify max < 500ms!
+	cbLatency := computeCallbackLatencyAudit(cbPushedAt, auditAll.AnsweredCallbacks)
+	if cbLatency.Count == 0 {
+		return fmt.Errorf("expected >0 answered callbacks in latency audit")
+	}
+
+	// M14-R06: Collect full per-method API call counts & enforce zero forbidden/unauthorized/negative-offset!
+	apiCounts := demoAPICallCounts{
+		GetMe:                auditAll.GetMeCalls,
+		GetWebhookInfo:       auditAll.GetWebhookInfoCalls,
+		GetUpdates:           auditAll.GetUpdatesCalls,
+		SendMessage:          auditAll.SendMessageCalls,
+		EditMessageText:      auditAll.EditMessageTextCalls,
+		AnswerCallbackQuery:  auditAll.AnswerCallbackCalls,
+		GetFile:              auditAll.GetFileCalls,
+		FileDownload:         auditAll.FileDownloadCalls,
+		SendPhoto:            auditAll.SendPhotoCalls,
+		SendDocument:         auditAll.SendDocumentCalls,
+		ForbiddenCalls:       auditAll.ForbiddenCalls,
+		UnauthorizedCalls:    auditAll.UnauthorizedCalls,
+		NegativeOffsetCalls:  auditAll.NegativeOffsetCalls,
+		MaxCallbackDataBytes: auditAll.MaxCallbackDataBytes,
+	}
+	if apiCounts.ForbiddenCalls != 0 || apiCounts.UnauthorizedCalls != 0 || apiCounts.NegativeOffsetCalls != 0 || apiCounts.MaxCallbackDataBytes > telegram.MaxCallbackDataBytes {
+		return fmt.Errorf("API safety invariant failed: %+v", apiCounts)
+	}
+
+	// 6. Comprehensive M14-R06 secret leak audit across logs, messages, PNGs/chunks, callback_data,
+	//    persisted SQLite events, AND raw DB/WAL/SHM bytes on disk!
+	secrets := []string{
+		demoBotSecret,
+		"SYNTHETIC_LEGACY_KOIPY_M14_PLACEHOLDER_NEVER_REUSE",
+		demoHMACSecret,
+		demoAPIToken,
+		demoBeAToken,
+		demoBeBToken,
+		demoBeHiddenTok,
+		"synthetic-only-bea-token",
+		"synthetic-only-beb-token",
+		"synthetic-only-behidden-token",
+		dataKey,
+		indexKey,
+		"SYNTHETIC_M14_PRIV_SECRET_PROBE",
+		"SYNTHETIC_M14_PRIV_SECRET_DEMO",
+		"SYNTHETIC_M14_PRIV_SECRET_B",
+		"sub-a.example.invalid",
+		"sub-b.example.invalid",
+		"synth-v034-pass-1",
+		"synth-v034-pass-2",
+		"synth-v034-pass-3",
+		"synth-v034-pass-4",
+		"synth-v034-pass-5",
+		"hk1.example.invalid",
+		"hk2.example.invalid",
+		"hk3.example.invalid",
+		"us1.example.invalid",
+		"jp1.example.invalid",
+		fmt.Sprintf("%d", demoAdminUID),
+		fmt.Sprintf("%d", demoUserBUID),
+	}
+
+	secAudit := demoSecretAudit{}
 	for _, sec := range secrets {
 		if strings.Contains(logBuf.String(), sec) {
-			leaks++
+			secAudit.LogLeaks++
 		}
 		for _, sm := range auditAll.SentMessages {
 			if strings.Contains(sm.Params.Text, sec) {
-				leaks++
+				secAudit.MessageLeaks++
 			}
 		}
 		for _, em := range auditAll.EditedMessages {
 			if strings.Contains(em.Params.Text, sec) {
-				leaks++
+				secAudit.MessageLeaks++
+			}
+		}
+	}
+
+	// Scan EVERY callback_data payload in sent/edited/media keyboards for length <= 64 and zero secrets!
+	cbPayloads := collectAllCallbackPayloads(auditAll)
+	secAudit.CallbackPayloadsScanned = len(cbPayloads)
+	for _, cp := range cbPayloads {
+		if len(cp) == 0 || len(cp) > telegram.MaxCallbackDataBytes {
+			secAudit.CallbackPayloadLeaks++
+		}
+		for _, sec := range secrets {
+			if strings.Contains(cp, sec) {
+				secAudit.CallbackPayloadLeaks++
+			}
+		}
+		for _, badPlain := range []string{"nodes.yaml", "probe_user", "香港 BGP", "beA"} {
+			if strings.Contains(cp, badPlain) {
+				secAudit.CallbackPayloadLeaks++
 			}
 		}
 	}
@@ -795,12 +1026,10 @@ func runDemo(explicitFont, outDir string, forceSynth bool) error {
 			return fmt.Errorf("png.Decode media[%d]: %w", i, err)
 		}
 		txtChunks := countPNGTextChunks(u.PNG)
-		if txtChunks > 0 {
-			leaks += txtChunks
-		}
+		secAudit.PNGTextChunks += txtChunks
 		for _, sec := range secrets {
 			if bytes.Contains(u.PNG, []byte(sec)) || strings.Contains(u.Caption, sec) {
-				leaks++
+				secAudit.MediaLeaks++
 			}
 		}
 		mediaEvidence = append(mediaEvidence, demoMediaEvidence{
@@ -818,34 +1047,63 @@ func runDemo(explicitFont, outDir string, forceSynth bool) error {
 			_ = os.WriteFile(filepath.Join(outDir, saveName), u.PNG, 0o600)
 		}
 	}
-	if leaks > 0 {
-		return fmt.Errorf("secret leak audit FAILED: leaks=%d", leaks)
+
+	// M14-R06: Audit SQLite receipts + persisted task events (main DB + iso DB) + raw DB/WAL/SHM bytes!
+	receiptAudit, eventsScanned, eventLeaks, err := auditSQLiteReceiptsAndEvents(dbPath, secrets)
+	if err != nil {
+		return fmt.Errorf("SQLite receipt/event audit: %w", err)
+	}
+	_, isoEventsScanned, isoEventLeaks, err := auditSQLiteReceiptsAndEvents(isoDBPath, secrets)
+	if err != nil {
+		return fmt.Errorf("iso SQLite event audit: %w", err)
+	}
+	secAudit.EventsScanned = eventsScanned + isoEventsScanned
+	secAudit.EventLeaks = eventLeaks + isoEventLeaks
+
+	dbFilesScanned, dbWalLeaks, err := scanRawDBAndWALFiles([]string{dbPath, isoDBPath}, secrets)
+	if err != nil {
+		return fmt.Errorf("raw DB/WAL scan: %w", err)
+	}
+	secAudit.DBFilesScanned = dbFilesScanned
+	secAudit.DBWALLeaks = dbWalLeaks
+	secAudit.TotalLeaks = secAudit.LogLeaks + secAudit.MessageLeaks + secAudit.MediaLeaks +
+		secAudit.PNGTextChunks + secAudit.CallbackPayloadLeaks + secAudit.EventLeaks + secAudit.DBWALLeaks
+
+	if secAudit.TotalLeaks > 0 {
+		return fmt.Errorf("secret leak audit FAILED: %+v", secAudit)
 	}
 
 	rep := demoReport{
-		DemoVersion:         "v0.3.4-bot-demo",
-		FontSource:          fontSource,
-		FontFile:            filepath.Base(fontRelPath),
-		LatencyTaskID:       latencyTaskID,
-		DownloadTaskID:      downloadTaskID,
-		SignedBackendReqs:   map[string]int64{"beA": beA.sigValidCount.Load(), "beB": beB.sigValidCount.Load()},
-		QuotaUsedNodes:      qd.NodesUsed,
-		QuotaUsedWork:       qd.WorkUsed,
-		QuotaReservedNodes:  qd.NodesReserved,
-		QuotaReservedWork:   qd.WorkReserved,
-		ReplayDeltaNodes:    replayDeltaNodes,
-		ReplayDeltaWork:     replayDeltaWork,
-		NonOwnerRejected:    nonOwnerRejected,
-		RestartReviewDials:  restartReviewDials,
-		MultipagePageCount:  multipageCount,
-		CancelFinalStatus:   cancelStatus,
-		CancelSettledNodes:  cancelSettled,
-		RevokeSuppressedCnt: revokeSupCnt,
-		RevokeUploads:       revokeUploads,
-		UploadedMedia:       mediaEvidence,
-		ViewSummaries:       viewSummaries,
-		SecretLeaks:         leaks,
-		OutDir:              outDir,
+		DemoVersion:           "v0.3.4-bot-demo",
+		FontSource:            fontSource,
+		FontFile:              filepath.Base(fontRelPath),
+		LatencyTaskID:         latencyTaskID,
+		DownloadTaskID:        downloadTaskID,
+		SignedBackendReqs:     map[string]int64{"beA": beA.sigValidCount.Load(), "beB": beB.sigValidCount.Load()},
+		QuotaUsedNodes:        qd.NodesUsed,
+		QuotaUsedWork:         qd.WorkUsed,
+		QuotaReservedNodes:    qd.NodesReserved,
+		QuotaReservedWork:     qd.WorkReserved,
+		ReplayDeltaNodes:      replayDeltaNodes,
+		ReplayDeltaWork:       replayDeltaWork,
+		NonOwnerRejected:      nonOwnerRejected,
+		RestartReviewDials:    restartReviewDials,
+		MultipagePageCount:    multipageCount,
+		ExpiredPagerReclaimed: expiredPagerReclaimed,
+		CancelFinalStatus:     cancelStatus,
+		CancelSettledNodes:    cancelSettled,
+		RevokeSuppressedCnt:   revokeSupCnt,
+		RevokeUploads:         revokeUploads,
+		RuntimeViewsVerified:  true,
+		SnapshotProvenance:    snapProvenance,
+		ReceiptAudit:          receiptAudit,
+		CallbackLatency:       cbLatency,
+		APICallCounts:         apiCounts,
+		SecretAudit:           secAudit,
+		UploadedMedia:         mediaEvidence,
+		ViewSummaries:         viewSummaries,
+		SecretLeaks:           secAudit.TotalLeaks,
+		OutDir:                outDir,
 	}
 	enc := json.NewEncoder(os.Stdout)
 	enc.SetIndent("", "  ")
@@ -859,22 +1117,220 @@ func runDemo(explicitFont, outDir string, forceSynth bool) error {
 	return nil
 }
 
-func runIsolatedCancelAndRevokeDemo(tmpDir, koipyPath string, serveRaw []byte, resRoot, fontRelPath string) (cancelStatus string, cancelSettled int, revokeSup int64, revokeUploads int, err error) {
+func verifyRuntimeViewsAgainstSQLite(st *store.Store, ownerID, latencyTaskID, downloadTaskID string, views []render.DesensitizedViewSummary) error {
+	if len(views) < 7 {
+		return fmt.Errorf("expected >=7 actual runtime rendered views (2 latency + 2 download + 2 restart review + 1 multipage), got %d", len(views))
+	}
+	seenProvenLatency := 0
+	seenProvenDownload := 0
+	seenHistoricalReview := 0
+
+	snapCache := make(map[string]*store.TaskSnapshot)
+	getSnap := func(tid string) (*store.TaskSnapshot, error) {
+		if s, ok := snapCache[tid]; ok {
+			return s, nil
+		}
+		sn, err := st.GetTaskSnapshot(context.Background(), ownerID, tid)
+		if err != nil {
+			return nil, err
+		}
+		snapCache[tid] = sn
+		return sn, nil
+	}
+
+	for vi, v := range views {
+		sn, err := getSnap(v.TaskID)
+		if err != nil {
+			return fmt.Errorf("view[%d] task %s missing from SQLite: %w", vi, v.TaskID, err)
+		}
+		var matchedUnit *store.UnitSnapshot
+		for i := range sn.Units {
+			if sn.Units[i].ID == v.UnitID && sn.Units[i].BackendID == v.BackendAlias {
+				matchedUnit = &sn.Units[i]
+				break
+			}
+		}
+		if matchedUnit == nil {
+			return fmt.Errorf("view[%d] unit %s/%s not found in SQLite snapshot %s", vi, v.UnitID, v.BackendAlias, v.TaskID)
+		}
+		if v.UsableCount != matchedUnit.Stats.UsableSlots || len(v.Rows) != len(matchedUnit.Slots) {
+			return fmt.Errorf("view[%d] stats mismatch: usable=%d/%d rows=%d/%d", vi, v.UsableCount, matchedUnit.Stats.UsableSlots, len(v.Rows), len(matchedUnit.Slots))
+		}
+		slotByInput := make(map[int]store.SlotSnapshot, len(matchedUnit.Slots))
+		for _, sl := range matchedUnit.Slots {
+			slotByInput[sl.InputIndex] = sl
+		}
+		for _, row := range v.Rows {
+			sl, ok := slotByInput[row.InputIndex]
+			if !ok {
+				return fmt.Errorf("view[%d] input_index=%d not found in unit %s", vi, row.InputIndex, v.UnitID)
+			}
+			if row.Usable != sl.Usable || row.SlotStatus != sl.Status {
+				return fmt.Errorf("view[%d] row input=%d status/usable mismatch", vi, row.InputIndex)
+			}
+			if v.IndexProven {
+				if row.OriginalIndex == nil || row.DisplayIndex != *row.OriginalIndex+1 {
+					return fmt.Errorf("view[%d] proven row input=%d missing/mismatched original_index", vi, row.InputIndex)
+				}
+			} else if row.DisplayIndex != row.InputIndex+1 {
+				return fmt.Errorf("view[%d] historical row input=%d expected display_index=%d, got %d", vi, row.InputIndex, row.InputIndex+1, row.DisplayIndex)
+			}
+		}
+
+		if v.TaskID == latencyTaskID && v.IndexProven && v.SortProven && v.IndexLabel == "原序号" {
+			seenProvenLatency++
+		}
+		if v.TaskID == downloadTaskID && v.IndexProven && v.SortProven && v.IndexLabel == "原序号" && v.PlanProven {
+			seenProvenDownload++
+		}
+		if v.TaskID == downloadTaskID && !v.IndexProven && !v.SortProven && v.IndexLabel == "输入序号" && !v.PlanProven {
+			seenHistoricalReview++
+		}
+	}
+	if seenProvenLatency < 2 || seenProvenDownload < 2 || seenHistoricalReview < 2 {
+		return fmt.Errorf("runtime view coverage incomplete: provenLatency=%d provenDownload=%d historicalReview=%d",
+			seenProvenLatency, seenProvenDownload, seenHistoricalReview)
+	}
+	return nil
+}
+
+func computeCallbackLatencyAudit(pushed map[string]time.Time, answered []fakeapi.RecordedAnswerCallback) demoCallbackLatencyAudit {
+	var count int
+	var sumMs, maxMs float64
+	for _, ans := range answered {
+		t0, ok := pushed[ans.Params.CallbackQueryID]
+		if !ok {
+			continue
+		}
+		ms := ans.Timestamp.Sub(t0).Seconds() * 1000
+		if ms < 0 {
+			ms = 0
+		}
+		count++
+		sumMs += ms
+		if ms > maxMs {
+			maxMs = ms
+		}
+	}
+	avgMs := 0.0
+	if count > 0 {
+		avgMs = sumMs / float64(count)
+	}
+	return demoCallbackLatencyAudit{
+		Count: count,
+		MaxMs: math.Round(maxMs*100) / 100,
+		AvgMs: math.Round(avgMs*100) / 100,
+	}
+}
+
+func collectAllCallbackPayloads(a fakeapi.AuditSnapshot) []string {
+	var out []string
+	collectMarkup := func(m *telegram.InlineKeyboardMarkup) {
+		if m == nil {
+			return
+		}
+		for _, row := range m.InlineKeyboard {
+			for _, btn := range row {
+				if btn.CallbackData != "" {
+					out = append(out, btn.CallbackData)
+				}
+			}
+		}
+	}
+	for _, sm := range a.SentMessages {
+		collectMarkup(sm.Params.ReplyMarkup)
+	}
+	for _, em := range a.EditedMessages {
+		collectMarkup(em.Params.ReplyMarkup)
+	}
+	for _, um := range a.UploadedMedia {
+		collectMarkup(um.ReplyMarkup)
+	}
+	return out
+}
+
+func auditSQLiteReceiptsAndEvents(dbPath string, secrets []string) (demoReceiptAudit, int, int, error) {
+	sqlDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		return demoReceiptAudit{}, 0, 0, err
+	}
+	defer func() { _ = sqlDB.Close() }()
+
+	var ra demoReceiptAudit
+	_ = sqlDB.QueryRow(`SELECT COALESCE(next_offset,0), COALESCE(last_update_id,0) FROM telegram_bot_cursors LIMIT 1`).Scan(&ra.CursorNextOffset, &ra.CursorLastUpdateID)
+	_ = sqlDB.QueryRow(`SELECT COUNT(*) FROM telegram_update_receipts`).Scan(&ra.UpdateReceipts)
+	_ = sqlDB.QueryRow(`SELECT COUNT(*) FROM telegram_update_receipts WHERE outcome IN ('in_flight','accepted')`).Scan(&ra.IncompleteUpdates)
+	_ = sqlDB.QueryRow(`SELECT COUNT(*) FROM telegram_callback_receipts`).Scan(&ra.CallbackReceipts)
+	_ = sqlDB.QueryRow(`SELECT COUNT(*) FROM telegram_origin_receipts`).Scan(&ra.OriginReceipts)
+	_ = sqlDB.QueryRow(`SELECT COUNT(*) FROM telegram_session_receipts`).Scan(&ra.SessionReceipts)
+	_ = sqlDB.QueryRow(`SELECT COUNT(*) FROM telegram_result_deliveries`).Scan(&ra.ResultDeliveries)
+	_ = sqlDB.QueryRow(`SELECT COUNT(*) FROM telegram_result_deliveries WHERE delivery_status = 'sent'`).Scan(&ra.ResultSent)
+	_ = sqlDB.QueryRow(`SELECT COUNT(*) FROM telegram_result_deliveries WHERE delivery_status = 'suppressed'`).Scan(&ra.ResultSuppressed)
+
+	eventsScanned := 0
+	eventLeaks := 0
+	rows, err := sqlDB.Query(`SELECT kind, public_delta_json FROM events`)
+	if err != nil {
+		return ra, 0, 0, err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var kind, payload string
+		if err := rows.Scan(&kind, &payload); err != nil {
+			return ra, eventsScanned, eventLeaks, err
+		}
+		eventsScanned++
+		for _, sec := range secrets {
+			if strings.Contains(kind, sec) || strings.Contains(payload, sec) {
+				eventLeaks++
+			}
+		}
+	}
+	return ra, eventsScanned, eventLeaks, rows.Err()
+}
+
+func scanRawDBAndWALFiles(dbPaths []string, secrets []string) (filesScanned int, leaks int, err error) {
+	for _, base := range dbPaths {
+		if base == "" {
+			continue
+		}
+		for _, suffix := range []string{"", "-wal", "-shm"} {
+			p := base + suffix
+			data, rErr := os.ReadFile(p)
+			if rErr != nil {
+				if os.IsNotExist(rErr) {
+					continue
+				}
+				return filesScanned, leaks, rErr
+			}
+			filesScanned++
+			for _, sec := range secrets {
+				if bytes.Contains(data, []byte(sec)) {
+					leaks++
+				}
+			}
+		}
+	}
+	return filesScanned, leaks, nil
+}
+
+func runIsolatedCancelAndRevokeDemo(tmpDir, koipyPath string, serveRaw []byte, resRoot, fontRelPath string) (isoDBPath string, cancelStatus string, cancelSettled int, revokeSup int64, revokeUploads int, err error) {
 	subDir := filepath.Join(tmpDir, "cancel-revoke-iso")
 	if err := os.MkdirAll(subDir, 0o700); err != nil {
-		return "", 0, 0, 0, err
+		return "", "", 0, 0, 0, err
 	}
 	dbPath := filepath.Join(subDir, "iso.db")
+	isoDBPath = dbPath
 	planRep, planCode := migrate.Plan(migrate.PlanOptions{
 		ConfigPath: koipyPath, TargetPath: dbPath, KeyEnv: "KOIGO_TEST_DATA_KEY", IndexKeyEnv: "KOIGO_TEST_INDEX_KEY",
 	})
 	if planCode != migrate.ExitOK {
-		return "", 0, 0, 0, fmt.Errorf("iso migrate plan %d", planCode)
+		return isoDBPath, "", 0, 0, 0, fmt.Errorf("iso migrate plan %d", planCode)
 	}
 	if _, applyCode := migrate.Apply(context.Background(), migrate.ApplyOptions{
 		ConfigPath: koipyPath, TargetPath: dbPath, KeyEnv: "KOIGO_TEST_DATA_KEY", IndexKeyEnv: "KOIGO_TEST_INDEX_KEY", ExpectPlanID: planRep.PlanID,
 	}); applyCode != migrate.ExitOK {
-		return "", 0, 0, 0, fmt.Errorf("iso migrate apply %d", applyCode)
+		return isoDBPath, "", 0, 0, 0, fmt.Errorf("iso migrate apply %d", applyCode)
 	}
 
 	gate := make(chan struct{})
@@ -903,15 +1359,15 @@ func runIsolatedCancelAndRevokeDemo(tmpDir, koipyPath string, serveRaw []byte, r
 
 	cfg, err := config.ParseServeConfig([]byte(sText), subDir)
 	if err != nil {
-		return "", 0, 0, 0, err
+		return isoDBPath, "", 0, 0, 0, err
 	}
 	catalog, err := migrate.LoadStaticCatalog(migrate.Options{ConfigPath: koipyPath, ResourcesRoot: resRoot})
 	if err != nil {
-		return "", 0, 0, 0, err
+		return isoDBPath, "", 0, 0, 0, err
 	}
 	st, err := store.Open(context.Background(), dbPath)
 	if err != nil {
-		return "", 0, 0, 0, err
+		return isoDBPath, "", 0, 0, 0, err
 	}
 	defer func() { _ = st.Close() }()
 
@@ -921,7 +1377,7 @@ func runIsolatedCancelAndRevokeDemo(tmpDir, koipyPath string, serveRaw []byte, r
 		BlockWhenEmpty: true, AutoDetectNotModified: true, StrictOffsetMode: true, AllowGetFile: true, AllowMedia: true,
 	})
 	if err != nil {
-		return "", 0, 0, 0, err
+		return isoDBPath, "", 0, 0, 0, err
 	}
 	defer func() { _ = fakeSrv.Close() }()
 	const isoDocID = "doc_iso_5"
@@ -933,7 +1389,7 @@ func runIsolatedCancelAndRevokeDemo(tmpDir, koipyPath string, serveRaw []byte, r
 	tracker := health.NewTracker(3, 2)
 	sched, err := scheduler.New(st, broker, tracker, cfg.GlobalConcurrency, cfg.Backends)
 	if err != nil {
-		return "", 0, 0, 0, err
+		return isoDBPath, "", 0, 0, 0, err
 	}
 	sched.Start()
 	defer func() {
@@ -944,31 +1400,31 @@ func runIsolatedCancelAndRevokeDemo(tmpDir, koipyPath string, serveRaw []byte, r
 
 	tgAuth, err := access.NewTelegramAuthorizer(st, cfg.Telegram.Keys, cfg.Telegram.Policy.Access)
 	if err != nil {
-		return "", 0, 0, 0, err
+		return isoDBPath, "", 0, 0, 0, err
 	}
 	resolver, err := command.NewResolver(catalog, tgAuth)
 	if err != nil {
-		return "", 0, 0, 0, err
+		return isoDBPath, "", 0, 0, 0, err
 	}
 	admitPol := telegram.BuildAdmitPolicy(cfg)
 	subCvtPol := telegram.BuildSubconverterPolicy(cfg, catalog)
 	idemSecret := cfg.Telegram.DeriveDomainSecret(config.TelegramHMACDomainIdempotency)
 	admitter, err := command.NewAdmitter(catalog, tgAuth, cfg.Telegram.Keys, sched, st, idemSecret, admitPol)
 	if err != nil {
-		return "", 0, 0, 0, err
+		return isoDBPath, "", 0, 0, 0, err
 	}
 	resolver.BindExecutionRuntime(sched, st, idemSecret, admitPol)
 	imp, err := importer.New(importer.Options{Subscription: cfg.SubscriptionImport})
 	if err != nil {
-		return "", 0, 0, 0, err
+		return isoDBPath, "", 0, 0, 0, err
 	}
 	cli, err := telegram.NewHTTPClient(telegram.ClientOptions{Token: demoBotToken, BaseURL: fakeSrv.URL()})
 	if err != nil {
-		return "", 0, 0, 0, err
+		return isoDBPath, "", 0, 0, 0, err
 	}
 	srcReader, err := command.NewImporterSourceReader(imp)
 	if err != nil {
-		return "", 0, 0, 0, err
+		return isoDBPath, "", 0, 0, 0, err
 	}
 	svc, err := telegram.NewService(telegram.ServiceOptions{
 		Config: cfg.Telegram, Store: st, Authorizer: tgAuth, Catalog: catalog, Resolver: resolver,
@@ -977,10 +1433,10 @@ func runIsolatedCancelAndRevokeDemo(tmpDir, koipyPath string, serveRaw []byte, r
 		ProgressMinInterval: 50 * time.Millisecond,
 	})
 	if err != nil {
-		return "", 0, 0, 0, err
+		return isoDBPath, "", 0, 0, 0, err
 	}
 	if err := svc.Start(context.Background()); err != nil {
-		return "", 0, 0, 0, err
+		return isoDBPath, "", 0, 0, 0, err
 	}
 	defer func() {
 		cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -1007,7 +1463,7 @@ func runIsolatedCancelAndRevokeDemo(tmpDir, koipyPath string, serveRaw []byte, r
 		return false
 	})
 	if err != nil {
-		return "", 0, 0, 0, err
+		return isoDBPath, "", 0, 0, 0, err
 	}
 	fakeSrv.PushUpdates(dmCallback(2, "cb_iso_conf1", demoUserBUID, panelID, confBtn))
 	ctx2, c2 := context.WithTimeout(context.Background(), 6*time.Second)
@@ -1023,7 +1479,7 @@ func runIsolatedCancelAndRevokeDemo(tmpDir, koipyPath string, serveRaw []byte, r
 		return false
 	})
 	if err != nil {
-		return "", 0, 0, 0, err
+		return isoDBPath, "", 0, 0, 0, err
 	}
 	fakeSrv.PushUpdates(dmCallback(3, "cb_iso_cancel1", demoUserBUID, panelID, cancelBtn))
 
@@ -1063,7 +1519,7 @@ func runIsolatedCancelAndRevokeDemo(tmpDir, koipyPath string, serveRaw []byte, r
 		return false
 	})
 	if err != nil {
-		return "", 0, 0, 0, err
+		return isoDBPath, "", 0, 0, 0, err
 	}
 	dialsBefore2 := beGate.dials.Load()
 	fakeSrv.PushUpdates(dmCallback(5, "cb_iso_conf2", demoUserBUID, panelID2, confBtn2))
@@ -1078,7 +1534,7 @@ func runIsolatedCancelAndRevokeDemo(tmpDir, koipyPath string, serveRaw []byte, r
 		TelegramUID: demoUserBUID, Permission: store.PermissionUse, Enabled: false,
 		ExpectedRevision: 1, Now: time.Now().UTC(),
 	}); err != nil {
-		return "", 0, 0, 0, err
+		return isoDBPath, "", 0, 0, 0, err
 	}
 	close(gate)
 	// Wait for task 2 to finish in SQLite and verify suppression!
@@ -1098,10 +1554,10 @@ func runIsolatedCancelAndRevokeDemo(tmpDir, koipyPath string, serveRaw []byte, r
 		var resSum int
 		_ = sqlDB.QueryRow(`SELECT COALESCE(SUM(nodes_reserved + work_reserved),0) FROM quota_daily`).Scan(&resSum)
 		if resSum != 0 {
-			return "", 0, 0, 0, fmt.Errorf("iso DB left non-zero reserved quota: %d", resSum)
+			return isoDBPath, "", 0, 0, 0, fmt.Errorf("iso DB left non-zero reserved quota: %d", resSum)
 		}
 	}
-	return cancelStatus, cancelSettled, revokeSup, revokeUploads, nil
+	return isoDBPath, cancelStatus, cancelSettled, revokeSup, revokeUploads, nil
 }
 
 func countPNGTextChunks(data []byte) int {

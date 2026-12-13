@@ -36,6 +36,7 @@ import (
 )
 
 type m14RecordedUpload struct {
+	Timestamp       time.Time
 	Method          string
 	ChatID          int64
 	MessageThreadID int64
@@ -57,28 +58,33 @@ type m14HTTPFault struct {
 type m14LoopbackBotServer struct {
 	srv *httptest.Server
 
-	mu            sync.Mutex
-	nextMsgID     int64
-	pendingUpds   []Update
-	updNotify     chan struct{}
-	sentMsgs      []SendMessageParams
-	sentMsgIDs    []int64
-	editedMsgs    []EditMessageTextParams
-	answers       []AnswerCallbackQueryParams
-	uploads       []m14RecordedUpload
-	photoFaults   []m14HTTPFault
-	docFaults     []m14HTTPFault
-	sendMsgFaults []m14HTTPFault
-	getUpdCalls   int
-	notifyCh      chan struct{}
+	mu                sync.Mutex
+	nextMsgID         int64
+	pendingUpds       []Update
+	updNotify         chan struct{}
+	sentMsgs          []SendMessageParams
+	sentMsgIDs        []int64
+	editedMsgs        []EditMessageTextParams
+	editTimes         []time.Time
+	editStatuses      []int
+	answers           []AnswerCallbackQueryParams
+	answerTimes       []time.Time
+	uploads           []m14RecordedUpload
+	photoFaults       []m14HTTPFault
+	docFaults         []m14HTTPFault
+	sendMsgFaults     []m14HTTPFault
+	editFaultsByMsgID map[int64][]m14HTTPFault
+	getUpdCalls       int
+	notifyCh          chan struct{}
 }
 
 func startM14LoopbackBotServer(t *testing.T) *m14LoopbackBotServer {
 	t.Helper()
 	b := &m14LoopbackBotServer{
-		nextMsgID: 3000,
-		updNotify: make(chan struct{}),
-		notifyCh:  make(chan struct{}),
+		nextMsgID:         3000,
+		updNotify:         make(chan struct{}),
+		notifyCh:          make(chan struct{}),
+		editFaultsByMsgID: make(map[int64][]m14HTTPFault),
 	}
 	b.srv = httptest.NewServer(http.HandlerFunc(b.serveHTTP))
 	t.Cleanup(b.srv.Close)
@@ -107,6 +113,12 @@ func (b *m14LoopbackBotServer) enqueuePhotoFault(f m14HTTPFault) {
 func (b *m14LoopbackBotServer) enqueueDocFault(f m14HTTPFault) {
 	b.mu.Lock()
 	b.docFaults = append(b.docFaults, f)
+	b.mu.Unlock()
+}
+
+func (b *m14LoopbackBotServer) enqueueEditFaultForMsg(msgID int64, f m14HTTPFault) {
+	b.mu.Lock()
+	b.editFaultsByMsgID[msgID] = append(b.editFaultsByMsgID[msgID], f)
 	b.mu.Unlock()
 }
 
@@ -250,10 +262,27 @@ func (b *m14LoopbackBotServer) serveHTTP(w http.ResponseWriter, r *http.Request)
 		raw, _ := io.ReadAll(r.Body)
 		var p EditMessageTextParams
 		_ = DecodeJSONLossless(raw, &p)
+		now := time.Now()
 		b.mu.Lock()
+		var fault *m14HTTPFault
+		if q := b.editFaultsByMsgID[p.MessageID]; len(q) > 0 {
+			f := q[0]
+			b.editFaultsByMsgID[p.MessageID] = q[1:]
+			fault = &f
+		}
+		st := http.StatusOK
+		if fault != nil {
+			st = fault.HTTPStatus
+		}
 		b.editedMsgs = append(b.editedMsgs, p)
+		b.editTimes = append(b.editTimes, now)
+		b.editStatuses = append(b.editStatuses, st)
 		b.broadcastLocked()
 		b.mu.Unlock()
+		if fault != nil {
+			writeM14Fault(w, *fault)
+			return
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"ok": true,
 			"result": Message{
@@ -264,8 +293,10 @@ func (b *m14LoopbackBotServer) serveHTTP(w http.ResponseWriter, r *http.Request)
 		raw, _ := io.ReadAll(r.Body)
 		var p AnswerCallbackQueryParams
 		_ = DecodeJSONLossless(raw, &p)
+		now := time.Now()
 		b.mu.Lock()
 		b.answers = append(b.answers, p)
+		b.answerTimes = append(b.answerTimes, now)
 		b.broadcastLocked()
 		b.mu.Unlock()
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": true})
@@ -327,6 +358,7 @@ func (b *m14LoopbackBotServer) handleMedia(w http.ResponseWriter, r *http.Reques
 	}
 	b.nextMsgID++
 	msgID := b.nextMsgID
+	rec.Timestamp = time.Now()
 	rec.HTTPStatus = http.StatusOK
 	if fault != nil {
 		rec.HTTPStatus = fault.HTTPStatus
@@ -368,16 +400,21 @@ func writeM14Fault(w http.ResponseWriter, f m14HTTPFault) {
 }
 
 type m14MockBackend struct {
-	id        string
-	token     string
-	srv       *httptest.Server
-	wsAddr    string
-	dials     atomic.Int64
-	allFailed bool
+	id                  string
+	token               string
+	srv                 *httptest.Server
+	wsAddr              string
+	dials               atomic.Int64
+	allFailed           bool
+	zeroDownloadFastRTT bool
 }
 
 func startM14MockBackend(id, token string, allFailed bool) *m14MockBackend {
-	b := &m14MockBackend{id: id, token: token, allFailed: allFailed}
+	return startM14MockBackendWithMode(id, token, allFailed, false)
+}
+
+func startM14MockBackendWithMode(id, token string, allFailed, zeroDownloadFastRTT bool) *m14MockBackend {
+	b := &m14MockBackend{id: id, token: token, allFailed: allFailed, zeroDownloadFastRTT: zeroDownloadFastRTT}
 	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
 	b.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		b.dials.Add(1)
@@ -417,6 +454,16 @@ func startM14MockBackend(id, token string, allFailed bool) *m14MockBackend {
 					avgBps = 12_500_000 // exact decimal 12.50 MB/s
 				}
 				maxBps := avgBps + 4_000_000
+				if b.zeroDownloadFastRTT && idx == 0 {
+					// M14-R05 counterexample: node 0 has ultra-fast RTT=22ms, HTTP=35ms, but zero_download (usable=false)!
+					rtt = 22
+					httpMs = 35
+					avgBps = 0
+					maxBps = 0
+				} else if b.zeroDownloadFastRTT {
+					rtt = 45 + idx*20
+					httpMs = 70 + idx*20
+				}
 				for _, mt := range mats {
 					switch mt {
 					case "TEST_PING_RTT":
@@ -428,11 +475,15 @@ func startM14MockBackend(id, token string, allFailed bool) *m14MockBackend {
 					case "SPEED_MAX":
 						res = append(res, map[string]any{"Type": mt, "Payload": fmt.Sprintf(`{"Value":%d}`, maxBps)})
 					case "SPEED_PER_SECOND":
-						// Real Miaospeed SPEED_PER_SECOND format with an intentional gap (0) at second 3!
-						res = append(res, map[string]any{
-							"Type":    mt,
-							"Payload": fmt.Sprintf(`{"Max":%d,"Average":%d,"Speeds":[%d,%d,0,%d,%d]}`, maxBps, avgBps, avgBps-2_000_000, avgBps, avgBps+1_000_000, maxBps),
-						})
+						if avgBps == 0 {
+							res = append(res, map[string]any{"Type": mt, "Payload": `{"Max":0,"Average":0,"Speeds":[0,0,0,0,0]}`})
+						} else {
+							// Real Miaospeed SPEED_PER_SECOND format with an intentional gap (0) at second 3!
+							res = append(res, map[string]any{
+								"Type":    mt,
+								"Payload": fmt.Sprintf(`{"Max":%d,"Average":%d,"Speeds":[%d,%d,0,%d,%d]}`, maxBps, avgBps, avgBps-2_000_000, avgBps, avgBps+1_000_000, maxBps),
+							})
+						}
 					case "UDP_TYPE":
 						res = append(res, map[string]any{"Type": mt, "Payload": `{"Value":"FullCone"}`})
 					}
@@ -463,26 +514,35 @@ type m14HarnessOpts struct {
 	fontMode              string // "cjk" | "latin_only" | "empty_dir" | "none"
 	rowsPerPage           int
 	maxPagesPerTask       int
+	maxEncodedBytes       int64
+	maxNodesPerTask       int
 	allFailedBackends     bool
+	zeroDownloadFastRTT   bool
 	renderOptionsOverride *render.RenderOptions
 	nodesYAML             string
+	onUnitViewRendered    func(render.DesensitizedViewSummary)
+	pagerTTL              time.Duration
+	pagerReapInterval     time.Duration
 }
 
 type m14Harness struct {
-	t      *testing.T
-	dir    string
-	cfg    *config.ResolvedServeConfig
-	st     *store.Store
-	auth   *access.TelegramAuthorizer
-	botSrv *m14LoopbackBotServer
-	beA    *m14MockBackend
-	beB    *m14MockBackend
-	sched  *scheduler.Scheduler
-	broker *events.Broker
-	svc    *Service
-	reader *m13CountableSourceReader
-	updSeq atomic.Int64
-	msgSeq atomic.Int64
+	t                  *testing.T
+	dir                string
+	cfg                *config.ResolvedServeConfig
+	st                 *store.Store
+	auth               *access.TelegramAuthorizer
+	botSrv             *m14LoopbackBotServer
+	beA                *m14MockBackend
+	beB                *m14MockBackend
+	sched              *scheduler.Scheduler
+	broker             *events.Broker
+	svc                *Service
+	reader             *m13CountableSourceReader
+	onUnitViewRendered func(render.DesensitizedViewSummary)
+	pagerTTL           time.Duration
+	pagerReapInterval  time.Duration
+	updSeq             atomic.Int64
+	msgSeq             atomic.Int64
 }
 
 func newM14Harness(t *testing.T, opts m14HarnessOpts) *m14Harness {
@@ -515,8 +575,8 @@ func newM14Harness(t *testing.T, opts m14HarnessOpts) *m14Harness {
 		resRoot = ""
 	}
 
-	beA := startM14MockBackend("beA", "tok-bea", opts.allFailedBackends)
-	beB := startM14MockBackend("beB", "tok-beb", opts.allFailedBackends)
+	beA := startM14MockBackendWithMode("beA", "tok-bea", opts.allFailedBackends, opts.zeroDownloadFastRTT)
+	beB := startM14MockBackendWithMode("beB", "tok-beb", opts.allFailedBackends, opts.zeroDownloadFastRTT)
 	t.Cleanup(beA.close)
 	t.Cleanup(beB.close)
 
@@ -580,6 +640,12 @@ func newM14Harness(t *testing.T, opts m14HarnessOpts) *m14Harness {
 	if opts.maxPagesPerTask > 0 {
 		serveText = strings.Replace(serveText, "max_pages_per_task: 8", fmt.Sprintf("max_pages_per_task: %d", opts.maxPagesPerTask), 1)
 	}
+	if opts.maxEncodedBytes > 0 {
+		serveText = strings.Replace(serveText, "max_pages_per_task:", fmt.Sprintf("max_encoded_bytes: %d\n      max_pages_per_task:", opts.maxEncodedBytes), 1)
+	}
+	if opts.maxNodesPerTask > 0 {
+		serveText = strings.ReplaceAll(serveText, "max_nodes_per_task: 50", fmt.Sprintf("max_nodes_per_task: %d", opts.maxNodesPerTask))
+	}
 
 	cfg, err := config.ParseServeConfig([]byte(serveText), dir)
 	if err != nil {
@@ -606,7 +672,8 @@ func newM14Harness(t *testing.T, opts m14HarnessOpts) *m14Harness {
 		t.Fatalf("importer.New: %v", err)
 	}
 	reader := &m13CountableSourceReader{
-		imp: imp,
+		imp:         imp,
+		defaultBody: []byte(nodesYAML),
 		subBodyByURL: map[string][]byte{
 			"https://sub.example.invalid/demo": []byte(nodesYAML),
 			"https://sub.example.invalid/m14":  []byte(nodesYAML),
@@ -629,6 +696,9 @@ func newM14Harness(t *testing.T, opts m14HarnessOpts) *m14Harness {
 	h := &m14Harness{
 		t: dirHarnessT(t), dir: dir, cfg: cfg, st: st, auth: auth, botSrv: botSrv,
 		beA: beA, beB: beB, sched: sched, broker: broker, reader: reader,
+		onUnitViewRendered: opts.onUnitViewRendered,
+		pagerTTL:           opts.pagerTTL,
+		pagerReapInterval:  opts.pagerReapInterval,
 	}
 	h.startService(opts.renderOptionsOverride)
 	return h
@@ -678,6 +748,9 @@ func (h *m14Harness) startService(renderOverride *render.RenderOptions) {
 		SubconverterPolicy:    &subCvtPol,
 		ProgressMinInterval:   150 * time.Millisecond,
 		RenderOptionsOverride: renderOverride,
+		OnUnitViewRendered:    h.onUnitViewRendered,
+		PagerTTL:              h.pagerTTL,
+		PagerReapInterval:     h.pagerReapInterval,
 	})
 	if err != nil {
 		h.t.Fatalf("NewService: %v", err)
