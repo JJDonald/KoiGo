@@ -1,21 +1,21 @@
 # 开发交接：v0.3.4 · Telegram 测试机器人
 
-**M12（Issue #25，A15–A17）已于 [`99ec5be`](https://github.com/JJDonald/KoiGo/commit/99ec5be) 通过 Astra 第六轮中期独立验收（A15–A17 全部通过，R01–R06 全部关闭，Linux 双 umask 全量 Race 15/15 通过）。M13（Issue #26，A18–A21 文字闭环）已完成开发、本机/Linux 双 umask 全量 Race 与合成端到端自检，当前停止开发并等待 Astra 对 M13 进行独立验收**，暂不进入 M14（图片绘制与图片发送）。
+**M12（Issue #25，A15–A17）已于 [`99ec5be`](https://github.com/JJDonald/KoiGo/commit/99ec5be) 通过 Astra 第六轮中期独立验收（A15–A17 全部通过，R01–R06 全部关闭）；M13（Issue #26，A18–A21 文字闭环）已于 [`f5ed2e7`](https://github.com/JJDonald/KoiGo/commit/f5ed2e7) 通过 Astra 第四轮独立验收（A18–A21 全部通过，M13-R01 至 R08 全部关闭，Linux 双 umask 全量 Race 15/15 通过，Issue #26 已关闭）。当前以 `f5ed2e7` 为 M13 已验收基线，准备进入 M14（Issue #27，A22–A24：延迟与下载基础 PNG、媒体投递及端到端回环演示）。**
 
-先读 [v0.3.4 开发与验收规范](v0.3.4-spec.md) 第 0–3、5 节，结合 [M13 使用与合成演示说明](v0.3.4-m13-usage.md)、[M12 使用说明](v0.3.4-m12-usage.md)、[Koipy 指令与交互](koipy-inventory.md)、[身份权限](v0.3.2-spec.md)、[M09 指令接口](v0.3.3-m09-usage.md)、[任务计划与调度](v0.3.3-usage.md) 和 [HTTP/SSE 契约](v0.2-api.md)。
+先读 [v0.3.4 开发与验收规范](v0.3.4-spec.md) 第 0–5 节，结合 [M13 使用与合成演示说明](v0.3.4-m13-usage.md)、[M12 使用说明](v0.3.4-m12-usage.md)、[Koipy 指令与交互](koipy-inventory.md)、[身份权限](v0.3.2-spec.md)、[M09 指令接口](v0.3.3-m09-usage.md)、[任务计划与调度](v0.3.3-usage.md) 和 [HTTP/SSE 契约](v0.2-api.md)。
 
 |任务|交付与验收|开工条件|
 |---|---|---|
 |M12 · A15–A17|`serve` 可选 Bot 入口、可信身份、基本命令、安全确认更新、本人按钮与会话。用本机 Bot API 替身演示，测速指令止于 M09 候选预览。|**已于 `99ec5be` 通过 Astra 第六轮中期独立验收（A15–A17 全通过，R01–R06 全关闭，Issue #25 已关闭）**|
-|M13 · A18–A21|正式配置驱动后端注册、缺项多选补全、受控读取、同一计划确认与准入、共享事件流和队列、取消、撤权、恢复与安全文字结果回传。|**已交付（Issue #26，基于 `99ec5be`），等待 Astra 独立验收**|
-|M14 · A22–A24|延迟与下载基础 PNG、媒体投递及端到端回环演示。|M13 通过 Astra 独立验收后|
+|M13 · A18–A21|正式配置驱动后端注册、缺项多选补全、受控读取、同一计划确认与准入、共享事件流和队列、取消、撤权、恢复与安全文字结果回传。|**已于 `f5ed2e7` 通过 Astra 第四轮独立验收（A18–A21 全通过，M13-R01 至 R08 全关闭，Issue #26 已关闭）**|
+|M14 · A22–A24|延迟与下载基础 PNG、媒体投递及端到端回环演示。|**已满足开工条件（基线 `f5ed2e7`，Issue #27），待启动**|
 
-- M13 完整复用 M07、M09、M10、M11、M12 模块与安全契约，禁止接入真实 Bot Token、真实私人订阅、生产数据库及真实测速后端，不产生实际外部测速流量；测试仅用合成配置、隔离库和本机回环。独立实网联调、真实下载及部署均需另行授权。
-- 各任务分别提交 SHA、演示命令、结果、未覆盖项及规范 §5.1 的构建、静态检查和 Linux 双 umask Race 回归。M13 完成后停下等待 Astra 独立验收，不提前开发 M14。
+- M14 完整保留已验收的 M07、M09、M10、M11、M12（`99ec5be`）与 M13（`f5ed2e7`）全部功能与安全契约，禁止接入真实 Bot Token、真实私人订阅、生产数据库及真实测速后端，不产生实际外部测速流量；测试仅用合成配置、隔离库和本机回环。独立实网联调、真实下载及部署均需另行授权。
+- 各任务分别提交 SHA、演示命令、结果、未覆盖项及规范 §5.1 的构建、静态检查和 Linux 双 umask Race 回归。
 
-### v0.3.4 M13 交付记录（Issue #26，基于 `99ec5be`，待 Astra 独立验收）
+### v0.3.4 M13 已验收记录（Issue #26 已关闭，基线 `f5ed2e7`）
 
-> **边界与验收前声明**：M13 仅实现文字结果闭环（A18–A21），不提前开发 M14 PNG 绘制、字体加载、`sendPhoto` 或 `sendDocument`；全部测试与合成演示均基于合成配置、隔离 SQLite 数据库与本机回环服务（`fakeapi.Server`、合成订阅 HTTP 服务、模拟 Miaospeed API v1/v2 WebSocket 后端），**零真实 Bot Token、零真实订阅、零生产库操作、零实际外部测速流量**。当前停止开发，等待 Astra 独立验收。
+> **验收与安全边界声明**：M13 文字闭环实现及四轮审阅加固（A18–A21 全部通过、M13-R01 至 M13-R08 全部关闭，含回复来源隔离、敏感草稿释放、统一面板限流与进度合并、真实远端排队语义、撤权抑制后零自动补发、`/status` 刷新限流保活、运行中任务卡统一追踪器刷新及 `/status` 查看进度全路径实时鉴权与动态快照重建，独立 6/54 实际签名收包与费用结算及 Linux 双 umask 全量 Race 15/15 全部通过）已于 **`f5ed2e7`** 正式通过 Astra 第四轮独立验收，Issue #26 已关闭。全部 M13 验收仅基于合成配置、隔离临时 SQLite 数据库与本机回环服务（`fakeapi.Server`、合成订阅 HTTP 服务、模拟 Miaospeed API v1/v2 WebSocket 后端），**零真实 Bot Token、零真实私人订阅、零生产库操作、零实际外部测速流量，不代表生产上线或实网联调批准**。M14 开发必须完整保留 M12 与 M13 已验收的全部功能与安全契约。
 
 - **文档与合成样例**：[v0.3.4 M13 使用与端到端合成演示说明](v0.3.4-m13-usage.md) · [M13 端到端合成演示程序](../examples/v034-m13-bot-demo/main.go)（仓库根目录直接运行 `go run ./examples/v034-m13-bot-demo`，自动清理 `0700` 临时目录，退出码 `0`）· [M13 合成服务配置示例](../examples/serve-telegram-m13.synthetic.yaml) · [M13 合成 Koipy 目录样例](../examples/koipy-m13-bot.synthetic.yaml)。
 - **正式配置、对齐与 Schema v8**：`internal/config/telegram_serve.go`（`default_ping_url`、`default_download_url`、`subconverter.*` 严格要求不透明 `tg:<id>`）、`internal/telegram/runtime_assembly.go`（`ValidateRuntimeAlignment` 精确 ID 对齐与冲突启动前阻断、`BuildAdmitPolicy`、`BuildSubconverterPolicy`，绝不用 `expected_bot_id` 替换后端 `invoker`）、`internal/store/migrations.go` / `store.go` / `telegram.go`（纯增量 schema v8，新增 `task_id` 列、`idx_telegram_session_receipts_task` 与独立 `telegram_result_deliveries` 投递状态表，`task_active`/`task_terminal` 跨重启不失效、不被回收，`FindTaskByIdemHash`）、`cmd/koigo/serve.go`（生产默认启用正式 M13 执行链路，M12 回归测试显式保留 `telegramPreviewOnly`）。
