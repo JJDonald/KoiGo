@@ -1077,12 +1077,14 @@ func TestM13_A18_SelectionAndControlledInputs(t *testing.T) {
 	// Try clicking disabled runtime-unavailable backend beX02 -> rejected!
 	ansBefore := h.botAPI.answeredCount()
 	beX02Data := m13FindBtn(t, mk1, "⛔ beX02")
+	h.waitButtonReady(t, panelID, beX02Data)
 	h.botAPI.push(m13CallbackUpdate(h.nextUpd(), "cb_dis_x02", m13TestAdminUID, m13TestAdminUID, panelID, beX02Data))
 	h.botAPI.waitFor(t, "disabled backend toast", 3*time.Second, func() bool { return len(h.botAPI.answeredCallbacks) > ansBefore })
 
 	// Click [本页全选] on page 1 -> selects available backends and SKIPS disabled beX02!
 	editBefore := h.botAPI.editedCount()
 	selAllData := m13FindBtn(t, mk1, "本页全选")
+	h.waitButtonReady(t, panelID, selAllData)
 	h.botAPI.push(m13CallbackUpdate(h.nextUpd(), "cb_sall_1", m13TestAdminUID, m13TestAdminUID, panelID, selAllData))
 	h.botAPI.waitFor(t, "select-all page 1", 3*time.Second, func() bool { return len(h.botAPI.editedMessages) > editBefore })
 	txtAfterAll, mkAfterAll := h.botAPI.lastPanelMarkupAndID(panelID)
@@ -1093,6 +1095,7 @@ func TestM13_A18_SelectionAndControlledInputs(t *testing.T) {
 	// Click [清空] -> back to 已选 0!
 	editBefore = h.botAPI.editedCount()
 	clrData := m13FindBtn(t, mkAfterAll, "清空")
+	h.waitButtonReady(t, panelID, clrData)
 	h.botAPI.push(m13CallbackUpdate(h.nextUpd(), "cb_clr", m13TestAdminUID, m13TestAdminUID, panelID, clrData))
 	h.botAPI.waitFor(t, "clear selection", 3*time.Second, func() bool { return len(h.botAPI.editedMessages) > editBefore })
 	txtClr, _ := h.botAPI.lastPanelMarkupAndID(panelID)
@@ -1105,6 +1108,7 @@ func TestM13_A18_SelectionAndControlledInputs(t *testing.T) {
 		eb := h.botAPI.editedCount()
 		_, curMk := h.botAPI.lastPanelMarkupAndID(panelID)
 		data := m13FindBtn(t, curMk, btnSubstr)
+		h.waitButtonReady(t, panelID, data)
 		h.botAPI.push(m13CallbackUpdate(h.nextUpd(), cbID, m13TestAdminUID, m13TestAdminUID, panelID, data))
 		h.botAPI.waitFor(t, "edit after "+btnSubstr, 3*time.Second, func() bool { return len(h.botAPI.editedMessages) > eb })
 		return h.botAPI.lastPanelMarkupAndID(panelID)
@@ -1125,7 +1129,9 @@ func TestM13_A18_SelectionAndControlledInputs(t *testing.T) {
 	// Click 生成预览 -> enters Preparing -> lands on Confirm page!
 	eb := h.botAPI.editedCount()
 	_, mkP3 := h.botAPI.lastPanelMarkupAndID(panelID)
-	h.botAPI.push(m13CallbackUpdate(h.nextUpd(), "cb_gen", m13TestAdminUID, m13TestAdminUID, panelID, m13FindBtn(t, mkP3, "生成预览")))
+	genBtn := m13FindBtn(t, mkP3, "生成预览")
+	h.waitButtonReady(t, panelID, genBtn)
+	h.botAPI.push(m13CallbackUpdate(h.nextUpd(), "cb_gen", m13TestAdminUID, m13TestAdminUID, panelID, genBtn))
 	h.botAPI.waitFor(t, "confirm page after multi-page select", 4*time.Second, func() bool {
 		if len(h.botAPI.editedMessages) <= eb {
 			return false
@@ -1147,7 +1153,9 @@ func TestM13_A18_SelectionAndControlledInputs(t *testing.T) {
 		t.Fatalf("back from confirm must clear downstream backend selection, got:\n%s", txtBack)
 	}
 	// Cancel draft cleanly.
-	h.botAPI.push(m13CallbackUpdate(h.nextUpd(), "cb_canc_local", m13TestAdminUID, m13TestAdminUID, panelID, m13FindBtn(t, mkBack, "取消")))
+	cancLocalBtn := m13FindBtn(t, mkBack, "取消")
+	h.waitButtonReady(t, panelID, cancLocalBtn)
+	h.botAPI.push(m13CallbackUpdate(h.nextUpd(), "cb_canc_local", m13TestAdminUID, m13TestAdminUID, panelID, cancLocalBtn))
 
 	// 5. `/speed?sort=ras probe` -> probe has explicit latency matrix -> incompatible sort `ras` MUST ask for compatible sort
 	// and NEVER auto-add download checks ("仅延迟 · 不下载 · 工作量 0")!
@@ -1312,6 +1320,7 @@ func TestM13_A19_ConfirmConsistencyAndIdempotency(t *testing.T) {
 	// Simulate commit-success-but-lost-edit on the confirming->task_active edit AND fire 3 racing confirm clicks
 	// (same update_id, different callback_query.id, and duplicate click) -> MUST create strictly ONE task!
 	confBtn := m13FindBtn(t, confMk, "确认测速")
+	h.waitButtonReady(t, panelID, confBtn)
 	h.botAPI.enqueueEditFault(ErrUncertainResponse)
 	dupUpd := m13CallbackUpdate(h.nextUpd(), "cb_conf_1", m13TestAdminUID, m13TestAdminUID, panelID, confBtn)
 	h.botAPI.push(
@@ -1668,7 +1677,9 @@ func TestM13_A21_CancelRevokeAndRestartRecovery(t *testing.T) {
 		})
 		panelID := h.botAPI.lastSentMsgID()
 		_, mk := h.botAPI.lastPanelMarkupAndID(panelID)
-		h.botAPI.push(m13CallbackUpdate(h.nextUpd(), "cb_conf_seq", m13TestAdminUID, m13TestAdminUID, panelID, m13FindBtn(t, mk, "确认测速")))
+		seqConfBtn := m13FindBtn(t, mk, "确认测速")
+		h.waitButtonReady(t, panelID, seqConfBtn)
+		h.botAPI.push(m13CallbackUpdate(h.nextUpd(), "cb_conf_seq", m13TestAdminUID, m13TestAdminUID, panelID, seqConfBtn))
 
 		// Wait until beA has dialed and active panel has [取消测速] button.
 		h.botAPI.waitFor(t, "active task cancel button", 4*time.Second, func() bool {
@@ -1689,7 +1700,9 @@ func TestM13_A21_CancelRevokeAndRestartRecovery(t *testing.T) {
 			return false
 		})
 		_, activeMk := h.botAPI.lastPanelMarkupAndID(panelID)
-		h.botAPI.push(m13CallbackUpdate(h.nextUpd(), "cb_task_canc", m13TestAdminUID, m13TestAdminUID, panelID, m13FindBtn(t, activeMk, "取消测速")))
+		taskCancBtn := m13FindBtn(t, activeMk, "取消测速")
+		h.waitButtonReady(t, panelID, taskCancBtn)
+		h.botAPI.push(m13CallbackUpdate(h.nextUpd(), "cb_task_canc", m13TestAdminUID, m13TestAdminUID, panelID, taskCancBtn))
 
 		h.botAPI.waitFor(t, "task cancelled terminal panel", 5*time.Second, func() bool {
 			txt, _ := h.botAPI.lastPanelMarkupAndIDLocked(panelID)
@@ -2100,6 +2113,7 @@ func TestM13_A21_CancelRevokeAndRestartRecovery(t *testing.T) {
 
 		sentBefore = h.botAPI.sentCount()
 		viewBtn := m13FindBtn(t, statusMk, "查看已持久化结果")
+		h.waitButtonReady(t, statusPanelID, viewBtn)
 		h.botAPI.push(m13CallbackUpdate(h.nextUpd(), "cb_st_view", m13TestAdminUID, m13TestAdminUID, statusPanelID, viewBtn))
 		h.botAPI.waitFor(t, "explicit persisted result view via /status", 4*time.Second, func() bool {
 			for i := sentBefore; i < len(h.botAPI.sentMessages); i++ {

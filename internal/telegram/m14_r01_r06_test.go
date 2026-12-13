@@ -263,6 +263,7 @@ func TestM14_R01B_OnDemandPagerEnforcesMaxEncodedBytes(t *testing.T) {
 	})
 
 	// Click on-demand page 2! Must NEVER upload an oversized PNG > capBytes, and panel must advance cleanly through remaining re-paginated pages!
+	h.waitButtonReady(t, pagerMsgID, nextBtn)
 	h.botSrv.push(m14DMCallback(h.nextUpd(), "cb_r01b_p2", m13TestAdminUID, pagerMsgID, nextBtn))
 	var nextBtnAfterP2 string
 	h.botSrv.waitFor(t, "on-demand page 2 delivered & panel edited", 8*time.Second, func() bool {
@@ -282,6 +283,7 @@ func TestM14_R01B_OnDemandPagerEnforcesMaxEncodedBytes(t *testing.T) {
 	// Walk remaining re-paginated pages (3/4, 4/4) to confirm zero dropped rows!
 	curBtn := nextBtnAfterP2
 	for step := 3; curBtn != "" && step <= 6; step++ {
+		h.waitButtonReady(t, pagerMsgID, curBtn)
 		prevEdits := len(h.botSrv.editedMsgs)
 		h.botSrv.push(m14DMCallback(h.nextUpd(), fmt.Sprintf("cb_r01b_p%d", step), m13TestAdminUID, pagerMsgID, curBtn))
 		curBtn = ""
@@ -394,6 +396,7 @@ func TestM14_R03A_OnDemand429DoesNotBlockSecondCallbackAnswer(t *testing.T) {
 		RawBody:    `{"ok":false,"error_code":429,"description":"Too Many Requests: retry after 2","parameters":{"retry_after":2}}`,
 	})
 
+	h.waitButtonReady(t, pagerMsgID, nextBtn)
 	h.botSrv.push(m14DMCallback(h.nextUpd(), "cb_r03a_click1", m13TestAdminUID, pagerMsgID, nextBtn))
 	// Wait until page 2 hits the 429 (uploads grows from 1 -> 2)!
 	h.botSrv.waitFor(t, "page 2 initial 429 hit", 5*time.Second, func() bool {
@@ -462,6 +465,7 @@ func TestM14_R03B_PagerEdit429PreservesVisibleButtonConsistencyAndBackoff(t *tes
 	})
 
 	// Click Page 2 -> Page 2 uploads HTTP 200 -> pager EditMessageText receives 429!
+	h.waitButtonReady(t, pagerMsgID, page2Btn)
 	h.botSrv.push(m14DMCallback(h.nextUpd(), "cb_r03b_p2", m13TestAdminUID, pagerMsgID, page2Btn))
 	var edit429Time time.Time
 	h.botSrv.waitFor(t, "page 2 uploaded + pager edit 429", 6*time.Second, func() bool {
@@ -477,8 +481,8 @@ func TestM14_R03B_PagerEdit429PreservesVisibleButtonConsistencyAndBackoff(t *tes
 		return false
 	})
 
-	// Click STILL-VISIBLE Page 2 button ~15ms into the 2s edit 429 backoff!
-	time.Sleep(15 * time.Millisecond)
+	// Click STILL-VISIBLE Page 2 button once Service has armed the 2s edit 429 backoff and released rp.busy!
+	waitResultPagerEditBackoffReady(t, h.svc, page2Btn, 3*time.Second)
 	h.botSrv.push(m14DMCallback(h.nextUpd(), "cb_r03b_visible_p2_again", m13TestAdminUID, pagerMsgID, page2Btn))
 	h.botSrv.waitFor(t, "visible page 2 re-click answered", 2*time.Second, func() bool {
 		for i := len(h.botSrv.answers) - 1; i >= 0; i-- {
@@ -529,6 +533,7 @@ func TestM14_R03B_PagerEdit429PreservesVisibleButtonConsistencyAndBackoff(t *tes
 	}
 
 	// Now click the newly delivered Page 3 button -> Page 3 uploads cleanly!
+	h.waitButtonReady(t, pagerMsgID, page3Btn)
 	h.botSrv.push(m14DMCallback(h.nextUpd(), "cb_r03b_p3", m13TestAdminUID, pagerMsgID, page3Btn))
 	h.botSrv.waitFor(t, "page 3 uploaded after panel updated", 6*time.Second, func() bool {
 		return len(h.botSrv.uploads) >= 3
@@ -567,6 +572,7 @@ func TestM14_R03C_ExplicitFailedPageOffersRetryAndSkipWhileUnknownNeverRetries(t
 		})
 
 		// Fail BOTH sendPhoto AND fallback sendDocument on page 2 -> DB failed!
+		h.waitButtonReady(t, pagerMsgID, p2Btn)
 		h.botSrv.enqueuePhotoFault(badReq)
 		h.botSrv.enqueueDocFault(badDoc)
 		h.botSrv.push(m14DMCallback(h.nextUpd(), "cb_r03c_fail_p2", m13TestAdminUID, pagerMsgID, p2Btn))
@@ -586,6 +592,7 @@ func TestM14_R03C_ExplicitFailedPageOffersRetryAndSkipWhileUnknownNeverRetries(t
 			}
 			return false
 		})
+		h.waitButtonReady(t, pagerMsgID, retryBtn)
 
 		// Verify DB recorded explicit failed for page 2!
 		deliveries := queryResultDeliveries(t, h.cfg.DBPath)
@@ -624,6 +631,7 @@ func TestM14_R03C_ExplicitFailedPageOffersRetryAndSkipWhileUnknownNeverRetries(t
 		})
 
 		// Click Page 3 -> completes cleanly!
+		h.waitButtonReady(t, pagerMsgID, p3Btn)
 		h.botSrv.push(m14DMCallback(h.nextUpd(), "cb_r03c_p3_after_retry", m13TestAdminUID, pagerMsgID, p3Btn))
 		h.botSrv.waitFor(t, "page 3 succeeds & panel completed", 6*time.Second, func() bool {
 			for i := len(h.botSrv.editedMsgs) - 1; i >= 0; i-- {
@@ -680,6 +688,7 @@ func TestM14_R03C_ExplicitFailedPageOffersRetryAndSkipWhileUnknownNeverRetries(t
 		})
 
 		// Drop TCP connection on page 2 -> unknown!
+		h.waitButtonReady(t, pagerMsgID, p2Btn)
 		h.botSrv.enqueuePhotoFault(m14HTTPFault{DropConn: true})
 		h.botSrv.push(m14DMCallback(h.nextUpd(), "cb_r03c_unk_p2", m13TestAdminUID, pagerMsgID, p2Btn))
 
@@ -705,6 +714,7 @@ func TestM14_R03C_ExplicitFailedPageOffersRetryAndSkipWhileUnknownNeverRetries(t
 			t.Fatalf("unknown page 2 MUST NOT blind-retry or switch to sendDocument: uploads=%d", len(ups))
 		}
 		// Click Page 3 -> succeeds!
+		h.waitButtonReady(t, pagerMsgID, p3Btn)
 		h.botSrv.push(m14DMCallback(h.nextUpd(), "cb_r03c_p3_after_unk", m13TestAdminUID, pagerMsgID, p3Btn))
 		h.botSrv.waitFor(t, "page 3 uploaded after unknown page 2", 6*time.Second, func() bool {
 			return len(h.botSrv.uploads) >= 3

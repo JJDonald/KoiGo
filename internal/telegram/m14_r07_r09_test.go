@@ -92,6 +92,7 @@ func TestM14_R02C_SkipEnforcesMediaRateLimitAndWaitAuthRevokeOrExpiry(t *testing
 			return false
 		})
 
+		h.waitButtonReady(t, pagerMsgID, p2Btn)
 		for i := 0; i < 4; i++ {
 			h.botSrv.enqueuePhotoFault(rlFault)
 		}
@@ -112,6 +113,7 @@ func TestM14_R02C_SkipEnforcesMediaRateLimitAndWaitAuthRevokeOrExpiry(t *testing
 			}
 			return false
 		})
+		h.waitButtonReady(t, pagerMsgID, skipBtn)
 		_, _, _, _, upsAfter429 := h.botSrv.snapshot()
 		fourth429Time := upsAfter429[len(upsAfter429)-1].Timestamp
 
@@ -176,6 +178,7 @@ func TestM14_R02C_SkipEnforcesMediaRateLimitAndWaitAuthRevokeOrExpiry(t *testing
 		})
 
 		// Enqueue 4 consecutive 429s; revoke User B right after the 3rd 429 (during the 3rd wait before 4th attempt)!
+		h.waitButtonReady(t, pagerMsgID, p2Btn)
 		for i := 0; i < 4; i++ {
 			h.botSrv.enqueuePhotoFault(rlFault)
 		}
@@ -222,6 +225,7 @@ func TestM14_R02C_SkipEnforcesMediaRateLimitAndWaitAuthRevokeOrExpiry(t *testing
 			return false
 		})
 
+		h.waitButtonReady(t, pagerMsgID, p2Btn)
 		for i := 0; i < 4; i++ {
 			h.botSrv.enqueuePhotoFault(rlFault)
 		}
@@ -241,6 +245,7 @@ func TestM14_R02C_SkipEnforcesMediaRateLimitAndWaitAuthRevokeOrExpiry(t *testing
 			}
 			return false
 		})
+		h.waitButtonReady(t, pagerMsgID, skipBtn)
 
 		// Set natural expiry 300ms into the 1s cooldown, wait 1.15s so BOTH cooldown AND grant expire!
 		expAt := time.Now().UTC().Add(300 * time.Millisecond)
@@ -299,8 +304,7 @@ func TestM14_R07A_RevokeRetiresPagerAndRegrantCannotReviveOldButton(t *testing.T
 		}
 		return false
 	})
-	for d := time.Now().Add(2 * time.Second); time.Now().Before(d) && h.svc.ActiveResultPagerCount() == 0; time.Sleep(5 * time.Millisecond) {
-	}
+	h.waitButtonReady(t, pagerMsgID, oldP2Btn)
 	if cnt := h.svc.ActiveResultPagerCount(); cnt != 1 {
 		t.Fatalf("expected ActiveResultPagerCount=1 before revoke, got %d", cnt)
 	}
@@ -376,6 +380,7 @@ func TestM14_R07A_RevokeRetiresPagerAndRegrantCannotReviveOldButton(t *testing.T
 		}
 		return false
 	})
+	h.waitButtonReady(t, stMsgID, viewBtn)
 	h.botSrv.push(m14DMCallback(h.nextUpd(), "cb_r07a_status_view", m13TestUserBUID, stMsgID, viewBtn))
 	h.botSrv.waitFor(t, "fresh /status view uploads persisted result", 5*time.Second, func() bool {
 		return len(h.botSrv.uploads) >= 2
@@ -409,6 +414,7 @@ func TestM14_R07B_SuppressedReceiptBlocksOldButtonAndFalseLoading(t *testing.T) 
 			return false
 		})
 
+		h.waitButtonReady(t, pagerMsgID, p2Btn)
 		h.botSrv.enqueuePhotoFault(m14HTTPFault{
 			HTTPStatus: http.StatusTooManyRequests,
 			RawBody:    `{"ok":false,"error_code":429,"description":"Too Many Requests: retry after 1","parameters":{"retry_after":1}}`,
@@ -503,11 +509,10 @@ func TestM14_R07B_SuppressedReceiptBlocksOldButtonAndFalseLoading(t *testing.T) 
 		})
 
 		// Seed a preexisting suppressed receipt in SQLite for page 2 of this live pager!
+		h.waitButtonReady(t, pagerMsgID, p2Btn)
 		tok, ok := VerifyCallbackToken(h.svc.callbackSecret, h.svc.botID, p2Btn)
 		if !ok {
 			t.Fatalf("VerifyCallbackToken failed")
-		}
-		for d := time.Now().Add(2 * time.Second); time.Now().Before(d) && h.svc.resultPagers.get(tok.SessionID) == nil; time.Sleep(5 * time.Millisecond) {
 		}
 		rp := h.svc.resultPagers.get(tok.SessionID)
 		if rp == nil {
@@ -735,8 +740,7 @@ func TestM14_R07C1_RetiredPagerCancelsInFlightPNG429WaitAfterRegrant(t *testing.
 			}
 			return false
 		})
-		for d := time.Now().Add(2 * time.Second); time.Now().Before(d) && h.svc.ActiveResultPagerCount() == 0; time.Sleep(5 * time.Millisecond) {
-		}
+		h.waitButtonReady(t, pagerMsgID, p2Btn)
 		if cnt := h.svc.ActiveResultPagerCount(); cnt != 1 {
 			t.Fatalf("expected ActiveResultPagerCount=1, got %d", cnt)
 		}
@@ -887,6 +891,7 @@ func TestM14_R07C1_RetiredPagerCancelsInFlightPNG429WaitAfterRegrant(t *testing.
 			return false
 		})
 
+		h.waitButtonReady(t, pagerMsgID, p2Btn)
 		holdCh := make(chan struct{})
 		h.botSrv.enqueuePhotoFault(m14HTTPFault{HoldCh: holdCh, DropConn: true})
 		h.botSrv.push(m14DMCallback(h.nextUpd(), "cb_r07c1_unk_p2", m13TestUserBUID, pagerMsgID, p2Btn))
@@ -976,8 +981,8 @@ func TestM14_R07C1_RetiredPagerCancelsInFlightPNG429WaitAfterRegrant(t *testing.
 			}
 			return false
 		})
-		for d := time.Now().Add(2 * time.Second); time.Now().Before(d) && h.svc.ActiveResultPagerCount() < 2; time.Sleep(5 * time.Millisecond) {
-		}
+		h.waitButtonReady(t, userBPagerID, userBP2Btn)
+		h.waitButtonReady(t, adminPagerID, adminP2Btn)
 		if cnt := h.svc.ActiveResultPagerCount(); cnt != 2 {
 			t.Fatalf("expected 2 active pagers (userB + admin), got %d", cnt)
 		}
@@ -1055,8 +1060,7 @@ func TestM14_R07C2_RetiredPagerCancelsInFlightTextFallback429WaitAfterRegrant(t 
 		}
 		return false
 	})
-	for d := time.Now().Add(2 * time.Second); time.Now().Before(d) && h.svc.ActiveResultPagerCount() == 0; time.Sleep(5 * time.Millisecond) {
-	}
+	h.waitButtonReady(t, pagerMsgID, p2Btn)
 	if cnt := h.svc.ActiveResultPagerCount(); cnt != 1 {
 		t.Fatalf("expected ActiveResultPagerCount=1, got %d", cnt)
 	}
@@ -1286,6 +1290,7 @@ func TestM14_R08B_LongCJKNodesTextSplitRemainingRowsAndButtonConsistency(t *test
 	}
 
 	// Click Page 2 button -> must deliver rows [k1+1..50] labeled "第 2 页（行 (k1+1)-50/100）"
+	h.waitButtonReady(t, pagerMsgID, btn2Data)
 	sentBeforeP2 := len(h.botSrv.sentMsgs)
 	editsBeforeP2 := len(h.botSrv.editedMsgs)
 	h.botSrv.push(m14DMCallback(h.nextUpd(), "cb_r08b_p2", m13TestAdminUID, pagerMsgID, btn2Data))
@@ -1330,6 +1335,7 @@ func TestM14_R08B_LongCJKNodesTextSplitRemainingRowsAndButtonConsistency(t *test
 	}
 
 	// Click Page 3 button -> falls back [50..100) with totalFinalized=true -> delivers page 3/4 + panel shows page 4/4!
+	h.waitButtonReady(t, pagerMsgID, btn3Data)
 	sentBeforeP3 := len(h.botSrv.sentMsgs)
 	editsBeforeP3 := len(h.botSrv.editedMsgs)
 	h.botSrv.push(m14DMCallback(h.nextUpd(), "cb_r08b_p3", m13TestAdminUID, pagerMsgID, btn3Data))
@@ -1378,6 +1384,7 @@ func TestM14_R08B_LongCJKNodesTextSplitRemainingRowsAndButtonConsistency(t *test
 	}
 
 	// Click Page 4/4 button -> delivers final rows [50+k3+1..100] labeled "第 4/4 页（行 (50+k3+1)-100/100）" and completes pager!
+	h.waitButtonReady(t, pagerMsgID, btn4Data)
 	sentBeforeP4 := len(h.botSrv.sentMsgs)
 	editsBeforeP4 := len(h.botSrv.editedMsgs)
 	h.botSrv.push(m14DMCallback(h.nextUpd(), "cb_r08b_p4", m13TestAdminUID, pagerMsgID, btn4Data))

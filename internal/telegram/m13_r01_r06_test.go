@@ -59,25 +59,26 @@ type m13AnswerHold struct {
 // NewHTTPClient so M13-R01..R07 tests observe authentic HTTP timestamps, 429 retry_after envelopes,
 // getFile/download HTTP calls, held callback responses, and zero-bypass invariants.
 type m13LoopbackTelegramHTTP struct {
-	srv                   *httptest.Server
-	token                 string
-	me                    User
-	mu                    sync.Mutex
-	pendingUpdates        []Update
-	nextMsgID             int64
-	filesByID             map[string]TelegramFile
-	fileDataByPath        map[string][]byte
-	sendFaults            []m13HTTPFault
-	editFaults            []m13HTTPFault
-	answerHolds           map[string]*m13AnswerHold
-	autoDetectNotModified bool
-	calls                 []m13HTTPBotAudit
-	sent                  []m13HTTPBotAudit
-	edits                 []m13HTTPBotAudit
-	answers               []m13HTTPBotAudit
-	getFileCalls          atomic.Int64
-	downloadCalls         atomic.Int64
-	notifyCh              chan struct{}
+	srv                    *httptest.Server
+	token                  string
+	me                     User
+	mu                     sync.Mutex
+	pendingUpdates         []Update
+	nextMsgID              int64
+	filesByID              map[string]TelegramFile
+	fileDataByPath         map[string][]byte
+	sendFaults             []m13HTTPFault
+	editFaults             []m13HTTPFault
+	answerHolds            map[string]*m13AnswerHold
+	autoDetectNotModified  bool
+	postRecordSuccessDelay time.Duration
+	calls                  []m13HTTPBotAudit
+	sent                   []m13HTTPBotAudit
+	edits                  []m13HTTPBotAudit
+	answers                []m13HTTPBotAudit
+	getFileCalls           atomic.Int64
+	downloadCalls          atomic.Int64
+	notifyCh               chan struct{}
 }
 
 func startM13LoopbackTelegramHTTP(t *testing.T, token string) *m13LoopbackTelegramHTTP {
@@ -221,10 +222,18 @@ func startM13LoopbackTelegramHTTP(t *testing.T, token string) *m13LoopbackTelegr
 				ChatID: p.ChatID, MessageID: mid, ThreadID: p.MessageThreadID,
 				Text: p.Text, ReplyMarkup: p.ReplyMarkup,
 			}
+			delay := h.postRecordSuccessDelay
 			h.calls = append(h.calls, rec)
 			h.sent = append(h.sent, rec)
 			h.broadcastLocked()
 			h.mu.Unlock()
+			if delay > 0 {
+				select {
+				case <-time.After(delay):
+				case <-r.Context().Done():
+					return
+				}
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"ok": true,
 				"result": Message{
@@ -292,10 +301,18 @@ func startM13LoopbackTelegramHTTP(t *testing.T, token string) *m13LoopbackTelegr
 				At: now, Method: "editMessageText", HTTPStatus: http.StatusOK,
 				ChatID: p.ChatID, MessageID: p.MessageID, Text: p.Text, ReplyMarkup: p.ReplyMarkup,
 			}
+			delay := h.postRecordSuccessDelay
 			h.calls = append(h.calls, rec)
 			h.edits = append(h.edits, rec)
 			h.broadcastLocked()
 			h.mu.Unlock()
+			if delay > 0 {
+				select {
+				case <-time.After(delay):
+				case <-r.Context().Done():
+					return
+				}
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"ok": true,
 				"result": Message{
@@ -951,6 +968,7 @@ func TestM13_R02_SensitiveDraftInputRelease(t *testing.T) {
 		})
 		_, mk := h.botHTTP.lastPanel(panelID)
 		confBtn := m13FindBtn(t, mk, "确认测速")
+		h.waitButtonReady(t, panelID, confBtn)
 		h.botHTTP.push(m13CallbackUpdate(h.nextUpd(), "cb_r02_"+name, m13TestAdminUID, m13TestAdminUID, panelID, confBtn))
 
 		h.botHTTP.waitFor(t, name+" terminal & detail delivered", 5*time.Second, func() bool {
@@ -1036,6 +1054,7 @@ func TestM13_R02_SensitiveDraftInputRelease(t *testing.T) {
 	h.botHTTP.mu.Unlock()
 	_, termMk := h.botHTTP.lastPanel(docPanelID)
 	viewBtn := m13FindBtn(t, termMk, "重新查看文字结果")
+	h.waitButtonReady(t, docPanelID, viewBtn)
 	h.botHTTP.push(m13CallbackUpdate(h.nextUpd(), "cb_r02_view", m13TestAdminUID, m13TestAdminUID, docPanelID, viewBtn))
 	h.botHTTP.waitFor(t, "re-view text result with proven original index", 4*time.Second, func() bool {
 		for i := sentBefore; i < len(h.botHTTP.sent); i++ {
@@ -1080,8 +1099,10 @@ func TestM13_R03_UnifiedPanelRateLimitAndProgressCoalescing(t *testing.T) {
 		_, mk := h.botHTTP.lastPanel(panelID)
 
 		// Inject HTTP 429 retry_after=2 on the VERY FIRST task_active edit right after Confirm!
+		confBtn := m13FindBtn(t, mk, "确认测速")
+		h.waitButtonReady(t, panelID, confBtn)
 		h.botHTTP.enqueueEdit429(2)
-		h.botHTTP.push(m13CallbackUpdate(h.nextUpd(), "cb_r03a_conf", m13TestAdminUID, m13TestAdminUID, panelID, m13FindBtn(t, mk, "确认测速")))
+		h.botHTTP.push(m13CallbackUpdate(h.nextUpd(), "cb_r03a_conf", m13TestAdminUID, m13TestAdminUID, panelID, confBtn))
 
 		// Wait until terminal summary edit succeeds (after the 2s 429 window) plus extra 600ms margin
 		// to guarantee NO stale retry fires a second terminal edit!
@@ -1163,7 +1184,9 @@ func TestM13_R03_UnifiedPanelRateLimitAndProgressCoalescing(t *testing.T) {
 		panelID := h.botHTTP.sent[0].MessageID
 		h.botHTTP.mu.Unlock()
 		_, mk := h.botHTTP.lastPanel(panelID)
-		h.botHTTP.push(m13CallbackUpdate(h.nextUpd(), "cb_r03b_conf", m13TestAdminUID, m13TestAdminUID, panelID, m13FindBtn(t, mk, "确认测速")))
+		confBtn := m13FindBtn(t, mk, "确认测速")
+		h.waitButtonReady(t, panelID, confBtn)
+		h.botHTTP.push(m13CallbackUpdate(h.nextUpd(), "cb_r03b_conf", m13TestAdminUID, m13TestAdminUID, panelID, confBtn))
 
 		h.botHTTP.waitFor(t, "r03b terminal summary", 5*time.Second, func() bool {
 			txt, _ := h.botHTTP.lastPanelLocked(panelID)
@@ -1229,7 +1252,9 @@ func TestM13_R04_RemoteQueueSemanticsAndStaleClear(t *testing.T) {
 	panelID := h.botHTTP.sent[0].MessageID
 	h.botHTTP.mu.Unlock()
 	_, mk := h.botHTTP.lastPanel(panelID)
-	h.botHTTP.push(m13CallbackUpdate(h.nextUpd(), "cb_r04_conf", m13TestAdminUID, m13TestAdminUID, panelID, m13FindBtn(t, mk, "确认测速")))
+	confBtn := m13FindBtn(t, mk, "确认测速")
+	h.waitButtonReady(t, panelID, confBtn)
+	h.botHTTP.push(m13CallbackUpdate(h.nextUpd(), "cb_r04_conf", m13TestAdminUID, m13TestAdminUID, panelID, confBtn))
 
 	// Phase 1: Wait for backend to emit Queuing=2 and panel to show real persisted `远端排队 2`!
 	<-h.beA.reachedQueue
@@ -1305,8 +1330,10 @@ func TestM13_R05_RevokeSuppressedNeverAutoRedelivered(t *testing.T) {
 	_, mk := h.botHTTP.lastPanel(panelID)
 
 	// Enqueue HTTP 429 retry_after=2 on first task_active edit, then User B clicks Confirm!
+	confBtn := m13FindBtn(t, mk, "确认测速")
+	h.waitButtonReady(t, panelID, confBtn)
 	h.botHTTP.enqueueEdit429(2)
-	h.botHTTP.push(m13CallbackUpdate(h.nextUpd(), "cb_r05_conf", m13TestUserBUID, m13TestUserBUID, panelID, m13FindBtn(t, mk, "确认测速")))
+	h.botHTTP.push(m13CallbackUpdate(h.nextUpd(), "cb_r05_conf", m13TestUserBUID, m13TestUserBUID, panelID, confBtn))
 
 	// Wait until backend completes slot 0 and pauses on afterSlot0.
 	<-h.beA.reachedSlot0
@@ -1457,6 +1484,7 @@ func TestM13_R05_RevokeSuppressedNeverAutoRedelivered(t *testing.T) {
 	stRec := h.botHTTP.sent[len(h.botHTTP.sent)-1]
 	h.botHTTP.mu.Unlock()
 	viewBtn := m13FindBtn(t, stRec.ReplyMarkup, "查看已持久化结果")
+	h.waitButtonReady(t, stRec.MessageID, viewBtn)
 	h.botHTTP.mu.Lock()
 	sentBeforeView := len(h.botHTTP.sent)
 	h.botHTTP.mu.Unlock()
@@ -1509,7 +1537,9 @@ func TestM13_R06_StatusRefreshRateLimitPreservesVisibleButtonsAndRecovers(t *tes
 		taskPanelID := h.botHTTP.sent[0].MessageID
 		h.botHTTP.mu.Unlock()
 		_, mkTask := h.botHTTP.lastPanel(taskPanelID)
-		h.botHTTP.push(m13CallbackUpdate(h.nextUpd(), "cb_r06_task_conf", m13TestAdminUID, m13TestAdminUID, taskPanelID, m13FindBtn(t, mkTask, "确认测速")))
+		taskConfBtn := m13FindBtn(t, mkTask, "确认测速")
+		h.waitButtonReady(t, taskPanelID, taskConfBtn)
+		h.botHTTP.push(m13CallbackUpdate(h.nextUpd(), "cb_r06_task_conf", m13TestAdminUID, m13TestAdminUID, taskPanelID, taskConfBtn))
 		h.botHTTP.waitFor(t, "r06 task finished", 5*time.Second, func() bool {
 			txt, _ := h.botHTTP.lastPanelLocked(taskPanelID)
 			return strings.Contains(txt, "【测速任务已完成】")
@@ -1533,6 +1563,7 @@ func TestM13_R06_StatusRefreshRateLimitPreservesVisibleButtonsAndRecovers(t *tes
 		stPanelID := stMsg.MessageID
 		refBtnRev1 := m13FindBtn(t, stMsg.ReplyMarkup, "刷新列表")
 		viewBtnRev1 := m13FindBtn(t, stMsg.ReplyMarkup, "查看已持久化结果")
+		h.waitButtonReady(t, stPanelID, refBtnRev1)
 
 		// Inject HTTP 429 retry_after=1 on the first `/status` refresh edit!
 		h.botHTTP.enqueueEdit429(1)
@@ -1603,11 +1634,13 @@ func TestM13_R06_StatusRefreshRateLimitPreservesVisibleButtonsAndRecovers(t *tes
 			t.Fatalf("unexpected /status 429 retry timing: t429=%v t200=%v gap=%s", t429, t200, t200.Sub(t429))
 		}
 
-		// After recovery to rev=2: rev=2 button works AND old rev=1 button is now rejected as expired!
+		// After recovery to rev=2: wait until Service confirms HTTP 200 and commits deliveredRev/deliveredActions
+		// (V034-R04), then verify old rev=1 button is rejected as expired and rev=2 button works!
 		refBtnRev2 := m13FindBtn(t, rev2Markup, "刷新列表")
 		if refBtnRev2 == refBtnRev1 {
 			t.Fatalf("expected refreshed /status panel to carry updated revision token")
 		}
+		h.waitButtonReady(t, stPanelID, refBtnRev2)
 		h.botHTTP.mu.Lock()
 		ansBeforeOld := len(h.botHTTP.answers)
 		h.botHTTP.mu.Unlock()
@@ -1647,6 +1680,7 @@ func TestM13_R06_StatusRefreshRateLimitPreservesVisibleButtonsAndRecovers(t *tes
 		stMsg := h.botHTTP.sent[0]
 		h.botHTTP.mu.Unlock()
 		refBtn := m13FindBtn(t, stMsg.ReplyMarkup, "刷新列表")
+		h.waitButtonReady(t, stMsg.MessageID, refBtn)
 
 		// Inject 429 retry_after=1 on User B's refresh, then revoke User B's `use` grant during the 1s wait!
 		h.botHTTP.enqueueEdit429(1)

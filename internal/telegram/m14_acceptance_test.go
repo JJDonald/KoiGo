@@ -59,24 +59,25 @@ type m14HTTPFault struct {
 type m14LoopbackBotServer struct {
 	srv *httptest.Server
 
-	mu                sync.Mutex
-	nextMsgID         int64
-	pendingUpds       []Update
-	updNotify         chan struct{}
-	sentMsgs          []SendMessageParams
-	sentMsgIDs        []int64
-	editedMsgs        []EditMessageTextParams
-	editTimes         []time.Time
-	editStatuses      []int
-	answers           []AnswerCallbackQueryParams
-	answerTimes       []time.Time
-	uploads           []m14RecordedUpload
-	photoFaults       []m14HTTPFault
-	docFaults         []m14HTTPFault
-	sendMsgFaults     []m14HTTPFault
-	editFaultsByMsgID map[int64][]m14HTTPFault
-	getUpdCalls       int
-	notifyCh          chan struct{}
+	mu                     sync.Mutex
+	nextMsgID              int64
+	pendingUpds            []Update
+	updNotify              chan struct{}
+	sentMsgs               []SendMessageParams
+	sentMsgIDs             []int64
+	editedMsgs             []EditMessageTextParams
+	editTimes              []time.Time
+	editStatuses           []int
+	answers                []AnswerCallbackQueryParams
+	answerTimes            []time.Time
+	uploads                []m14RecordedUpload
+	photoFaults            []m14HTTPFault
+	docFaults              []m14HTTPFault
+	sendMsgFaults          []m14HTTPFault
+	editFaultsByMsgID      map[int64][]m14HTTPFault
+	postRecordSuccessDelay time.Duration
+	getUpdCalls            int
+	notifyCh               chan struct{}
 }
 
 func startM14LoopbackBotServer(t *testing.T) *m14LoopbackBotServer {
@@ -247,6 +248,7 @@ func (b *m14LoopbackBotServer) serveHTTP(w http.ResponseWriter, r *http.Request)
 			b.sendMsgFaults = b.sendMsgFaults[1:]
 			fault = &f
 		}
+		delay := b.postRecordSuccessDelay
 		b.nextMsgID++
 		id := b.nextMsgID
 		b.sentMsgs = append(b.sentMsgs, p)
@@ -263,6 +265,13 @@ func (b *m14LoopbackBotServer) serveHTTP(w http.ResponseWriter, r *http.Request)
 			}
 			writeM14Fault(w, *fault)
 			return
+		}
+		if delay > 0 {
+			select {
+			case <-time.After(delay):
+			case <-r.Context().Done():
+				return
+			}
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"ok": true,
@@ -288,6 +297,7 @@ func (b *m14LoopbackBotServer) serveHTTP(w http.ResponseWriter, r *http.Request)
 		if fault != nil {
 			st = fault.HTTPStatus
 		}
+		delay := b.postRecordSuccessDelay
 		b.editedMsgs = append(b.editedMsgs, p)
 		b.editTimes = append(b.editTimes, now)
 		b.editStatuses = append(b.editStatuses, st)
@@ -303,6 +313,13 @@ func (b *m14LoopbackBotServer) serveHTTP(w http.ResponseWriter, r *http.Request)
 			}
 			writeM14Fault(w, *fault)
 			return
+		}
+		if delay > 0 {
+			select {
+			case <-time.After(delay):
+			case <-r.Context().Done():
+				return
+			}
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"ok": true,
@@ -855,6 +872,7 @@ func (h *m14Harness) sendCmdAndConfirm(uid int64, cmd string) {
 		}
 		return false
 	})
+	h.waitButtonReady(h.t, targetMsgID, confirmData)
 	h.botSrv.push(m14DMCallback(h.nextUpd(), fmt.Sprintf("cb_conf_%d", h.nextUpd()), uid, targetMsgID, confirmData))
 }
 
@@ -974,6 +992,7 @@ func TestM14_A22_A23_LatencyDownloadPNGGroupAllFailedAndRestartReview(t *testing
 		}
 		return false
 	})
+	h.waitButtonReady(t, stMsgID, viewBtnData)
 	h.botSrv.push(m14DMCallback(h.nextUpd(), "cb_m14_review", m13TestAdminUID, stMsgID, viewBtnData))
 	h.botSrv.waitFor(t, "re-view PNG uploads after restart", 6*time.Second, func() bool {
 		return len(h.botSrv.uploads) >= uploadsBefore+2
@@ -1064,6 +1083,7 @@ func TestM14_A23_Routing3999Vs4000AspectByteRepaginationAndMaxPagesPager(t *test
 	}
 
 	// Non-owner attempt on pager button MUST be rejected with 0 new uploads!
+	hPg.waitButtonReady(t, pagerMsgID, nextBtnData)
 	dialsBefore := hPg.beA.dials.Load()
 	ansBefore := len(hPg.botSrv.answers)
 	hPg.botSrv.push(m14DMCallback(hPg.nextUpd(), "cb_non_owner_pager", m13TestUserBUID, pagerMsgID, nextBtnData))
@@ -1091,6 +1111,7 @@ func TestM14_A23_Routing3999Vs4000AspectByteRepaginationAndMaxPagesPager(t *test
 		return false
 	})
 
+	hPg.waitButtonReady(t, pagerMsgID, nextBtnData)
 	hPg.botSrv.push(m14DMCallback(hPg.nextUpd(), "cb_owner_p3", m13TestAdminUID, pagerMsgID, nextBtnData))
 	hPg.botSrv.waitFor(t, "page 3 on-demand PNG + completed pager", 6*time.Second, func() bool {
 		if len(hPg.botSrv.uploads) < 3 {

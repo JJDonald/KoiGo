@@ -55,8 +55,10 @@ func TestM13_R08_A_StatusInspectRevokeAndExpiryDuringAnswerHold(t *testing.T) {
 		panelID := h.botHTTP.sent[0].MessageID
 		h.botHTTP.mu.Unlock()
 		_, mk := h.botHTTP.lastPanel(panelID)
+		confBtn := m13FindBtn(t, mk, "确认测速")
+		h.waitButtonReady(t, panelID, confBtn)
 
-		h.botHTTP.push(m13CallbackUpdate(h.nextUpd(), "cb_r08a1_conf", m13TestUserBUID, m13TestUserBUID, panelID, m13FindBtn(t, mk, "确认测速")))
+		h.botHTTP.push(m13CallbackUpdate(h.nextUpd(), "cb_r08a1_conf", m13TestUserBUID, m13TestUserBUID, panelID, confBtn))
 		<-h.beA.reachedSlot0
 
 		subj, err := h.tgAuth.ResolveSubject(ctx, userBIdent, time.Time{})
@@ -108,7 +110,9 @@ func TestM13_R08_A_StatusInspectRevokeAndExpiryDuringAnswerHold(t *testing.T) {
 				close(release)
 			}
 		}()
-		h.botHTTP.push(m13CallbackUpdate(h.nextUpd(), "cb_r08a1_insp", m13TestUserBUID, m13TestUserBUID, statusPanelID, m13FindBtn(t, statusMk, "#1 查看进度")))
+		inspBtn := m13FindBtn(t, statusMk, "#1 查看进度")
+		h.waitButtonReady(t, statusPanelID, inspBtn)
+		h.botHTTP.push(m13CallbackUpdate(h.nextUpd(), "cb_r08a1_insp", m13TestUserBUID, m13TestUserBUID, statusPanelID, inspBtn))
 		select {
 		case <-entered:
 		case <-time.After(4 * time.Second):
@@ -206,8 +210,10 @@ func TestM13_R08_A_StatusInspectRevokeAndExpiryDuringAnswerHold(t *testing.T) {
 		panelID := h.botHTTP.sent[0].MessageID
 		h.botHTTP.mu.Unlock()
 		_, mk := h.botHTTP.lastPanel(panelID)
+		confBtn := m13FindBtn(t, mk, "确认测速")
+		h.waitButtonReady(t, panelID, confBtn)
 
-		h.botHTTP.push(m13CallbackUpdate(h.nextUpd(), "cb_r08a2_conf", m13TestUserBUID, m13TestUserBUID, panelID, m13FindBtn(t, mk, "确认测速")))
+		h.botHTTP.push(m13CallbackUpdate(h.nextUpd(), "cb_r08a2_conf", m13TestUserBUID, m13TestUserBUID, panelID, confBtn))
 		<-h.beA.reachedSlot0
 
 		// Open /status while task is running so `#1 查看进度` button is rendered on the visible list!
@@ -231,6 +237,7 @@ func TestM13_R08_A_StatusInspectRevokeAndExpiryDuringAnswerHold(t *testing.T) {
 		}
 		h.botHTTP.mu.Unlock()
 		oldInspectBtn := m13FindBtn(t, statusMk, "#1 查看进度")
+		h.waitButtonReady(t, statusPanelID, oldInspectBtn)
 
 		// Now let the task complete cleanly (terminal summary + detail result delivered)!
 		close(afterSlot0)
@@ -333,8 +340,10 @@ func TestM13_R08_A_StatusInspectRevokeAndExpiryDuringAnswerHold(t *testing.T) {
 		panelID := h.botHTTP.sent[0].MessageID
 		h.botHTTP.mu.Unlock()
 		_, mk := h.botHTTP.lastPanel(panelID)
+		confBtn := m13FindBtn(t, mk, "确认测速")
+		h.waitButtonReady(t, panelID, confBtn)
 
-		h.botHTTP.push(m13CallbackUpdate(h.nextUpd(), "cb_r08a3_conf", m13TestUserBUID, m13TestUserBUID, panelID, m13FindBtn(t, mk, "确认测速")))
+		h.botHTTP.push(m13CallbackUpdate(h.nextUpd(), "cb_r08a3_conf", m13TestUserBUID, m13TestUserBUID, panelID, confBtn))
 		<-h.beA.reachedSlot0
 
 		h.botHTTP.push(m13DMUpdate(h.nextUpd(), h.nextMsg(), m13TestUserBUID, "/status"))
@@ -366,7 +375,9 @@ func TestM13_R08_A_StatusInspectRevokeAndExpiryDuringAnswerHold(t *testing.T) {
 				close(release)
 			}
 		}()
-		h.botHTTP.push(m13CallbackUpdate(h.nextUpd(), "cb_r08a3_insp", m13TestUserBUID, m13TestUserBUID, statusPanelID, m13FindBtn(t, statusMk, "#1 查看进度")))
+		inspBtn := m13FindBtn(t, statusMk, "#1 查看进度")
+		h.waitButtonReady(t, statusPanelID, inspBtn)
+		h.botHTTP.push(m13CallbackUpdate(h.nextUpd(), "cb_r08a3_insp", m13TestUserBUID, m13TestUserBUID, statusPanelID, inspBtn))
 		select {
 		case <-entered:
 		case <-time.After(4 * time.Second):
@@ -457,8 +468,10 @@ func TestM13_R08_B_StatusInspectNeverSendsStaleRunningProgressAfterCompletion(t 
 		panelID := h.botHTTP.sent[0].MessageID
 		h.botHTTP.mu.Unlock()
 		_, mk := h.botHTTP.lastPanel(panelID)
+		confBtn := m13FindBtn(t, mk, "确认测速")
+		h.waitButtonReady(t, panelID, confBtn)
 
-		h.botHTTP.push(m13CallbackUpdate(h.nextUpd(), "cb_r08b1_conf", m13TestUserBUID, m13TestUserBUID, panelID, m13FindBtn(t, mk, "确认测速")))
+		h.botHTTP.push(m13CallbackUpdate(h.nextUpd(), "cb_r08b1_conf", m13TestUserBUID, m13TestUserBUID, panelID, confBtn))
 		<-h.beA.reachedSlot0
 
 		subj, _ := h.tgAuth.ResolveSubject(ctx, userBIdent, time.Time{})
@@ -507,7 +520,9 @@ func TestM13_R08_B_StatusInspectNeverSendsStaleRunningProgressAfterCompletion(t 
 				close(release)
 			}
 		}()
-		h.botHTTP.push(m13CallbackUpdate(h.nextUpd(), "cb_r08b1_insp", m13TestUserBUID, m13TestUserBUID, statusPanelID, m13FindBtn(t, statusMk, "#1 查看进度")))
+		inspBtn := m13FindBtn(t, statusMk, "#1 查看进度")
+		h.waitButtonReady(t, statusPanelID, inspBtn)
+		h.botHTTP.push(m13CallbackUpdate(h.nextUpd(), "cb_r08b1_insp", m13TestUserBUID, m13TestUserBUID, statusPanelID, inspBtn))
 		select {
 		case <-entered:
 		case <-time.After(4 * time.Second):
@@ -599,8 +614,10 @@ func TestM13_R08_B_StatusInspectNeverSendsStaleRunningProgressAfterCompletion(t 
 		panelID := h.botHTTP.sent[0].MessageID
 		h.botHTTP.mu.Unlock()
 		_, mk := h.botHTTP.lastPanel(panelID)
+		confBtn := m13FindBtn(t, mk, "确认测速")
+		h.waitButtonReady(t, panelID, confBtn)
 
-		h.botHTTP.push(m13CallbackUpdate(h.nextUpd(), "cb_r08b2_conf", m13TestUserBUID, m13TestUserBUID, panelID, m13FindBtn(t, mk, "确认测速")))
+		h.botHTTP.push(m13CallbackUpdate(h.nextUpd(), "cb_r08b2_conf", m13TestUserBUID, m13TestUserBUID, panelID, confBtn))
 		<-h.beA.reachedSlot0
 
 		subj, _ := h.tgAuth.ResolveSubject(ctx, userBIdent, time.Time{})
@@ -636,8 +653,10 @@ func TestM13_R08_B_StatusInspectNeverSendsStaleRunningProgressAfterCompletion(t 
 		h.botHTTP.mu.Unlock()
 
 		// Inject HTTP 429 retry_after=1s ONLY on `#1 查看进度`'s first sendMessage (NO answerCallbackQuery hold)!
+		inspBtn := m13FindBtn(t, statusMk, "#1 查看进度")
+		h.waitButtonReady(t, statusPanelID, inspBtn)
 		h.botHTTP.enqueueSend429(1)
-		h.botHTTP.push(m13CallbackUpdate(h.nextUpd(), "cb_r08b2_insp", m13TestUserBUID, m13TestUserBUID, statusPanelID, m13FindBtn(t, statusMk, "#1 查看进度")))
+		h.botHTTP.push(m13CallbackUpdate(h.nextUpd(), "cb_r08b2_insp", m13TestUserBUID, m13TestUserBUID, statusPanelID, inspBtn))
 
 		// Wait for the 429 sendMessage ("【任务实时进度】... 1/5") to arrive.
 		h.botHTTP.waitFor(t, "r08b2 inspect 429 sendMessage", 3*time.Second, func() bool {
@@ -746,8 +765,10 @@ func TestM13_R08_B_StatusInspectNeverSendsStaleRunningProgressAfterCompletion(t 
 		panelID := h.botHTTP.sent[0].MessageID
 		h.botHTTP.mu.Unlock()
 		_, mk := h.botHTTP.lastPanel(panelID)
+		confBtn := m13FindBtn(t, mk, "确认测速")
+		h.waitButtonReady(t, panelID, confBtn)
 
-		h.botHTTP.push(m13CallbackUpdate(h.nextUpd(), "cb_r08b3_conf", m13TestUserBUID, m13TestUserBUID, panelID, m13FindBtn(t, mk, "确认测速")))
+		h.botHTTP.push(m13CallbackUpdate(h.nextUpd(), "cb_r08b3_conf", m13TestUserBUID, m13TestUserBUID, panelID, confBtn))
 		<-h.beA.reachedSlot0
 
 		subj, _ := h.tgAuth.ResolveSubject(ctx, userBIdent, time.Time{})
@@ -783,8 +804,10 @@ func TestM13_R08_B_StatusInspectNeverSendsStaleRunningProgressAfterCompletion(t 
 		h.botHTTP.mu.Unlock()
 
 		// First sendMessage hits 429(1s) while at 1/5 -> advance backend to 2/5 during 1s wait!
+		inspBtn := m13FindBtn(t, statusMk, "#1 查看进度")
+		h.waitButtonReady(t, statusPanelID, inspBtn)
 		h.botHTTP.enqueueSend429(1)
-		h.botHTTP.push(m13CallbackUpdate(h.nextUpd(), "cb_r08b3_insp", m13TestUserBUID, m13TestUserBUID, statusPanelID, m13FindBtn(t, statusMk, "#1 查看进度")))
+		h.botHTTP.push(m13CallbackUpdate(h.nextUpd(), "cb_r08b3_insp", m13TestUserBUID, m13TestUserBUID, statusPanelID, inspBtn))
 		h.botHTTP.waitFor(t, "r08b3 inspect 429 at 1/5", 3*time.Second, func() bool {
 			for _, c := range h.botHTTP.calls {
 				if c.Method == "sendMessage" && c.HTTPStatus == http.StatusTooManyRequests && strings.Contains(c.Text, "已处理 1/5") {
@@ -862,8 +885,10 @@ func TestM13_R08_Sibling_StatusViewResultAndRefreshRevokeDuringAnswerHold(t *tes
 	panelID := h.botHTTP.sent[0].MessageID
 	h.botHTTP.mu.Unlock()
 	_, mk := h.botHTTP.lastPanel(panelID)
+	confBtn := m13FindBtn(t, mk, "确认测速")
+	h.waitButtonReady(t, panelID, confBtn)
 
-	h.botHTTP.push(m13CallbackUpdate(h.nextUpd(), "cb_r08sib_conf", m13TestUserBUID, m13TestUserBUID, panelID, m13FindBtn(t, mk, "确认测速")))
+	h.botHTTP.push(m13CallbackUpdate(h.nextUpd(), "cb_r08sib_conf", m13TestUserBUID, m13TestUserBUID, panelID, confBtn))
 	h.botHTTP.waitFor(t, "r08sib completed with detail", 4*time.Second, func() bool {
 		txt, _ := h.botHTTP.lastPanelLocked(panelID)
 		if !strings.Contains(txt, "【测速任务已完成】") {
@@ -908,7 +933,9 @@ func TestM13_R08_Sibling_StatusViewResultAndRefreshRevokeDuringAnswerHold(t *tes
 			close(release)
 		}
 	}()
-	h.botHTTP.push(m13CallbackUpdate(h.nextUpd(), "cb_r08sib_view", m13TestUserBUID, m13TestUserBUID, statusPanelID, m13FindBtn(t, statusMk, "#1 查看已持久化结果")))
+	viewBtn := m13FindBtn(t, statusMk, "#1 查看已持久化结果")
+	h.waitButtonReady(t, statusPanelID, viewBtn)
+	h.botHTTP.push(m13CallbackUpdate(h.nextUpd(), "cb_r08sib_view", m13TestUserBUID, m13TestUserBUID, statusPanelID, viewBtn))
 	select {
 	case <-entered:
 	case <-time.After(4 * time.Second):

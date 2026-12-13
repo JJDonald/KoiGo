@@ -70,8 +70,10 @@ func TestM13_R07_A_ManualRefreshRevokeAndExpiryDuringAnswerHold(t *testing.T) {
 		panelID := h.botHTTP.sent[0].MessageID
 		h.botHTTP.mu.Unlock()
 		_, mk := h.botHTTP.lastPanel(panelID)
+		confBtn := m13FindBtn(t, mk, "确认测速")
+		h.waitButtonReady(t, panelID, confBtn)
 
-		h.botHTTP.push(m13CallbackUpdate(h.nextUpd(), "cb_r07a1_conf", m13TestUserBUID, m13TestUserBUID, panelID, m13FindBtn(t, mk, "确认测速")))
+		h.botHTTP.push(m13CallbackUpdate(h.nextUpd(), "cb_r07a1_conf", m13TestUserBUID, m13TestUserBUID, panelID, confBtn))
 		h.botHTTP.waitFor(t, "r07a1 initial task_active panel", 4*time.Second, func() bool {
 			txt, _ := h.botHTTP.lastPanelLocked(panelID)
 			return strings.Contains(txt, "正在测速")
@@ -105,7 +107,9 @@ func TestM13_R07_A_ManualRefreshRevokeAndExpiryDuringAnswerHold(t *testing.T) {
 		}()
 
 		_, activeMk := h.botHTTP.lastPanel(panelID)
-		h.botHTTP.push(m13CallbackUpdate(h.nextUpd(), "cb_r07a1_ref", m13TestUserBUID, m13TestUserBUID, panelID, m13FindBtn(t, activeMk, "刷新")))
+		refBtn := m13FindBtn(t, activeMk, "刷新")
+		h.waitButtonReady(t, panelID, refBtn)
+		h.botHTTP.push(m13CallbackUpdate(h.nextUpd(), "cb_r07a1_ref", m13TestUserBUID, m13TestUserBUID, panelID, refBtn))
 
 		select {
 		case <-entered:
@@ -217,8 +221,10 @@ func TestM13_R07_A_ManualRefreshRevokeAndExpiryDuringAnswerHold(t *testing.T) {
 		panelID := h.botHTTP.sent[0].MessageID
 		h.botHTTP.mu.Unlock()
 		_, mk := h.botHTTP.lastPanel(panelID)
+		confBtn := m13FindBtn(t, mk, "确认测速")
+		h.waitButtonReady(t, panelID, confBtn)
 
-		h.botHTTP.push(m13CallbackUpdate(h.nextUpd(), "cb_r07a2_conf", m13TestUserBUID, m13TestUserBUID, panelID, m13FindBtn(t, mk, "确认测速")))
+		h.botHTTP.push(m13CallbackUpdate(h.nextUpd(), "cb_r07a2_conf", m13TestUserBUID, m13TestUserBUID, panelID, confBtn))
 		h.botHTTP.waitFor(t, "r07a2 initial task_active panel", 4*time.Second, func() bool {
 			txt, _ := h.botHTTP.lastPanelLocked(panelID)
 			return strings.Contains(txt, "正在测速")
@@ -249,7 +255,9 @@ func TestM13_R07_A_ManualRefreshRevokeAndExpiryDuringAnswerHold(t *testing.T) {
 		}()
 
 		_, activeMk := h.botHTTP.lastPanel(panelID)
-		h.botHTTP.push(m13CallbackUpdate(h.nextUpd(), "cb_r07a2_ref", m13TestUserBUID, m13TestUserBUID, panelID, m13FindBtn(t, activeMk, "刷新")))
+		refBtn := m13FindBtn(t, activeMk, "刷新")
+		h.waitButtonReady(t, panelID, refBtn)
+		h.botHTTP.push(m13CallbackUpdate(h.nextUpd(), "cb_r07a2_ref", m13TestUserBUID, m13TestUserBUID, panelID, refBtn))
 		select {
 		case <-entered:
 		case <-time.After(4 * time.Second):
@@ -362,8 +370,10 @@ func TestM13_R07_B_ManualRefreshNeverOverwritesNewerProgress(t *testing.T) {
 	panelID := h.botHTTP.sent[0].MessageID
 	h.botHTTP.mu.Unlock()
 	_, mk := h.botHTTP.lastPanel(panelID)
+	confBtn := m13FindBtn(t, mk, "确认测速")
+	h.waitButtonReady(t, panelID, confBtn)
 
-	h.botHTTP.push(m13CallbackUpdate(h.nextUpd(), "cb_r07b_conf", m13TestUserBUID, m13TestUserBUID, panelID, m13FindBtn(t, mk, "确认测速")))
+	h.botHTTP.push(m13CallbackUpdate(h.nextUpd(), "cb_r07b_conf", m13TestUserBUID, m13TestUserBUID, panelID, confBtn))
 	h.botHTTP.waitFor(t, "r07b initial task_active edit", 4*time.Second, func() bool {
 		txt, _ := h.botHTTP.lastPanelLocked(panelID)
 		return strings.Contains(txt, "正在测速")
@@ -412,7 +422,9 @@ func TestM13_R07_B_ManualRefreshNeverOverwritesNewerProgress(t *testing.T) {
 		}
 	}()
 	_, activeMk := h.botHTTP.lastPanel(panelID)
-	h.botHTTP.push(m13CallbackUpdate(h.nextUpd(), "cb_r07b_ref", m13TestUserBUID, m13TestUserBUID, panelID, m13FindBtn(t, activeMk, "刷新")))
+	refBtn := m13FindBtn(t, activeMk, "刷新")
+	h.waitButtonReady(t, panelID, refBtn)
+	h.botHTTP.push(m13CallbackUpdate(h.nextUpd(), "cb_r07b_ref", m13TestUserBUID, m13TestUserBUID, panelID, refBtn))
 	select {
 	case <-entered:
 	case <-time.After(4 * time.Second):
@@ -547,8 +559,10 @@ func TestM13_R07_C_ManualRefresh429AutoRecoveryWhileBackendSilent(t *testing.T) 
 		panelID := h.botHTTP.sent[0].MessageID
 		h.botHTTP.mu.Unlock()
 		_, mk := h.botHTTP.lastPanel(panelID)
+		confBtn := m13FindBtn(t, mk, "确认测速")
+		h.waitButtonReady(t, panelID, confBtn)
 
-		h.botHTTP.push(m13CallbackUpdate(h.nextUpd(), "cb_r07c1_conf", m13TestUserBUID, m13TestUserBUID, panelID, m13FindBtn(t, mk, "确认测速")))
+		h.botHTTP.push(m13CallbackUpdate(h.nextUpd(), "cb_r07c1_conf", m13TestUserBUID, m13TestUserBUID, panelID, confBtn))
 		<-h.beA.reachedSlot0
 
 		// Wait for first automatic progress edit (1/5) to succeed; keep backend COMPLETELY SILENT afterward!
@@ -558,9 +572,10 @@ func TestM13_R07_C_ManualRefresh429AutoRecoveryWhileBackendSilent(t *testing.T) 
 		})
 
 		// Inject HTTP 429 retry_after=1s on manual [刷新], keeping backend silent.
-		h.botHTTP.enqueueEdit429(1)
 		_, activeMk := h.botHTTP.lastPanel(panelID)
 		refBtn := m13FindBtn(t, activeMk, "刷新")
+		h.waitButtonReady(t, panelID, refBtn)
+		h.botHTTP.enqueueEdit429(1)
 		h.botHTTP.push(m13CallbackUpdate(h.nextUpd(), "cb_r07c1_ref1", m13TestUserBUID, m13TestUserBUID, panelID, refBtn))
 
 		// Wait for the 429 edit call to be recorded.
@@ -695,8 +710,10 @@ func TestM13_R07_C_ManualRefresh429AutoRecoveryWhileBackendSilent(t *testing.T) 
 		panelID := h.botHTTP.sent[0].MessageID
 		h.botHTTP.mu.Unlock()
 		_, mk := h.botHTTP.lastPanel(panelID)
+		confBtn := m13FindBtn(t, mk, "确认测速")
+		h.waitButtonReady(t, panelID, confBtn)
 
-		h.botHTTP.push(m13CallbackUpdate(h.nextUpd(), "cb_r07c2_conf", m13TestUserBUID, m13TestUserBUID, panelID, m13FindBtn(t, mk, "确认测速")))
+		h.botHTTP.push(m13CallbackUpdate(h.nextUpd(), "cb_r07c2_conf", m13TestUserBUID, m13TestUserBUID, panelID, confBtn))
 		<-h.beA.reachedSlot0
 		h.botHTTP.waitFor(t, "r07c2 auto progress 1/5", 4*time.Second, func() bool {
 			txt, _ := h.botHTTP.lastPanelLocked(panelID)
@@ -704,9 +721,10 @@ func TestM13_R07_C_ManualRefresh429AutoRecoveryWhileBackendSilent(t *testing.T) 
 		})
 
 		// Part 1: 429(1s) while backend silent -> recovery gets `400 message is not modified` and settles cleanly!
-		h.botHTTP.enqueueEdit429(1)
 		_, activeMk := h.botHTTP.lastPanel(panelID)
 		refBtn := m13FindBtn(t, activeMk, "刷新")
+		h.waitButtonReady(t, panelID, refBtn)
+		h.botHTTP.enqueueEdit429(1)
 		h.botHTTP.push(m13CallbackUpdate(h.nextUpd(), "cb_r07c2_ref1", m13TestUserBUID, m13TestUserBUID, panelID, refBtn))
 
 		h.botHTTP.waitFor(t, "recovery hits idempotent 400 NotModified", 3*time.Second, func() bool {
