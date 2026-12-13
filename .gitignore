@@ -1,4 +1,5 @@
 /data/
+/private/
 /config.yaml
 /config.local.*
 .env

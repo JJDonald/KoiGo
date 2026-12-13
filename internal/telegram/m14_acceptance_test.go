@@ -1300,29 +1300,86 @@ func TestM14_A23_MissingFontLatinFontPostRenderRevoke429UnknownAnd403(t *testing
 
 	// 6. Encoded byte cap overflow triggers automatic half-rows re-pagination without dropping rows!
 	t.Run("byte_overflow_repagination", func(t *testing.T) {
-		// First render a 3-row baseline to measure its exact PNG byte size, then set MaxEncodedBytes slightly below it!
-		hBase := newM14Harness(t, m14HarnessOpts{fontMode: "cjk"})
+		// Control 1: Render an unrestricted 3-row single-page baseline and verify it stays 1 page.
+		hBase := newM14Harness(t, m14HarnessOpts{fontMode: "cjk", rowsPerPage: 3})
 		hBase.sendCmdAndConfirm(m13TestAdminUID, "/ping?s=beA&sort=o&include=HK demo")
 		hBase.botSrv.waitFor(t, "baseline 1-page PNG", 6*time.Second, func() bool { return len(hBase.botSrv.uploads) >= 1 })
+		time.Sleep(150 * time.Millisecond)
 		_, _, _, _, baseUps := hBase.botSrv.snapshot()
-		fullBytes := len(baseUps[0].PNG)
+		if len(baseUps) != 1 {
+			t.Fatalf("unrestricted 3-row baseline expected strictly 1 PNG page, got %d", len(baseUps))
+		}
+		assertUploadedPNGValidAndClean(t, baseUps[0], m13TestBotToken)
+		fullBytes := int64(len(baseUps[0].PNG))
+
+		// Control 2: Measure 1-row PNG sizes for the exact same 3-node dataset so we select a byte
+		// cap with thousands of bytes of deterministic margin below 3-row PNG AND above 1-row PNG
+		// (immune to ~50B DEFLATE compression shifts from footer timestamps or task IDs — V034-R03).
+		hOneRow := newM14Harness(t, m14HarnessOpts{fontMode: "cjk", rowsPerPage: 1})
+		hOneRow.sendCmdAndConfirm(m13TestAdminUID, "/ping?s=beA&sort=o&include=HK demo")
+		hOneRow.botSrv.waitFor(t, "1-row baseline 3 PNGs", 6*time.Second, func() bool { return len(hOneRow.botSrv.uploads) >= 3 })
+		_, _, _, _, oneRowUps := hOneRow.botSrv.snapshot()
+		var maxOneRowBytes int64
+		for _, u := range oneRowUps {
+			if sz := int64(len(u.PNG)); sz > maxOneRowBytes {
+				maxOneRowBytes = sz
+			}
+		}
+		if fullBytes <= maxOneRowBytes+1000 {
+			t.Fatalf("expected wide deterministic size separation between 3-row (%d B) and 1-row (%d B) PNGs", fullBytes, maxOneRowBytes)
+		}
+		capBytes := maxOneRowBytes + (fullBytes-maxOneRowBytes)/2
+		if fullBytes <= capBytes {
+			t.Fatalf("full 3-row PNG (%d B) must strictly exceed capBytes (%d B)", fullBytes, capBytes)
+		}
 
 		oTight := render.DefaultRenderOptions()
 		oTight.RowsPerPage = 3
-		oTight.MaxEncodedBytes = int64(fullBytes - 20)
-		oTight.RouteLimits.DocumentMaxBytes = int64(fullBytes - 20)
+		oTight.MaxEncodedBytes = capBytes
+		oTight.RouteLimits.DocumentMaxBytes = capBytes
 
 		hTight := newM14Harness(t, m14HarnessOpts{fontMode: "cjk", renderOptionsOverride: &oTight})
 		hTight.sendCmdAndConfirm(m13TestAdminUID, "/ping?s=beA&sort=o&include=HK demo")
-		hTight.botSrv.waitFor(t, "auto re-paginated PNG pages", 6*time.Second, func() bool {
-			return len(hTight.botSrv.uploads) >= 2
+		hTight.botSrv.waitFor(t, "auto re-paginated 3 PNG pages", 6*time.Second, func() bool {
+			return len(hTight.botSrv.uploads) >= 3
 		})
+		time.Sleep(150 * time.Millisecond)
 		_, _, _, _, tightUps := hTight.botSrv.snapshot()
+		if len(tightUps) != 3 {
+			t.Fatalf("expected 3 complete re-paginated pages (3 -> 1 row/page), got %d", len(tightUps))
+		}
+		wantCaptions := []string{
+			"第 1 页（行 1-1/3）",
+			"第 2 页（行 2-2/3）",
+			"第 3/3 页（行 3-3/3）",
+		}
+		wantFiles := []string{"-p01.png", "-p02.png", "-p03.png"}
+		sizes := make([]int, len(tightUps))
 		for i, u := range tightUps {
+			sizes[i] = len(u.PNG)
 			if int64(len(u.PNG)) > oTight.MaxEncodedBytes {
 				t.Fatalf("re-paginated page[%d] still exceeded MaxEncodedBytes (%d > %d)", i, len(u.PNG), oTight.MaxEncodedBytes)
 			}
+			if !strings.Contains(u.Filename, wantFiles[i]) {
+				t.Fatalf("re-paginated page[%d] filename=%q, want %q", i, u.Filename, wantFiles[i])
+			}
+			if !strings.Contains(u.Caption, wantCaptions[i]) {
+				t.Fatalf("re-paginated page[%d] caption=%q, want row coverage %q", i, u.Caption, wantCaptions[i])
+			}
 			assertUploadedPNGValidAndClean(t, u, m13TestBotToken)
 		}
+		sentPages := make(map[int]bool, 3)
+		for _, d := range queryResultDeliveries(t, hTight.cfg.DBPath) {
+			if d.BackendID == "beA" && d.DeliveryStatus == store.TelegramDeliverySent {
+				sentPages[d.PageIndex] = true
+			}
+		}
+		for p := 1; p <= 3; p++ {
+			if !sentPages[p] {
+				t.Fatalf("expected SQLite sent receipt for re-paginated page %d, got %v", p, sentPages)
+			}
+		}
+		t.Logf("V034-R03 byte_overflow_repagination: full3Row=%d B, max1Row=%d B, cap=%d B, split=%v B",
+			fullBytes, maxOneRowBytes, capBytes, sizes)
 	})
 }
