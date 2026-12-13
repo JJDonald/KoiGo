@@ -21,11 +21,12 @@ const (
 	TelegramSessionStateRestartInvalidated = "restart_invalidated"
 
 	// Sanitized Telegram delivery statuses independent of task lifecycle (§3.4).
-	TelegramDeliveryPending    = "pending"
-	TelegramDeliverySent       = "sent"
-	TelegramDeliveryFailed     = "failed"
-	TelegramDeliveryUnknown    = "unknown"
-	TelegramDeliverySuppressed = "suppressed"
+	TelegramDeliveryPending     = "pending"
+	TelegramDeliveryRateLimited = "rate_limited"
+	TelegramDeliverySent        = "sent"
+	TelegramDeliveryFailed      = "failed"
+	TelegramDeliveryUnknown     = "unknown"
+	TelegramDeliverySuppressed  = "suppressed"
 
 	// Sanitized Telegram update receipt outcomes (M12 R02).
 	// Non-terminal outcomes remain re-doable across crash/restart.
@@ -173,10 +174,22 @@ func isValidTelegramSessionState(state string) bool {
 func isValidTelegramDeliveryStatus(status string) bool {
 	switch status {
 	case TelegramDeliveryPending,
+		TelegramDeliveryRateLimited,
 		TelegramDeliverySent,
 		TelegramDeliveryFailed,
 		TelegramDeliveryUnknown,
 		TelegramDeliverySuppressed:
+		return true
+	default:
+		return false
+	}
+}
+
+func isPreDeliveryOriginStatus(status string) bool {
+	switch status {
+	case TelegramDeliveryPending,
+		TelegramDeliveryRateLimited,
+		TelegramDeliveryFailed:
 		return true
 	default:
 		return false
@@ -844,7 +857,7 @@ func (s *Store) UpsertTelegramSessionReceipt(ctx context.Context, rec TelegramSe
 	}
 
 	keepRetryNotBefore := 0
-	if rec.Revision == 1 && deliveryStatus == TelegramDeliveryFailed && isActiveTelegramSessionState(rec.State) {
+	if rec.Revision == 1 && (deliveryStatus == TelegramDeliveryFailed || deliveryStatus == TelegramDeliveryRateLimited) && isActiveTelegramSessionState(rec.State) {
 		keepRetryNotBefore = 1
 	}
 	if _, err := tx.ExecContext(ctx,
@@ -1109,8 +1122,7 @@ func (s *Store) RecordTelegramOriginPreDeliveryFailure(
 	if sess.Revision != 1 || !isActiveTelegramSessionState(sess.State) || !isActiveTelegramSessionState(orig.State) {
 		return nil
 	}
-	if (sess.DeliveryStatus != TelegramDeliveryPending && sess.DeliveryStatus != TelegramDeliveryFailed) ||
-		(orig.DeliveryStatus != TelegramDeliveryPending && orig.DeliveryStatus != TelegramDeliveryFailed) {
+	if !isPreDeliveryOriginStatus(sess.DeliveryStatus) || !isPreDeliveryOriginStatus(orig.DeliveryStatus) {
 		return nil
 	}
 
@@ -1121,7 +1133,7 @@ func (s *Store) RecordTelegramOriginPreDeliveryFailure(
 		   AND session_id = ?
 		   AND revision = 1
 		   AND state IN (?, ?, ?)
-		   AND delivery_status IN (?, ?)`,
+		   AND delivery_status IN (?, ?, ?)`,
 		TelegramDeliveryFailed,
 		updatedAtMs,
 		botKeyHash,
@@ -1130,6 +1142,7 @@ func (s *Store) RecordTelegramOriginPreDeliveryFailure(
 		TelegramSessionStateAwaitingConfirm,
 		TelegramSessionStateConfirming,
 		TelegramDeliveryPending,
+		TelegramDeliveryRateLimited,
 		TelegramDeliveryFailed,
 	); err != nil {
 		return wrapTxErr(ctx, "record_telegram_origin_pre_delivery_failure", err)
@@ -1137,13 +1150,20 @@ func (s *Store) RecordTelegramOriginPreDeliveryFailure(
 
 	if _, err := tx.ExecContext(ctx,
 		`UPDATE telegram_origin_receipts
-		 SET delivery_status = ?, retry_not_before = ?, updated_at = ?
+		 SET delivery_status = ?,
+		     retry_not_before = CASE
+		         WHEN delivery_status = ? THEN MAX(retry_not_before, ?)
+		         ELSE ?
+		     END,
+		     updated_at = ?
 		 WHERE bot_key_hash = ?
 		   AND origin_key_hash = ?
 		   AND session_id = ?
 		   AND state IN (?, ?, ?)
-		   AND delivery_status IN (?, ?)`,
+		   AND delivery_status IN (?, ?, ?)`,
 		TelegramDeliveryFailed,
+		TelegramDeliveryRateLimited,
+		retryNotBeforeMs,
 		retryNotBeforeMs,
 		updatedAtMs,
 		botKeyHash,
@@ -1153,6 +1173,7 @@ func (s *Store) RecordTelegramOriginPreDeliveryFailure(
 		TelegramSessionStateAwaitingConfirm,
 		TelegramSessionStateConfirming,
 		TelegramDeliveryPending,
+		TelegramDeliveryRateLimited,
 		TelegramDeliveryFailed,
 	); err != nil {
 		return wrapTxErr(ctx, "record_telegram_origin_pre_delivery_failure", err)
@@ -1164,17 +1185,262 @@ func (s *Store) RecordTelegramOriginPreDeliveryFailure(
 	return nil
 }
 
+// RecordTelegramOriginRateLimited atomically transitions a revision-1 active draft session
+// and its matching origin receipt from pre-delivery ('pending', 'rate_limited', or 'failed')
+// into the exclusive pre-wait 'rate_limited' state and persists a strictly positive
+// retry_not_before Unix-ms deadline on telegram_origin_receipts in a single write transaction.
+//
+// While in 'rate_limited', competing TryClaimTelegramOriginReceiptWithLegacyScopes calls are
+// strictly rejected (claimed=false) so no concurrent delivery can steal or send early during
+// the retry_after wait, while an abrupt crash preserves retry_not_before for startup recovery
+// (M12 R06-A1). Post-delivery ('sent'), uncertain ('unknown'), 'suppressed', revision > 1,
+// confirmed_preview, terminal/invalidated, or mismatched rows are never downgraded.
+func (s *Store) RecordTelegramOriginRateLimited(
+	ctx context.Context,
+	botKeyHash, originKeyHash, sessionID string,
+	retryNotBefore, updatedAt time.Time,
+) error {
+	if !isSafeSanitizedToken(botKeyHash, maxTelegramTokenLen) {
+		return fmt.Errorf("%w: bot_key_hash is invalid", ErrInvalidTelegramReceipt)
+	}
+	if !isSafeSanitizedToken(originKeyHash, maxTelegramTokenLen) {
+		return fmt.Errorf("%w: origin_key_hash is invalid", ErrInvalidTelegramReceipt)
+	}
+	if !isSafeSanitizedToken(sessionID, maxTelegramTokenLen) {
+		return fmt.Errorf("%w: session_id is invalid", ErrInvalidTelegramReceipt)
+	}
+	if retryNotBefore.IsZero() || retryNotBefore.UTC().UnixMilli() <= 0 {
+		return fmt.Errorf("%w: retry_not_before must be > 0", ErrInvalidTelegramReceipt)
+	}
+	if s == nil {
+		return ErrStoreClosed
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return ErrStoreClosed
+	}
+
+	retryNotBeforeMs := retryNotBefore.UTC().UnixMilli()
+	updatedAtMs := resolveUTCUnixMilli(updatedAt, time.Now().UTC())
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return wrapTxErr(ctx, "record_telegram_origin_rate_limited", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	sess, sessFound, err := scanSessionReceipt(tx, ctx, botKeyHash, sessionID)
+	if err != nil {
+		return wrapTxErr(ctx, "record_telegram_origin_rate_limited", err)
+	}
+	orig, origFound, err := scanOriginReceipt(tx, ctx, botKeyHash, originKeyHash)
+	if err != nil {
+		return wrapTxErr(ctx, "record_telegram_origin_rate_limited", err)
+	}
+	if !sessFound || !origFound || orig.SessionID != sessionID {
+		return nil
+	}
+	if sess.Revision != 1 || !isActiveTelegramSessionState(sess.State) || !isActiveTelegramSessionState(orig.State) {
+		return nil
+	}
+	if !isPreDeliveryOriginStatus(sess.DeliveryStatus) || !isPreDeliveryOriginStatus(orig.DeliveryStatus) {
+		return nil
+	}
+
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE telegram_session_receipts
+		 SET delivery_status = ?, updated_at = ?
+		 WHERE bot_key_hash = ?
+		   AND session_id = ?
+		   AND revision = 1
+		   AND state IN (?, ?, ?)
+		   AND delivery_status IN (?, ?, ?)`,
+		TelegramDeliveryRateLimited,
+		updatedAtMs,
+		botKeyHash,
+		sessionID,
+		TelegramSessionStateSelecting,
+		TelegramSessionStateAwaitingConfirm,
+		TelegramSessionStateConfirming,
+		TelegramDeliveryPending,
+		TelegramDeliveryRateLimited,
+		TelegramDeliveryFailed,
+	); err != nil {
+		return wrapTxErr(ctx, "record_telegram_origin_rate_limited", err)
+	}
+
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE telegram_origin_receipts
+		 SET delivery_status = ?, retry_not_before = MAX(retry_not_before, ?), updated_at = ?
+		 WHERE bot_key_hash = ?
+		   AND origin_key_hash = ?
+		   AND session_id = ?
+		   AND state IN (?, ?, ?)
+		   AND delivery_status IN (?, ?, ?)`,
+		TelegramDeliveryRateLimited,
+		retryNotBeforeMs,
+		updatedAtMs,
+		botKeyHash,
+		originKeyHash,
+		sessionID,
+		TelegramSessionStateSelecting,
+		TelegramSessionStateAwaitingConfirm,
+		TelegramSessionStateConfirming,
+		TelegramDeliveryPending,
+		TelegramDeliveryRateLimited,
+		TelegramDeliveryFailed,
+	); err != nil {
+		return wrapTxErr(ctx, "record_telegram_origin_rate_limited", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return wrapCommitErr("record_telegram_origin_rate_limited", err)
+	}
+	return nil
+}
+
+// TransitionTelegramOriginToInFlight atomically normalizes a revision-1 active draft session
+// and its matching origin receipt from ('rate_limited', 'failed', 'pending') to in-flight
+// ('pending') and clears retry_not_before to 0 right before executing an outbound HTTP
+// SendMessage attempt (M12 R06-A1). Allowing idempotent 'pending' -> 'pending' for the exact
+// owning (botKeyHash, originKeyHash, sessionID) eliminates any deadline-boundary race between
+// TryClaimTelegramOriginReceiptWithLegacyScopes and the caller's pre-send wait check.
+// If a process crashes during the subsequent HTTP attempt while delivery_status is 'pending',
+// startup invalidation fails closed (restart_invalidated, zero blind resends).
+// Returns transitioned=false, nil if the row is missing, owned by another session, rev > 1,
+// non-active, or already 'sent'/'unknown'/'suppressed'.
+func (s *Store) TransitionTelegramOriginToInFlight(
+	ctx context.Context,
+	botKeyHash, originKeyHash, sessionID string,
+	updatedAt time.Time,
+) (transitioned bool, err error) {
+	if !isSafeSanitizedToken(botKeyHash, maxTelegramTokenLen) {
+		return false, fmt.Errorf("%w: bot_key_hash is invalid", ErrInvalidTelegramReceipt)
+	}
+	if !isSafeSanitizedToken(originKeyHash, maxTelegramTokenLen) {
+		return false, fmt.Errorf("%w: origin_key_hash is invalid", ErrInvalidTelegramReceipt)
+	}
+	if !isSafeSanitizedToken(sessionID, maxTelegramTokenLen) {
+		return false, fmt.Errorf("%w: session_id is invalid", ErrInvalidTelegramReceipt)
+	}
+	if s == nil {
+		return false, ErrStoreClosed
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return false, ErrStoreClosed
+	}
+
+	updatedAtMs := resolveUTCUnixMilli(updatedAt, time.Now().UTC())
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, wrapTxErr(ctx, "transition_telegram_origin_to_in_flight", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	sess, sessFound, err := scanSessionReceipt(tx, ctx, botKeyHash, sessionID)
+	if err != nil {
+		return false, wrapTxErr(ctx, "transition_telegram_origin_to_in_flight", err)
+	}
+	orig, origFound, err := scanOriginReceipt(tx, ctx, botKeyHash, originKeyHash)
+	if err != nil {
+		return false, wrapTxErr(ctx, "transition_telegram_origin_to_in_flight", err)
+	}
+	if !sessFound || !origFound || orig.SessionID != sessionID {
+		return false, nil
+	}
+	if sess.Revision != 1 || !isActiveTelegramSessionState(sess.State) || !isActiveTelegramSessionState(orig.State) {
+		return false, nil
+	}
+	if !isPreDeliveryOriginStatus(sess.DeliveryStatus) || !isPreDeliveryOriginStatus(orig.DeliveryStatus) {
+		return false, nil
+	}
+
+	resSess, err := tx.ExecContext(ctx,
+		`UPDATE telegram_session_receipts
+		 SET delivery_status = ?, updated_at = ?
+		 WHERE bot_key_hash = ?
+		   AND session_id = ?
+		   AND revision = 1
+		   AND state IN (?, ?, ?)
+		   AND delivery_status IN (?, ?, ?)`,
+		TelegramDeliveryPending,
+		updatedAtMs,
+		botKeyHash,
+		sessionID,
+		TelegramSessionStateSelecting,
+		TelegramSessionStateAwaitingConfirm,
+		TelegramSessionStateConfirming,
+		TelegramDeliveryRateLimited,
+		TelegramDeliveryFailed,
+		TelegramDeliveryPending,
+	)
+	if err != nil {
+		return false, wrapTxErr(ctx, "transition_telegram_origin_to_in_flight", err)
+	}
+	sessAffected, err := resSess.RowsAffected()
+	if err != nil {
+		return false, wrapTxErr(ctx, "transition_telegram_origin_to_in_flight", err)
+	}
+
+	resOrig, err := tx.ExecContext(ctx,
+		`UPDATE telegram_origin_receipts
+		 SET delivery_status = ?, retry_not_before = 0, updated_at = ?
+		 WHERE bot_key_hash = ?
+		   AND origin_key_hash = ?
+		   AND session_id = ?
+		   AND state IN (?, ?, ?)
+		   AND delivery_status IN (?, ?, ?)`,
+		TelegramDeliveryPending,
+		updatedAtMs,
+		botKeyHash,
+		originKeyHash,
+		sessionID,
+		TelegramSessionStateSelecting,
+		TelegramSessionStateAwaitingConfirm,
+		TelegramSessionStateConfirming,
+		TelegramDeliveryRateLimited,
+		TelegramDeliveryFailed,
+		TelegramDeliveryPending,
+	)
+	if err != nil {
+		return false, wrapTxErr(ctx, "transition_telegram_origin_to_in_flight", err)
+	}
+	origAffected, err := resOrig.RowsAffected()
+	if err != nil {
+		return false, wrapTxErr(ctx, "transition_telegram_origin_to_in_flight", err)
+	}
+	if sessAffected != 1 || origAffected != 1 {
+		return false, nil
+	}
+
+	if err := tx.Commit(); err != nil {
+		return false, wrapCommitErr("transition_telegram_origin_to_in_flight", err)
+	}
+	return true, nil
+}
+
 // InvalidateActiveTelegramSessionsOnStartup marks non-terminal draft states
 // (selecting, awaiting_confirm, confirming) for botKeyHash as restart_invalidated
 // and increments their revision while preserving the receipt rows so post-restart
 // callback clicks can produce an accurate restarted/expired response.
 //
-// Provably undelivered revision-1 explicit pre-delivery failures
-// (revision = 1 AND delivery_status = 'failed') are preserved so the origin remains
-// reclaimable across restart recovery while honoring any persisted retry_not_before
-// deadline (M12 R06-A). All delivered ('sent'), in-flight ('pending'), uncertain
-// ('unknown'), 'suppressed', and post-delivery edited (revision > 1) active sessions
-// and origins are still marked restart_invalidated.
+// Because the exclusive DB file lock guarantees any previous process is dead with zero
+// live waiters, startup recovery atomically performs:
+//   - Step A: Convert rev-1 active 'rate_limited' rows (interrupted while waiting for
+//     an explicit 429 retry_after deadline) to 'failed' in both telegram_origin_receipts
+//     and telegram_session_receipts while keeping state active and preserving
+//     retry_not_before intact (M12 R06-A1).
+//   - Step B: Preserve any existing rev-1 active 'failed' rows (and their
+//     retry_not_before) untouched so the origin remains reclaimable across restart.
+//   - Step C: Mark all other active rows ('sent', in-flight 'pending' [mid-HTTP crash],
+//     'unknown', 'suppressed', and revision > 1) as restart_invalidated with
+//     retry_not_before = 0.
+//
+// Returns the count of invalidated session rows.
 func (s *Store) InvalidateActiveTelegramSessionsOnStartup(ctx context.Context, botKeyHash string, now time.Time) (int64, error) {
 	if !isSafeSanitizedToken(botKeyHash, maxTelegramTokenLen) {
 		return 0, fmt.Errorf("%w: bot_key_hash is invalid", ErrInvalidTelegramReceipt)
@@ -1196,6 +1462,103 @@ func (s *Store) InvalidateActiveTelegramSessionsOnStartup(ctx context.Context, b
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	// Step A: Convert ONLY exact matched rev-1 active rate_limited (origin, session) pairs
+	// that carry explicit 429 proof (retry_not_before > 0) to reclaimable failed, keeping
+	// active state and preserving retry_not_before intact in both tables. Any orphan session,
+	// orphan origin, zero retry_not_before, mismatched pair, or rev > 1 row stays out of
+	// Step A and automatically fails closed as restart_invalidated in Step C.
+	type matchedRateLimitedPair struct {
+		originKeyHash string
+		sessionID     string
+	}
+	var matchedPairs []matchedRateLimitedPair
+	rows, err := tx.QueryContext(ctx,
+		`SELECT o.origin_key_hash, o.session_id
+		 FROM telegram_origin_receipts o
+		 INNER JOIN telegram_session_receipts s
+		   ON s.bot_key_hash = o.bot_key_hash
+		  AND s.session_id = o.session_id
+		 WHERE o.bot_key_hash = ?
+		   AND o.state IN (?, ?, ?)
+		   AND o.delivery_status = ?
+		   AND o.retry_not_before > 0
+		   AND s.revision = 1
+		   AND s.state IN (?, ?, ?)
+		   AND s.delivery_status = ?`,
+		botKeyHash,
+		TelegramSessionStateSelecting,
+		TelegramSessionStateAwaitingConfirm,
+		TelegramSessionStateConfirming,
+		TelegramDeliveryRateLimited,
+		TelegramSessionStateSelecting,
+		TelegramSessionStateAwaitingConfirm,
+		TelegramSessionStateConfirming,
+		TelegramDeliveryRateLimited,
+	)
+	if err != nil {
+		return 0, wrapTxErr(ctx, "invalidate_active_telegram_sessions", err)
+	}
+	for rows.Next() {
+		var p matchedRateLimitedPair
+		if err := rows.Scan(&p.originKeyHash, &p.sessionID); err != nil {
+			_ = rows.Close()
+			return 0, wrapTxErr(ctx, "invalidate_active_telegram_sessions", err)
+		}
+		matchedPairs = append(matchedPairs, p)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return 0, wrapTxErr(ctx, "invalidate_active_telegram_sessions", err)
+	}
+	if err := rows.Close(); err != nil {
+		return 0, wrapTxErr(ctx, "invalidate_active_telegram_sessions", err)
+	}
+
+	for _, p := range matchedPairs {
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE telegram_origin_receipts
+			 SET delivery_status = ?, updated_at = ?
+			 WHERE bot_key_hash = ?
+			   AND origin_key_hash = ?
+			   AND session_id = ?
+			   AND state IN (?, ?, ?)
+			   AND delivery_status = ?
+			   AND retry_not_before > 0`,
+			TelegramDeliveryFailed,
+			nowMs,
+			botKeyHash,
+			p.originKeyHash,
+			p.sessionID,
+			TelegramSessionStateSelecting,
+			TelegramSessionStateAwaitingConfirm,
+			TelegramSessionStateConfirming,
+			TelegramDeliveryRateLimited,
+		); err != nil {
+			return 0, wrapTxErr(ctx, "invalidate_active_telegram_sessions", err)
+		}
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE telegram_session_receipts
+			 SET delivery_status = ?, updated_at = ?
+			 WHERE bot_key_hash = ?
+			   AND session_id = ?
+			   AND revision = 1
+			   AND state IN (?, ?, ?)
+			   AND delivery_status = ?`,
+			TelegramDeliveryFailed,
+			nowMs,
+			botKeyHash,
+			p.sessionID,
+			TelegramSessionStateSelecting,
+			TelegramSessionStateAwaitingConfirm,
+			TelegramSessionStateConfirming,
+			TelegramDeliveryRateLimited,
+		); err != nil {
+			return 0, wrapTxErr(ctx, "invalidate_active_telegram_sessions", err)
+		}
+	}
+
+	// Steps B & C: Preserve rev-1 active failed rows (including newly converted rate_limited
+	// rows) and mark all other active sessions/origins as restart_invalidated.
 	res, err := tx.ExecContext(ctx,
 		`UPDATE telegram_session_receipts
 		 SET state = ?, revision = revision + 1, updated_at = ?
@@ -1330,7 +1693,7 @@ func findLegacyOrphanSessionReceipt(
 	}
 
 	placeholders := make([]string, len(scopeHashes))
-	args := make([]any, 0, 2+len(scopeHashes)+16)
+	args := make([]any, 0, 2+len(scopeHashes)+17)
 	args = append(args, botKeyHash, ownerID)
 	for i, sc := range scopeHashes {
 		placeholders[i] = "?"
@@ -1348,6 +1711,7 @@ func findLegacyOrphanSessionReceipt(
 		TelegramSessionStateConfirming,
 		TelegramDeliverySent,
 		TelegramDeliveryPending,
+		TelegramDeliveryRateLimited,
 		TelegramDeliverySuppressed,
 		TelegramSessionStateSelecting,
 		TelegramSessionStateAwaitingConfirm,
@@ -1372,7 +1736,7 @@ func findLegacyOrphanSessionReceipt(
 	                  WHEN s.state = ? THEN 1
 	                  WHEN s.delivery_status = ? THEN 2
 	                  WHEN s.state IN (?, ?, ?, ?) THEN 3
-	                  WHEN s.state IN (?, ?, ?) AND s.delivery_status IN (?, ?, ?) THEN 4
+	                  WHEN s.state IN (?, ?, ?) AND s.delivery_status IN (?, ?, ?, ?) THEN 4
 	                  WHEN s.revision = 1 AND s.state IN (?, ?, ?) AND s.delivery_status = ? THEN 6
 	                  ELSE 5
 	              END ASC,
@@ -1429,13 +1793,18 @@ func (s *Store) TryClaimTelegramOriginReceipt(
 // recorded an explicit revision-1 pre-delivery failure (delivery_status='failed') while still
 // in an active draft state (selecting/awaiting_confirm/confirming), and either no companion
 // session row exists or the referenced session row is also a revision-1 active pre-delivery
-// failure. When reclaiming an existing origin row, retry_not_before is reset to
-// origin.RetryNotBefore and the prior origin receipt is returned in existing alongside
-// claimed=true so callers can enforce any remaining RetryNotBefore deadline. Brand-new claims
-// (no prior origin receipt row) continue returning claimed=true with a zero existing receipt.
-// Confirmed, invalidated, expired, cancelled, superseded, delivery_unknown, pending, sent,
-// suppressed, and revision > 1 rows are never reclaimed and are returned in existing with
-// claimed=false.
+// failure. When reclaiming an existing origin row whose RetryNotBefore is still in the future
+// (> time.Now().UTC()), the newly claimed origin and session rows are atomically written with
+// delivery_status='rate_limited' and retry_not_before=cur.RetryNotBefore so the remaining wait
+// window stays strictly exclusive and double-crash safe (M12 R06-A1); callers then call
+// TransitionTelegramOriginToInFlight right before sending. When cur.RetryNotBefore is zero or
+// already <= time.Now().UTC(), the requested delivery status and origin.RetryNotBefore are
+// written as normal. In both reclaim cases, the prior origin receipt is returned in existing
+// alongside claimed=true so callers can enforce any remaining RetryNotBefore deadline. Brand-new
+// claims (no prior origin receipt row) continue returning claimed=true with a zero existing
+// receipt. Confirmed, invalidated, expired, cancelled, superseded, delivery_unknown, pending,
+// rate_limited, sent, suppressed, and revision > 1 rows are never reclaimed and are returned in
+// existing with claimed=false.
 func (s *Store) TryClaimTelegramOriginReceiptWithLegacyScopes(
 	ctx context.Context,
 	origin TelegramOriginReceipt,
@@ -1650,6 +2019,15 @@ func (s *Store) TryClaimTelegramOriginReceiptWithLegacyScopes(
 		return false, cur, nil
 	}
 
+	writeOriginDelivery := originDelivery
+	writeSessionDelivery := sessionDelivery
+	writeRetryNotBeforeMs := originRetryNotBeforeMs
+	if !cur.RetryNotBefore.IsZero() && cur.RetryNotBefore.After(time.Now().UTC()) {
+		writeOriginDelivery = TelegramDeliveryRateLimited
+		writeSessionDelivery = TelegramDeliveryRateLimited
+		writeRetryNotBeforeMs = cur.RetryNotBefore.UTC().UnixMilli()
+	}
+
 	if _, err := tx.ExecContext(ctx,
 		`UPDATE telegram_origin_receipts
 		 SET owner_id = ?, scope_hash = ?, session_id = ?, state = ?,
@@ -1657,7 +2035,7 @@ func (s *Store) TryClaimTelegramOriginReceiptWithLegacyScopes(
 		     created_at = ?, updated_at = ?
 		 WHERE bot_key_hash = ? AND origin_key_hash = ?`,
 		origin.OwnerID, origin.ScopeHash, origin.SessionID, origin.State,
-		origin.LogicalKeyHash, originDelivery, originRetryNotBeforeMs, originExpiresAtMs,
+		origin.LogicalKeyHash, writeOriginDelivery, writeRetryNotBeforeMs, originExpiresAtMs,
 		originCreatedAtMs, originUpdatedAtMs,
 		origin.BotKeyHash, origin.OriginKeyHash,
 	); err != nil {
@@ -1680,7 +2058,7 @@ func (s *Store) TryClaimTelegramOriginReceiptWithLegacyScopes(
 			     expires_at = excluded.expires_at,
 			     updated_at = excluded.updated_at`,
 			session.BotKeyHash, session.SessionID, session.OwnerID, session.ScopeHash, session.Revision, session.State,
-			session.LogicalKeyHash, sessionDelivery, sessionExpiresAtMs, sessionCreatedAtMs, sessionUpdatedAtMs,
+			session.LogicalKeyHash, writeSessionDelivery, sessionExpiresAtMs, sessionCreatedAtMs, sessionUpdatedAtMs,
 		); err != nil {
 			return false, TelegramOriginReceipt{}, wrapTxErr(ctx, "try_claim_telegram_origin_receipt", err)
 		}
@@ -1707,7 +2085,7 @@ func (s *Store) TryClaimTelegramOriginReceiptWithLegacyScopes(
 			     logical_key_hash, delivery_status, expires_at, created_at, updated_at
 			 ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			session.BotKeyHash, session.SessionID, session.OwnerID, session.ScopeHash, session.Revision, session.State,
-			session.LogicalKeyHash, sessionDelivery, sessionExpiresAtMs, sessionCreatedAtMs, sessionUpdatedAtMs,
+			session.LogicalKeyHash, writeSessionDelivery, sessionExpiresAtMs, sessionCreatedAtMs, sessionUpdatedAtMs,
 		); err != nil {
 			return false, TelegramOriginReceipt{}, wrapTxErr(ctx, "try_claim_telegram_origin_receipt", err)
 		}
@@ -1719,10 +2097,130 @@ func (s *Store) TryClaimTelegramOriginReceiptWithLegacyScopes(
 	return true, cur, nil
 }
 
+// GetTelegramSendBackoff retrieves the persisted cross-restart outbound reply retry_not_before
+// deadline for (botKeyHash, originKeyHash) (M12 R06-A2).
+func (s *Store) GetTelegramSendBackoff(ctx context.Context, botKeyHash, originKeyHash string) (retryNotBefore time.Time, found bool, err error) {
+	if !isSafeSanitizedToken(botKeyHash, maxTelegramTokenLen) {
+		return time.Time{}, false, fmt.Errorf("%w: bot_key_hash is invalid", ErrInvalidTelegramReceipt)
+	}
+	if !isSafeSanitizedToken(originKeyHash, maxTelegramTokenLen) {
+		return time.Time{}, false, fmt.Errorf("%w: origin_key_hash is invalid", ErrInvalidTelegramReceipt)
+	}
+	db, err := s.activeDB()
+	if err != nil {
+		return time.Time{}, false, err
+	}
+
+	var retryNotBeforeMs int64
+	err = db.QueryRowContext(ctx,
+		`SELECT retry_not_before
+		 FROM telegram_send_backoffs
+		 WHERE bot_key_hash = ? AND origin_key_hash = ?`,
+		botKeyHash, originKeyHash,
+	).Scan(&retryNotBeforeMs)
+	if errors.Is(err, sql.ErrNoRows) {
+		return time.Time{}, false, nil
+	}
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	return unixMilliToTime(retryNotBeforeMs), true, nil
+}
+
+// UpsertTelegramSendBackoff atomically persists an explicit outbound reply 429 retry_not_before
+// deadline for (botKeyHash, originKeyHash) without storing any raw Telegram text, UIDs, or chat
+// IDs (M12 R06-A2). On conflict, retry_not_before monotonically retains
+// MAX(existing.retry_not_before, excluded.retry_not_before) so an active backoff window is never
+// shortened.
+func (s *Store) UpsertTelegramSendBackoff(ctx context.Context, botKeyHash, originKeyHash string, retryNotBefore, updatedAt time.Time) error {
+	if !isSafeSanitizedToken(botKeyHash, maxTelegramTokenLen) {
+		return fmt.Errorf("%w: bot_key_hash is invalid", ErrInvalidTelegramReceipt)
+	}
+	if !isSafeSanitizedToken(originKeyHash, maxTelegramTokenLen) {
+		return fmt.Errorf("%w: origin_key_hash is invalid", ErrInvalidTelegramReceipt)
+	}
+	if retryNotBefore.IsZero() || retryNotBefore.UTC().UnixMilli() <= 0 {
+		return fmt.Errorf("%w: retry_not_before must be > 0", ErrInvalidTelegramReceipt)
+	}
+	if s == nil {
+		return ErrStoreClosed
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return ErrStoreClosed
+	}
+
+	retryNotBeforeMs := retryNotBefore.UTC().UnixMilli()
+	updatedAtMs := resolveUTCUnixMilli(updatedAt, time.Now().UTC())
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return wrapTxErr(ctx, "upsert_telegram_send_backoff", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO telegram_send_backoffs(bot_key_hash, origin_key_hash, retry_not_before, updated_at)
+		 VALUES(?, ?, ?, ?)
+		 ON CONFLICT(bot_key_hash, origin_key_hash) DO UPDATE SET
+		     retry_not_before = MAX(telegram_send_backoffs.retry_not_before, excluded.retry_not_before),
+		     updated_at = MAX(telegram_send_backoffs.updated_at, excluded.updated_at)`,
+		botKeyHash, originKeyHash, retryNotBeforeMs, updatedAtMs,
+	); err != nil {
+		return wrapTxErr(ctx, "upsert_telegram_send_backoff", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return wrapCommitErr("upsert_telegram_send_backoff", err)
+	}
+	return nil
+}
+
+// DeleteTelegramSendBackoff removes any persisted outbound reply rate-limit backoff row for
+// (botKeyHash, originKeyHash) (M12 R06-A2). Deleting a non-existent row is a clean no-op.
+func (s *Store) DeleteTelegramSendBackoff(ctx context.Context, botKeyHash, originKeyHash string) error {
+	if !isSafeSanitizedToken(botKeyHash, maxTelegramTokenLen) {
+		return fmt.Errorf("%w: bot_key_hash is invalid", ErrInvalidTelegramReceipt)
+	}
+	if !isSafeSanitizedToken(originKeyHash, maxTelegramTokenLen) {
+		return fmt.Errorf("%w: origin_key_hash is invalid", ErrInvalidTelegramReceipt)
+	}
+	if s == nil {
+		return ErrStoreClosed
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return ErrStoreClosed
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return wrapTxErr(ctx, "delete_telegram_send_backoff", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx,
+		`DELETE FROM telegram_send_backoffs
+		 WHERE bot_key_hash = ? AND origin_key_hash = ?`,
+		botKeyHash, originKeyHash,
+	); err != nil {
+		return wrapTxErr(ctx, "delete_telegram_send_backoff", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return wrapCommitErr("delete_telegram_send_backoff", err)
+	}
+	return nil
+}
+
 // PruneExpiredTelegramReceipts performs bounded cleanup of old terminal update receipts
-// (created_at < cutoff and terminal outcome) and old callback receipts (created_at < cutoff)
-// for botKeyHash. Non-terminal update receipts, origin receipts, and session receipts are
-// never deleted. maxRows <= 0 defaults to maxTelegramPruneRows (500); values > 500 are capped.
+// (created_at < cutoff and terminal outcome), old callback receipts (created_at < cutoff),
+// and expired outbound reply send backoffs (retry_not_before < cutoff) for botKeyHash.
+// Non-terminal update receipts, origin receipts, and session receipts are never deleted.
+// maxRows <= 0 defaults to maxTelegramPruneRows (500); values > 500 are capped.
 func (s *Store) PruneExpiredTelegramReceipts(ctx context.Context, botKeyHash string, cutoff time.Time, maxRows int) (int64, error) {
 	if !isSafeSanitizedToken(botKeyHash, maxTelegramTokenLen) {
 		return 0, fmt.Errorf("%w: bot_key_hash is invalid", ErrInvalidTelegramReceipt)
@@ -1809,6 +2307,34 @@ func (s *Store) PruneExpiredTelegramReceipts(ctx context.Context, botKeyHash str
 			return 0, wrapTxErr(ctx, "prune_expired_telegram_receipts", err)
 		}
 		totalDeleted += delCBs
+		remaining -= int(delCBs)
+	}
+
+	if remaining > 0 {
+		resBackoffs, err := tx.ExecContext(ctx,
+			`DELETE FROM telegram_send_backoffs
+			 WHERE bot_key_hash = ?
+			   AND origin_key_hash IN (
+			       SELECT origin_key_hash
+			       FROM telegram_send_backoffs
+			       WHERE bot_key_hash = ?
+			         AND retry_not_before < ?
+			       ORDER BY retry_not_before ASC, origin_key_hash ASC
+			       LIMIT ?
+			   )`,
+			botKeyHash,
+			botKeyHash,
+			cutoffMs,
+			remaining,
+		)
+		if err != nil {
+			return 0, wrapTxErr(ctx, "prune_expired_telegram_receipts", err)
+		}
+		delBackoffs, err := resBackoffs.RowsAffected()
+		if err != nil {
+			return 0, wrapTxErr(ctx, "prune_expired_telegram_receipts", err)
+		}
+		totalDeleted += delBackoffs
 	}
 
 	if err := tx.Commit(); err != nil {

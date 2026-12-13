@@ -486,9 +486,17 @@ func (s *Service) handleM09Command(ctx context.Context, actor ExtractedActor, ms
 
 		// Never touch private rules, reply documents, URLs, or uncertain positional sources in group chats.
 		if len(replyCtx.Candidates) > 0 || len(ext.PositionalArgs) > 0 {
+			ownerID := subj.OwnerID
+			recheck := func(recheckCtx context.Context) bool {
+				if !s.cfg.IsGroupAllowed(actor.Scope.ChatID) {
+					return false
+				}
+				reSubj, rErr := s.authorizer.ResolveSubject(recheckCtx, actor.Identity, time.Time{})
+				return rErr == nil && reSubj.Exists && reSubj.EffectiveUse && reSubj.OwnerID == ownerID
+			}
 			_, sendErr, retryAfter := s.sendTextMessageWithRateLimitRetry(ctx, actor.Scope,
 				"为保护隐私，群聊中不接收私人规则、回复文档、订阅链接或不确定来源的输入，也不展示私人规则列表。请切换至本人私聊重新发送（系统不会复制或自动私发此内容）。",
-				nil, true, nil)
+				nil, true, recheck)
 			return s.classifySendOutcome(sendErr, store.TelegramUpdateOutcomeRejected, retryAfter)
 		}
 	}
@@ -530,14 +538,28 @@ func (s *Service) resolveAndRespondM09(
 		preview := plan.Preview()
 		plan.ClearSensitive()
 		text := formatSanitizedPlanRejection(preview)
-		_, sendErr, retryAfter := s.sendTextMessageWithRateLimitRetry(ctx, actor.Scope, text, nil, true, nil)
+		var recheck func(context.Context) bool
+		if preview.Status == command.StatusUnsupported && preview.OwnerID != "" && preview.Capabilities.Previewable {
+			ownerID := preview.OwnerID
+			recheck = func(recheckCtx context.Context) bool {
+				if actor.Scope.IsGroup() && !s.cfg.IsGroupAllowed(actor.Scope.ChatID) {
+					return false
+				}
+				reSubj, rErr := s.authorizer.ResolveSubject(recheckCtx, actor.Identity, time.Time{})
+				return rErr == nil && reSubj.Exists && reSubj.EffectiveUse && reSubj.OwnerID == ownerID
+			}
+		}
+		_, sendErr, retryAfter := s.sendTextMessageWithRateLimitRetry(ctx, actor.Scope, text, nil, true, recheck)
 		return s.classifySendOutcome(sendErr, store.TelegramUpdateOutcomeRejected, retryAfter)
 
 	case command.StatusNeedsSelection, command.StatusCandidateReady:
 		preview := plan.Preview()
 		plan.ClearSensitive()
-		_, _, err := s.createPreviewSession(ctx, actor, preview)
+		_, dedupOutcome, err := s.createPreviewSession(ctx, actor, preview)
 		if err == nil {
+			if dedupOutcome != "" {
+				return dedupOutcome, true, 0
+			}
 			return store.TelegramUpdateOutcomeCompleted, true, 0
 		}
 		if errors.Is(err, errSendSuppressed) {

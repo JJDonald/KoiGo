@@ -44,7 +44,8 @@ var (
 	// ErrServiceClosed indicates the Service is shutting down or closed.
 	ErrServiceClosed = errors.New("telegram: service is shutting down or closed")
 
-	errSendSuppressed = errors.New("telegram: outbound message suppressed after recheck")
+	errSendSuppressed   = errors.New("telegram: outbound message suppressed after recheck")
+	errSendBackoffStore = errors.New("telegram: send backoff store error")
 )
 
 // ServiceOptions configures an M12 Telegram Bot core runtime Service.
@@ -626,12 +627,100 @@ func (s *Service) sendTextMessageWithRateLimitRetry(
 	replyToOrigin bool,
 	recheckAuth func(context.Context) bool,
 ) (Message, error, time.Duration) {
-	msg, err := s.sendTextMessage(ctx, scope, text, markup, replyToOrigin)
-	if err == nil || !isExplicitRateLimit(err) {
-		return msg, err, 0
+	originKey := ""
+	if scope.MessageID > 0 {
+		originKey = ComputeOriginMessageKey(s.idemSecret, s.botID, scope.ChatID, scope.EffectiveThreadID(), scope.MessageID)
 	}
+	hadBackoff := false
+	recordedBackoff := false
+
+	clearBackoff := func() {
+		if s.store == nil || originKey == "" || (!hadBackoff && !recordedBackoff) {
+			return
+		}
+		if dErr := s.store.DeleteTelegramSendBackoff(s.outboundCtx, s.botKeyHash, originKey); dErr != nil && !s.isShuttingDown() {
+			s.logf("delete sendMessage backoff failed: %s", s.redactErr(dErr))
+		}
+	}
+
+	// R06-A2: Honor any persisted cross-restart sendMessage 429 retry_not_before deadline
+	// for this origin message without deleting the row before sleeping (double-crash safe)
+	// and without touching telegram_origin_receipts or telegram_session_receipts.
+	if s.store != nil && originKey != "" {
+		retryNotBefore, found, bErr := s.store.GetTelegramSendBackoff(ctx, s.botKeyHash, originKey)
+		if bErr != nil {
+			if s.isShuttingDown() {
+				return Message{}, ErrServiceClosed, 0
+			}
+			if ctx.Err() != nil {
+				return Message{}, ctx.Err(), 0
+			}
+			s.logf("load sendMessage backoff failed: %s", s.redactErr(bErr))
+			return Message{}, fmt.Errorf("%w: %w", errSendBackoffStore, bErr), 0
+		}
+		if found {
+			hadBackoff = true
+			remaining := retryNotBefore.Sub(time.Now().UTC())
+			if remaining > 0 {
+				s.logf("sendMessage honoring persisted retry_not_before (remaining=%s)", remaining)
+				if !s.sleepRetryWait(ctx, remaining) {
+					if s.isShuttingDown() {
+						return Message{}, ErrServiceClosed, 0
+					}
+					if ctx.Err() != nil {
+						return Message{}, ctx.Err(), 0
+					}
+					return Message{}, ErrServiceClosed, 0
+				}
+			}
+			if recheckAuth != nil && !recheckAuth(ctx) {
+				if s.isShuttingDown() {
+					return Message{}, ErrServiceClosed, 0
+				}
+				if ctx.Err() != nil {
+					return Message{}, ctx.Err(), 0
+				}
+				clearBackoff()
+				return Message{}, errSendSuppressed, 0
+			}
+			if s.isShuttingDown() {
+				return Message{}, ErrServiceClosed, 0
+			}
+			if ctx.Err() != nil {
+				return Message{}, ctx.Err(), 0
+			}
+		}
+	}
+
+	msg, err := s.sendTextMessage(ctx, scope, text, markup, replyToOrigin)
+	if err == nil {
+		clearBackoff()
+		return msg, nil, 0
+	}
+	if !isExplicitRateLimit(err) {
+		if !errors.Is(err, ErrServiceClosed) && !errors.Is(err, context.Canceled) && !s.isShuttingDown() {
+			clearBackoff()
+		}
+		return Message{}, err, 0
+	}
+
 	for attempt := 0; attempt < maxSendRateLimitRetries; attempt++ {
 		wait := extractRetryAfter(err)
+		retryNotBefore := time.Now().UTC().Add(wait)
+		if s.store != nil && originKey != "" {
+			if uErr := s.store.UpsertTelegramSendBackoff(s.outboundCtx, s.botKeyHash, originKey, retryNotBefore, s.now()); uErr != nil {
+				if s.isShuttingDown() {
+					return Message{}, ErrServiceClosed, 0
+				}
+				if ctx.Err() != nil {
+					return Message{}, ctx.Err(), 0
+				}
+				s.logf("persist sendMessage backoff failed: %s", s.redactErr(uErr))
+				return Message{}, fmt.Errorf("%w: %w", errSendBackoffStore, uErr), wait
+			}
+			recordedBackoff = true
+		}
+
 		s.logf("sendMessage rate limited (attempt=%d/%d retry_after=%s): %s", attempt+1, maxSendRateLimitRetries, wait, s.redactErr(err))
 		if !s.sleepRetryWait(ctx, wait) {
 			if s.isShuttingDown() {
@@ -649,17 +738,36 @@ func (s *Service) sendTextMessageWithRateLimitRetry(
 			if ctx.Err() != nil {
 				return Message{}, ctx.Err(), 0
 			}
+			clearBackoff()
 			return Message{}, errSendSuppressed, 0
+		}
+		if s.isShuttingDown() {
+			return Message{}, ErrServiceClosed, 0
+		}
+		if ctx.Err() != nil {
+			return Message{}, ctx.Err(), 0
 		}
 		msg, err = s.sendTextMessage(ctx, scope, text, markup, replyToOrigin)
 		if err == nil {
+			clearBackoff()
 			return msg, nil, 0
 		}
 		if !isExplicitRateLimit(err) {
+			if !errors.Is(err, ErrServiceClosed) && !errors.Is(err, context.Canceled) && !s.isShuttingDown() {
+				clearBackoff()
+			}
 			return Message{}, err, 0
 		}
 	}
-	return Message{}, err, extractRetryAfter(err)
+
+	finalWait := extractRetryAfter(err)
+	if s.store != nil && originKey != "" {
+		finalRetryNotBefore := time.Now().UTC().Add(finalWait)
+		if uErr := s.store.UpsertTelegramSendBackoff(s.outboundCtx, s.botKeyHash, originKey, finalRetryNotBefore, s.now()); uErr != nil && !s.isShuttingDown() {
+			s.logf("persist final sendMessage backoff failed: %s", s.redactErr(uErr))
+		}
+	}
+	return Message{}, err, finalWait
 }
 
 func (s *Service) classifySendOutcome(sendErr error, successOutcome string, retryAfter time.Duration) (string, bool, time.Duration) {
@@ -668,6 +776,9 @@ func (s *Service) classifySendOutcome(sendErr error, successOutcome string, retr
 	}
 	if errors.Is(sendErr, errSendSuppressed) {
 		return store.TelegramUpdateOutcomeRejected, true, 0
+	}
+	if errors.Is(sendErr, errSendBackoffStore) {
+		return "", false, retryAfter
 	}
 	if errors.Is(sendErr, ErrServiceClosed) || errors.Is(sendErr, context.Canceled) || s.isShuttingDown() {
 		return "", false, 0
