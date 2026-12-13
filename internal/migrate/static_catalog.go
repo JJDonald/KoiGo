@@ -75,20 +75,27 @@ type StaticCommand struct {
 
 // StaticBackend represents one static backend definition from `slaveConfig.slaves` (zero secrets exposed).
 type StaticBackend struct {
-	Index               int
-	Ref                 string // e.g. "backend#0"
-	ID                  string // exact backend ID
-	ExactDuplicate      bool
-	TransportKind       BackendTransportKind
-	APIVersion          int // 1 or 2 when supported; -1 when invalid/unsupported
-	Hidden              bool
-	Disabled            bool
-	Blocked             bool
-	UploadCapable       bool
-	HasFixedDownloadURL bool
-	UsesDynamicAll      bool
-	DNSCount            int
-	Option              *store.PrivateRuleRuntime
+	Index                    int
+	Ref                      string // e.g. "backend#0"
+	ID                       string // exact backend ID
+	ExactDuplicate           bool
+	TransportKind            BackendTransportKind
+	APIVersion               int    // 1 or 2 when supported; -1 when invalid/unsupported
+	InvokerStatus            string // explicit | derived_default | derived_bot | undetermined
+	InvokerFingerprint       string // domain-separated SHA-256 of explicit/default invoker (never raw identity)
+	TLSConfigured            bool   // true when Koipy declared unambiguous TLS flag or ws/wss scheme
+	TLSEnabled               bool   // effective TLS boolean when TLSConfigured is true
+	TLSSchemeConflict        bool   // true when address scheme contradicts tls flag in old catalog
+	SkipCertVerifyConfigured bool   // true when Koipy explicitly set skipCertVerify boolean
+	SkipCertVerify           bool   // effective skipCertVerify boolean when configured
+	Hidden                   bool
+	Disabled                 bool
+	Blocked                  bool
+	UploadCapable            bool
+	HasFixedDownloadURL      bool
+	UsesDynamicAll           bool
+	DNSCount                 int
+	Option                   *store.PrivateRuleRuntime
 }
 
 // ResolvedCheckItem represents one resolved check/script entry after M04 classification & unified rank sorting.
@@ -310,20 +317,27 @@ func buildStaticCatalogFromRoot(root *yaml.Node, resourcesRoot string, col *Coll
 	cat.Backends = make([]StaticBackend, len(m03.Backends))
 	for i, ab := range m03.Backends {
 		sb := StaticBackend{
-			Index:               ab.Index,
-			Ref:                 ab.Ref,
-			ID:                  ab.ID,
-			ExactDuplicate:      ab.ExactDuplicate,
-			TransportKind:       ab.TransportKind,
-			APIVersion:          ab.APIVersion,
-			Hidden:              ab.Hidden,
-			Disabled:            ab.Disabled,
-			Blocked:             ab.Blocked,
-			UploadCapable:       ab.UploadCapable,
-			HasFixedDownloadURL: ab.HasFixedDownloadURL,
-			UsesDynamicAll:      ab.UsesDynamicAll,
-			DNSCount:            ab.DNSCount,
-			Option:              extractPrivateRuleRuntime(ab.Option),
+			Index:                    ab.Index,
+			Ref:                      ab.Ref,
+			ID:                       ab.ID,
+			ExactDuplicate:           ab.ExactDuplicate,
+			TransportKind:            ab.TransportKind,
+			APIVersion:               ab.APIVersion,
+			InvokerStatus:            ab.InvokerStatus,
+			InvokerFingerprint:       ab.InvokerFingerprint,
+			TLSConfigured:            ab.TLSConfigured,
+			TLSEnabled:               ab.TLSEnabled,
+			TLSSchemeConflict:        ab.TLSSchemeConflict,
+			SkipCertVerifyConfigured: ab.SkipCertVerifyConfigured,
+			SkipCertVerify:           ab.SkipCertVerify,
+			Hidden:                   ab.Hidden,
+			Disabled:                 ab.Disabled,
+			Blocked:                  ab.Blocked,
+			UploadCapable:            ab.UploadCapable,
+			HasFixedDownloadURL:      ab.HasFixedDownloadURL,
+			UsesDynamicAll:           ab.UsesDynamicAll,
+			DNSCount:                 ab.DNSCount,
+			Option:                   extractPrivateRuleRuntime(ab.Option),
 		}
 		cat.Backends[i] = sb
 		if sb.ID != "" {

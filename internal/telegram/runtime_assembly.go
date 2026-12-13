@@ -142,6 +142,36 @@ func ValidateRuntimeAlignment(cfg *config.ResolvedServeConfig, catalog *migrate.
 			add("backend_api_version_conflict", "blocker", bid,
 				fmt.Sprintf("后端 %s 协议版本冲突：serve=%d，静态目录=%d，拒绝静默覆盖", bid, spec.APIVersion, sb.APIVersion))
 		}
+		// V034-R01: Sanitized comparison diagnostics for Invoker, TLS, and certificate verification
+		// policy (keeping formal serve explicit config authoritative while surfacing differences to
+		// maintainers without leaking raw invoker identities, credentials, or full endpoints).
+		if strings.TrimSpace(spec.Invoker) != "" {
+			switch sb.InvokerStatus {
+			case "explicit", "derived_default":
+				if sb.InvokerFingerprint != "" && migrate.InvokerComparisonFingerprint(spec.Invoker) != sb.InvokerFingerprint {
+					add("backend_invoker_mismatch", "warning", bid,
+						fmt.Sprintf("后端 %s 的 invoker 与静态目录显式/默认配置不一致（身份值已脱敏）；将按 serve 显式配置运行，请核对后端验签身份", bid))
+				}
+			case "derived_bot", "undetermined":
+				add("backend_invoker_catalog_non_explicit", "info", bid,
+					fmt.Sprintf("后端 %s 在静态目录未显式声明 invoker（状态=%s，无法自动比对旧身份）；将按 serve 显式 invoker 运行，请人工核对", bid, sb.InvokerStatus))
+			}
+		}
+		if sb.TLSSchemeConflict {
+			add("backend_tls_catalog_ambiguous", "warning", bid,
+				fmt.Sprintf("后端 %s 在静态目录中的地址协议与 tls 开关冲突，无法自动比对；将按 serve 显式 tls=%t 运行，请人工核查传输加密策略", bid, spec.Endpoint.TLS))
+		} else if sb.TLSConfigured && spec.Endpoint.TLS != sb.TLSEnabled {
+			add("backend_tls_mismatch", "warning", bid,
+				fmt.Sprintf("后端 %s 的 TLS 开关与静态目录不一致（serve.tls=%t，静态目录 tls=%t）；将按 serve 显式配置运行，请核对传输加密策略", bid, spec.Endpoint.TLS, sb.TLSEnabled))
+		} else if !sb.TLSConfigured {
+			add("backend_tls_catalog_unspecified", "info", bid,
+				fmt.Sprintf("后端 %s 在静态目录未显式声明 TLS 开关或协议头；将按 serve 显式 tls=%t 运行，请人工核对", bid, spec.Endpoint.TLS))
+		}
+		catSkipVerify := sb.SkipCertVerifyConfigured && sb.SkipCertVerify
+		if spec.Endpoint.InsecureSkipVerify != catSkipVerify {
+			add("backend_skip_cert_verify_mismatch", "warning", bid,
+				fmt.Sprintf("后端 %s 的证书校验策略与静态目录不一致（serve.insecure_skip_verify=%t，静态目录 skipCertVerify=%t）；将按 serve 显式配置运行，请核对 TLS 证书信任边界", bid, spec.Endpoint.InsecureSkipVerify, catSkipVerify))
+		}
 		if sb.Hidden || capMeta.Hidden {
 			add("backend_hidden_in_allowed_backends", "warning", bid,
 				fmt.Sprintf("后端 %s 标记为隐藏但出现在 allowed_backends 中，普通选择页不会展示隐藏后端", bid))

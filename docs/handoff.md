@@ -12,6 +12,9 @@
 
 - M14 完整保留已验收的 M07、M09、M10、M11、M12（`99ec5be`）与 M13（`f5ed2e7`）全部功能与安全契约，禁止接入真实 Bot Token、真实私人订阅、生产数据库及真实测速后端，不产生实际外部测速流量；测试仅用合成配置、隔离库和本机回环。独立实网联调、真实下载及部署均需另行授权。
 - 各任务分别提交 SHA、演示命令、结果、未覆盖项及规范 §5.1 的构建、静态检查和 Linux 双 umask Race 回归。
+- **v0.3.4 第一轮综合验收修复（基于 `a4c190b`，`V034-R01` / `V034-R02` 与 M12 演示说明统一）**：
+  - **V034-R01（后端配置差异脱敏诊断与维护者可见性）**：`internal/migrate`（`m03_backends_runtime.go`/`static_catalog.go`）向 `StaticBackend` 透传域隔离 `InvokerFingerprint`（零明文身份）及 `TLS`/`SkipCertVerify` 状态；`internal/telegram/runtime_assembly.go` 对 `serve` 与静态目录可比对的 `invoker`、`tls`、`skipCertVerify` 差异发出脱敏 `warning`/`info` 诊断并保持 `serve` 显式配置权威、保留 API 版本与固定下载目标 Fail-Closed 阻断；`cmd/koigo/serve.go`（阻断路径）与 `internal/telegram/service.go`（`NewService` 启动日志 + `RuntimeDiagnostics()`）将全部诊断实际呈现给维护者；同步在 [v0.3.4-usage.md](v0.3.4-usage.md) §1.6 逐项区分强制阻断、脱敏诊断提醒与无法自动核对字段。
+  - **V034-R02（首次安装路径转换与完整可复现步骤）**：不改动既有相对 `serve.yaml` 所在目录的路径解析契约，在 [v0.3.4-usage.md](v0.3.4-usage.md) §1.2 补齐从干净检出、编译、持久化全部 8 个环境变量（强调密钥跨启动不变与禁止真实 Bot Token）、复制并转换 `./private/serve.yaml` 路径（`./m14-trial.db`/`./koipy-static.yaml`/`./resources`）、迁移、字体、离线预检启动到优雅退出的完整可复现步骤；同步统一 `examples/v034-m12-bot-demo` 的 `capability_boundary` 描述为实际 `schema v8`。
 
 ### v0.3.4 M14 已验收记录（Issue #27 已关闭，基线 `6a8ac59`）
 

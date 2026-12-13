@@ -618,12 +618,141 @@ func TestServeTelegramM13RuntimeAlignmentConflictFailsClosedBeforePolling(t *tes
 	if code != exitFailed {
 		t.Fatalf("expected exitFailed on runtime alignment conflict, got %d; stderr:\n%s", code, stderr.String())
 	}
+	if !strings.Contains(stderr.String(), "backend_api_version_conflict") {
+		t.Fatalf("expected blocking diagnostic code backend_api_version_conflict on stderr, got:\n%s", stderr.String())
+	}
 	snap := fakeSrv.Audit()
 	if snap.GetMeCalls != 0 || snap.GetUpdatesCalls != 0 {
 		t.Fatalf("runtime alignment conflict must fail locally BEFORE Telegram API calls: getMe=%d getUpdates=%d",
 			snap.GetMeCalls, snap.GetUpdatesCalls)
 	}
 	_ = store.CurrentSchemaVersion
+}
+
+func TestServeTelegramV034R01NonBlockingAlignmentDiagnosticsVisibleToMaintainer(t *testing.T) {
+	// Validates BOTH V034-R01 (sanitized invoker/tls/skipCertVerify mismatch diagnostics visibly
+	// logged to maintainer stderr with zero secret leakage) AND V034-R02 (private/ subdir layout
+	// with ./m14-trial.db, ./koipy-static.yaml, and ./resources relative to private/serve.yaml).
+	rootDir := t.TempDir()
+	privDir := filepath.Join(rootDir, "private")
+	if err := os.MkdirAll(filepath.Join(privDir, "resources", "fonts"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	dataKey := randBase64Key32(t)
+	indexKey := randBase64Key32(t)
+	const (
+		botToken = "900000001:SYNTH_V034_R01_SERVE_BOT_SECRET"
+		beATok   = "SYNTH_V034_R01_BEA_TOK"
+	)
+
+	t.Setenv("KOIGO_SERVE_HMAC_SECRET", "synth-v034-r01-hmac-0123456789")
+	t.Setenv("KOIGO_API_DEMO_TOKEN", "synth-v034-r01-api-tok")
+	t.Setenv("KOIGO_BACKEND_BEA_TOKEN", beATok)
+	t.Setenv("KOIGO_BACKEND_BEB_TOKEN", "synth-v034-r01-beb-tok")
+	t.Setenv("KOIGO_BACKEND_BEHIDDEN_TOKEN", "synth-v034-r01-beh-tok")
+	t.Setenv("KOIGO_TEST_BOT_TOKEN", botToken)
+	t.Setenv("KOIGO_TEST_DATA_KEY", dataKey)
+	t.Setenv("KOIGO_TEST_INDEX_KEY", indexKey)
+
+	koipySrc, err := os.ReadFile(filepath.Join("..", "..", "examples", "koipy-m14-bot.synthetic.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	serveSrc, err := os.ReadFile(filepath.Join("..", "..", "examples", "serve-telegram-m14.synthetic.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Mutate koipy static catalog: beA tls=false, skipCertVerify=true (invoker remains 100001).
+	koipyText := string(koipySrc)
+	koipyText = strings.Replace(koipyText, "      tls: true", "      tls: false", 1)
+	koipyText = strings.Replace(koipyText, "      skipCertVerify: false", "      skipCertVerify: true", 1)
+	koipyDst := filepath.Join(privDir, "koipy-static.yaml")
+	if err := os.WriteFile(koipyDst, []byte(koipyText), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Place serve.yaml inside private/ with relative paths converted per V034-R02,
+	// and mutate beA invoker to 100002 while keeping tls=true and insecure_skip_verify=false.
+	serveText := string(serveSrc)
+	serveText = strings.Replace(serveText, `listen: "127.0.0.1:8787"`, `listen: "127.0.0.1:0"`, 1)
+	serveText = strings.ReplaceAll(serveText, `"./private/m14-trial.db"`, `"./m14-trial.db"`)
+	serveText = strings.Replace(serveText, `"./koipy-m14-bot.synthetic.yaml"`, `"./koipy-static.yaml"`, 1)
+	serveText = strings.Replace(serveText, `"./private/resources"`, `"./resources"`, 1)
+	serveText = strings.Replace(serveText, "telegram:\n  enabled: false", "telegram:\n  enabled: true", 1)
+	serveText = strings.Replace(serveText, "telegram:\r\n  enabled: false", "telegram:\r\n  enabled: true", 1)
+	serveText = strings.Replace(serveText, `poll_timeout: "25s"`, `poll_timeout: "2s"`, 1)
+	serveText = strings.Replace(serveText, `    invoker: "100001"`, `    invoker: "100002"`, 1)
+
+	serveDst := filepath.Join(privDir, "serve.yaml")
+	if err := os.WriteFile(serveDst, []byte(serveText), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	dbPath := filepath.Join(privDir, "m14-trial.db")
+	tgTestMigrateM12DB(t, koipyDst, dbPath, "KOIGO_TEST_DATA_KEY", "KOIGO_TEST_INDEX_KEY")
+
+	fakeSrv, err := fakeapi.NewServer(fakeapi.ServerOptions{
+		ExpectedToken:  botToken,
+		Me:             telegram.User{ID: tgServeTestBotID, IsBot: true, FirstName: "Bot", Username: "koigo_v034_r01_bot"},
+		BlockWhenEmpty: true,
+		AllowGetFile:   true,
+		AllowMedia:     true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = fakeSrv.Close() }()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	var stdout lockedBuffer
+	stderr := &lockedBuffer{}
+	doneCh := make(chan int, 1)
+	go func() {
+		doneCh <- serveCommandWithHooks(ctx, []string{"--config", serveDst}, &stdout, stderr, serveRuntimeHooks{
+			telegramClientFactory: tgTestClientFactory(fakeSrv.URL()),
+		})
+	}()
+	var stopOnce sync.Once
+	stopServe := func() int {
+		var code int
+		stopOnce.Do(func() {
+			cancel()
+			select {
+			case code = <-doneCh:
+			case <-time.After(10 * time.Second):
+				code = -1
+			}
+		})
+		return code
+	}
+	t.Cleanup(func() { _ = stopServe() })
+
+	readyHandle := waitForStderrMatch(t, stderr, regexp.MustCompile(`\[serve\] telegram bot polling ready \(bot=@([A-Za-z0-9_]+), protect_content=true\)`), 5*time.Second)
+	if readyHandle != "koigo_v034_r01_bot" {
+		t.Fatalf("unexpected bot handle %q", readyHandle)
+	}
+	if code := stopServe(); code != exitOK {
+		t.Fatalf("expected graceful exit 0, got %d; stderr:\n%s", code, stderr.String())
+	}
+
+	logs := stderr.String()
+	for _, wantCode := range []string{
+		"backend_invoker_mismatch",
+		"backend_tls_mismatch",
+		"backend_skip_cert_verify_mismatch",
+		"template_local_backend_unmapped",
+	} {
+		if !strings.Contains(logs, wantCode) {
+			t.Fatalf("V034-R01 VIOLATION: maintainer stderr missing diagnostic %q:\n%s", wantCode, logs)
+		}
+	}
+	for _, secret := range []string{"100001", "100002", "bea.example.invalid", botToken, "SYNTH_V034_R01_SERVE_BOT_SECRET", beATok, dataKey, indexKey} {
+		if strings.Contains(logs, secret) {
+			t.Fatalf("V034-R01 VIOLATION: maintainer stderr leaked sensitive value %q:\n%s", secret, logs)
+		}
+	}
 }
 
 // Suppress unused import check if json is inspected in future assertions.

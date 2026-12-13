@@ -1,10 +1,24 @@
 package migrate
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"regexp"
 	"strings"
 )
+
+// InvokerComparisonFingerprint computes a non-reversible, domain-separated SHA-256 fingerprint
+// of a trimmed invoker string so runtime alignment can detect explicit invoker mismatches
+// between serve config and Koipy static catalog without retaining or printing raw invoker values (V034-R01).
+func InvokerComparisonFingerprint(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte("koigo-invoker-cmp-v1\x00" + trimmed))
+	return hex.EncodeToString(sum[:])
+}
 
 // BackendTransportKind classifies a configured backend's protocol shape.
 type BackendTransportKind string
@@ -18,30 +32,36 @@ const (
 
 // AnalyzedBackend captures M03 validation results for a single backend without exposing secrets.
 type AnalyzedBackend struct {
-	Index               int
-	Ref                 string
-	Path                string
-	Pos                 Pos
-	ID                  string // in-memory only; never echoed
-	ExactDuplicate      bool
-	TransportKind       BackendTransportKind
-	APIVersion          int // 1 or 2 when supported; -1 when invalid/unknown
-	PathDefaulted       bool
-	InvokerStatus       string // explicit | derived_default | derived_bot | undetermined
-	Hidden              bool
-	Disabled            bool
-	Blocked             bool
-	UploadCapable       bool
-	HasFixedDownloadURL bool
-	UsesDynamicAll      bool
-	DNSCount            int
-	CACert              StringField
-	ClientCert          StringField
-	ClientKey           StringField
-	ReverseTLS          bool
-	ReverseCertFile     StringField
-	ReverseKeyFile      StringField
-	Option              RuntimeConfig
+	Index                    int
+	Ref                      string
+	Path                     string
+	Pos                      Pos
+	ID                       string // in-memory only; never echoed
+	ExactDuplicate           bool
+	TransportKind            BackendTransportKind
+	APIVersion               int // 1 or 2 when supported; -1 when invalid/unknown
+	PathDefaulted            bool
+	InvokerStatus            string // explicit | derived_default | derived_bot | undetermined
+	InvokerFingerprint       string // domain-separated SHA-256 of explicit/default invoker (never raw identity)
+	TLSConfigured            bool   // true when Koipy declared unambiguous TLS flag or ws/wss scheme
+	TLSEnabled               bool   // effective TLS boolean when TLSConfigured is true
+	TLSSchemeConflict        bool   // true when address scheme contradicts tls flag in old catalog
+	SkipCertVerifyConfigured bool   // true when Koipy explicitly set skipCertVerify boolean
+	SkipCertVerify           bool   // effective skipCertVerify boolean when configured
+	Hidden                   bool
+	Disabled                 bool
+	Blocked                  bool
+	UploadCapable            bool
+	HasFixedDownloadURL      bool
+	UsesDynamicAll           bool
+	DNSCount                 int
+	CACert                   StringField
+	ClientCert               StringField
+	ClientKey                StringField
+	ReverseTLS               bool
+	ReverseCertFile          StringField
+	ReverseKeyFile           StringField
+	Option                   RuntimeConfig
 }
 
 // RuleBackendMapping captures M03 backend resolution for a rule while preserving order and boundaries.
@@ -394,8 +414,10 @@ func analyzeM03(doc *KoipyDoc, m02 *m02Result, counts *Counts, col *Collector) *
 		// (or slaveConfig.defaultInvoker) is derivable — NEVER infer from admin UID and NEVER echo identity!
 		if s.Invoker.Present && !s.Invoker.Null && s.Invoker.Valid && strings.TrimSpace(s.Invoker.Value) != "" {
 			ab.InvokerStatus = "explicit"
+			ab.InvokerFingerprint = InvokerComparisonFingerprint(s.Invoker.Value)
 		} else if defaultInvokerAvail {
 			ab.InvokerStatus = "derived_default"
+			ab.InvokerFingerprint = InvokerComparisonFingerprint(doc.SlaveConfig.DefaultInvoker.Value)
 			col.AddRef("backend_invoker_derived_from_default", SeverityInfo, "backend", s.Path+".invoker", ref, s.Pos.Line, s.Pos.Column,
 				"后端未显式填写 invoker，可从 slaveConfig 默认 invoker 继承（身份值已脱敏）")
 		} else if canDeriveFromBot {
@@ -434,22 +456,40 @@ func analyzeM03(doc *KoipyDoc, m02 *m02Result, counts *Counts, col *Collector) *
 		lowerAddr := strings.ToLower(addrVal)
 		isWSSScheme := strings.HasPrefix(lowerAddr, "wss://") || strings.HasPrefix(lowerAddr, "https://")
 		isWSScheme := strings.HasPrefix(lowerAddr, "ws://") || strings.HasPrefix(lowerAddr, "http://")
-		tlsOn := isWSSScheme || (s.TLS.Present && !s.TLS.Null && s.TLS.Valid && s.TLS.Value)
+		tlsFlagValid := s.TLS.Present && !s.TLS.Null && s.TLS.Valid
+		tlsOn := isWSSScheme || (tlsFlagValid && s.TLS.Value)
 		if ab.TransportKind == TransportForwardMiaospeed {
-			if isWSScheme && s.TLS.Present && !s.TLS.Null && s.TLS.Valid && s.TLS.Value {
+			if (isWSScheme && tlsFlagValid && s.TLS.Value) || (isWSSScheme && tlsFlagValid && !s.TLS.Value) {
+				ab.TLSSchemeConflict = true
 				col.AddRef("backend_tls_scheme_conflict", SeverityWarning, "backend", s.Path+".tls", ref,
 					s.TLS.Pos.Line, s.TLS.Pos.Column,
-					"后端地址为明文协议头但 tls 为 true，存在冲突，需确认实际传输加密策略")
-			} else if isWSScheme || (s.TLS.Present && !s.TLS.Null && s.TLS.Valid && !s.TLS.Value && !isWSSScheme) {
-				col.AddRef("backend_transport_plaintext", SeverityWarning, "backend", s.Path+".tls", ref,
-					s.Pos.Line, s.Pos.Column,
-					"后端使用明文传输（未启用 TLS）；迁移时不会自动放宽安全策略，请确认链路隔离边界")
+					"后端地址协议头与 tls 开关冲突，需确认实际传输加密策略")
+			} else {
+				if tlsFlagValid {
+					ab.TLSConfigured = true
+					ab.TLSEnabled = s.TLS.Value
+				} else if isWSSScheme {
+					ab.TLSConfigured = true
+					ab.TLSEnabled = true
+				} else if isWSScheme {
+					ab.TLSConfigured = true
+					ab.TLSEnabled = false
+				}
+				if isWSScheme || (tlsFlagValid && !s.TLS.Value && !isWSSScheme) {
+					col.AddRef("backend_transport_plaintext", SeverityWarning, "backend", s.Path+".tls", ref,
+						s.Pos.Line, s.Pos.Column,
+						"后端使用明文传输（未启用 TLS）；迁移时不会自动放宽安全策略，请确认链路隔离边界")
+				}
 			}
 		}
-		if s.SkipCertVerify.Present && !s.SkipCertVerify.Null && s.SkipCertVerify.Valid && s.SkipCertVerify.Value {
-			col.AddRef("backend_tls_skip_verify", SeverityWarning, "backend", s.Path+".skipCertVerify", ref,
-				s.SkipCertVerify.Pos.Line, s.SkipCertVerify.Pos.Column,
-				"后端配置了跳过 TLS 证书校验；KoiGo 默认严格校验证书，不会自动全局放宽")
+		if s.SkipCertVerify.Present && !s.SkipCertVerify.Null && s.SkipCertVerify.Valid {
+			ab.SkipCertVerifyConfigured = true
+			ab.SkipCertVerify = s.SkipCertVerify.Value
+			if s.SkipCertVerify.Value {
+				col.AddRef("backend_tls_skip_verify", SeverityWarning, "backend", s.Path+".skipCertVerify", ref,
+					s.SkipCertVerify.Pos.Line, s.SkipCertVerify.Pos.Column,
+					"后端配置了跳过 TLS 证书校验；KoiGo 默认严格校验证书，不会自动全局放宽")
+			}
 		}
 		hasCA := s.CACert.Present && !s.CACert.Null && s.CACert.Valid && strings.TrimSpace(s.CACert.Value) != ""
 		if hasCA {

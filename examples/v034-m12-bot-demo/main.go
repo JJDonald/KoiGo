@@ -15,10 +15,10 @@
 //     429 retry_after recovery, 3-page pagination with next/prev/toggle/clear/back, wrong-user &
 //     stale/cross-topic rejections, duplicate callback_query.id dedup, concurrent double-confirm
 //     CAS, two parallel independent sessions, and real restart on the same SQLite DB)
-//   - Round-1..4 R01-R06 hardening & schema v7 verification (private chat topic 77 routing and
+//   - Round-1..4 R01-R06 hardening & schema v8 (M12 v7+ tables) verification (private chat topic 77 routing and
 //     topic 88 callback/text isolation, cross-restart persistent telegram_origin_receipts dedup
 //     with CountTelegramSessionsByScope audit, honest <1s callback acks & 429 panel edit
-//     recovery, isolated strict-offset 8-day long-idle offset=0 re-anchor, and schema v7
+//     recovery, isolated strict-offset 8-day long-idle offset=0 re-anchor, and
 //     telegram_send_backoffs / pre-wait rate_limited support)
 //   - Self-checks & zero-leak byte audit across stdout JSON, Bot logs, SQLite DB + WAL, and all
 //     callback_data payloads, asserting 0 tasks and 0 quota rows.
@@ -509,7 +509,7 @@ func run() error {
 		return fmt.Errorf("LoadStaticCatalog failed: %w", err)
 	}
 
-	// Open SQLite store (exclusive lock + additive schema v7 + key check + single RecoverOnStartup).
+	// Open SQLite store (exclusive lock + additive schema v8 + key check + single RecoverOnStartup).
 	st1, err := store.Open(ctx, cfgRun.DBPath)
 	if err != nil {
 		return fmt.Errorf("store.Open failed: %w", err)
@@ -1716,10 +1716,10 @@ func run() error {
 		return fmt.Errorf("M12 violation: quota_daily rows=%d, want 0", sqlAudit.QuotaDailyRows)
 	}
 	if sqlAudit.OriginReceiptsCount == 0 {
-		return errors.New("M12 schema v7 violation: telegram_origin_receipts count is 0")
+		return errors.New("M12 schema v8 violation: telegram_origin_receipts count is 0")
 	}
 	if sqlAudit.SendBackoffsCount != 0 {
-		return fmt.Errorf("M12 schema v7 violation: unexpected leftover telegram_send_backoffs rows=%d", sqlAudit.SendBackoffsCount)
+		return fmt.Errorf("M12 schema v8 violation: unexpected leftover telegram_send_backoffs rows=%d", sqlAudit.SendBackoffsCount)
 	}
 
 	secretMarkers := []string{
@@ -1938,7 +1938,7 @@ func run() error {
 			CallbackTokensSeen: cbTokenCount,
 		},
 		CapabilityBoundary: []capabilityBoundaryRow{
-			{Area: "A15 Startup & Isolation", Status: "verified_loopback", Detail: "Default-off Bot, strict serve config, M08-off independent DB check, additive schema v7, getMe/getWebhookInfo preflight, 0 forbidden API methods"},
+			{Area: "A15 Startup & Isolation", Status: "verified_loopback", Detail: fmt.Sprintf("Default-off Bot, strict serve config, M08-off independent DB check, additive schema v%d (M12 v7+ tables compatible), getMe/getWebhookInfo preflight, 0 forbidden API methods", schemaVer)},
 			{Area: "A16 Trusted Identity & Commands", Status: "verified_loopback", Detail: "Lossless 64-bit UIDs, group/private topic isolation, anonymous/channel/bot/forward-spoof defenses, /start /help /id /version /about, M09 preview-only commands & text_only"},
 			{Area: "A17 Safe Poller & Strict Sessions (R01-R06)", Status: "verified_loopback", Detail: "Single-poller ordered sliding window & deferred contiguous-prefix ack, proactive long-idle offset=0 re-anchor, 3-layer + cross-restart & v4-upgrade origin dedup, strict 3-way delivery & message-identity verification, pre-wait rate_limited + plain-reply telegram_send_backoffs cross-restart/abrupt-exit 429 recovery, fail-closed delivery_unknown on mid-HTTP pending crash, honest <1s acks, <=64B HMAC tokens, 3-page pagination, CAS guards, restart invalidation"},
 			{Area: "M13 Controlled Fetch, Admit, Queue & Cancel", Status: "not_in_m12", Detail: "Stops at M09 preview & confirmed_preview; 0 getFile, 0 subscription fetch, 0 tasks, 0 quota"},

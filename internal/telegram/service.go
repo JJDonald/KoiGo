@@ -489,7 +489,25 @@ func NewService(opts ServiceOptions) (*Service, error) {
 	} else if strings.TrimSpace(cfg.ResourcesRoot) != "" && renderFallbackReason != "" {
 		svc.logf("m14 png renderer unavailable (%s); falling back to safe text delivery", renderFallbackReason)
 	}
+	// V034-R01: Surface sanitized non-blocking configuration alignment diagnostics to maintainer logs
+	// instead of silently retaining them only inside Service.
+	for _, d := range svc.runtimeDiagnostics {
+		if d.BackendID != "" {
+			svc.logf("runtime alignment [%s] %s (%s): %s", d.Severity, d.Code, d.BackendID, d.Message)
+		} else {
+			svc.logf("runtime alignment [%s] %s: %s", d.Severity, d.Code, d.Message)
+		}
+	}
 	return svc, nil
+}
+
+// RuntimeDiagnostics returns a defensive copy of the sanitized startup configuration alignment
+// diagnostics recorded on this Service (V034-R01).
+func (s *Service) RuntimeDiagnostics() []RuntimeDiagnostic {
+	if s == nil || len(s.runtimeDiagnostics) == 0 {
+		return nil
+	}
+	return append([]RuntimeDiagnostic(nil), s.runtimeDiagnostics...)
 }
 
 // isExecutionEnabled reports whether M13 real execution (Prepare -> Confirm -> Admit ->

@@ -213,6 +213,15 @@ func serveCommandWithHooks(ctx context.Context, args []string, stdout, stderr io
 
 		rtDiags, alignErr := telegram.ValidateRuntimeAlignment(cfg, catalog)
 		if alignErr != nil {
+			for _, d := range rtDiags {
+				if d.BackendID != "" {
+					fmt.Fprintf(safeStderr, "[serve] telegram alignment [%s] %s (%s): %s\n",
+						d.Severity, d.Code, d.BackendID, sanitizeTelegramString(cfg.Telegram, d.Message))
+				} else {
+					fmt.Fprintf(safeStderr, "[serve] telegram alignment [%s] %s: %s\n",
+						d.Severity, d.Code, sanitizeTelegramString(cfg.Telegram, d.Message))
+				}
+			}
 			fmt.Fprintf(safeStderr, "serve: telegram runtime config alignment failed: %s\n", sanitizeTelegramErr(cfg.Telegram, alignErr))
 			return exitFailed
 		}
