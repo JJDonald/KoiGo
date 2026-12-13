@@ -2,7 +2,7 @@
 
 KoiGo 是一个用 Go 开发的测速控制中心。目标是让 Telegram 机器人和 Web 工作台共用同一套任务队列、权限和结果，实际测速由已有的 Miaospeed 后端执行。
 
-**当前阶段：[v0.3.4 Telegram 测试机器人](docs/v0.3.4-spec.md)** · [开发交接](docs/handoff.md) · [M12 使用说明](docs/v0.3.4-m12-usage.md) · [M13 使用与合成演示说明](docs/v0.3.4-m13-usage.md) · [M14 使用与端到端演示说明](docs/v0.3.4-m14-usage.md)。第一批 **M12（Issue #25，A15–A17）** 已于 [`99ec5be`](https://github.com/JJDonald/KoiGo/commit/99ec5be) 通过 Astra 第六轮中期独立验收；第二批 **M13（Issue #26，A18–A21）** 已于 [`f5ed2e7`](https://github.com/JJDonald/KoiGo/commit/f5ed2e7) 通过 Astra 第四轮独立验收；第三批 **M14（Issue #27，A22–A24：延迟与下载基础 PNG 渲染、媒体投递、`3999/4000` 路由、超页按需翻页及 `v034-bot-demo` 端到端回环演示）** 已完成本地实现与合成回归，待 Astra 独立验收。全程仅用合成数据、隔离库与本机回环，未批准接入真实 Telegram 或生产环境。
+**当前阶段：[v0.3.4 Telegram 测试机器人](docs/v0.3.4-spec.md)** · [开发交接](docs/handoff.md) · [M12 使用说明](docs/v0.3.4-m12-usage.md) · [M13 使用与合成演示说明](docs/v0.3.4-m13-usage.md) · [M14 使用与端到端演示说明](docs/v0.3.4-m14-usage.md)。第一批 **M12（Issue #25，A15–A17）** 已于 [`99ec5be`](https://github.com/JJDonald/KoiGo/commit/99ec5be) 通过 Astra 第六轮中期独立验收；第二批 **M13（Issue #26，A18–A21）** 已于 [`f5ed2e7`](https://github.com/JJDonald/KoiGo/commit/f5ed2e7) 通过 Astra 第四轮独立验收；第三批 **M14（Issue #27，A22–A24：延迟与下载基础 PNG 渲染、媒体投递、`3999/4000` 路由、超页按需翻页及 `v034-bot-demo` 端到端回环演示）** 已于 [`6a8ac59`](https://github.com/JJDonald/KoiGo/commit/6a8ac59) 通过 Astra 第四轮独立验收（A22–A24 全部通过，M14-R01 至 R09 历轮问题全部关闭，Linux 双 `umask` 全量 Race 16/16，Issue #27 已关闭）。M12、M13、M14 均已分别完成独立验收，现以 `6a8ac59` 为基线准备进入 **v0.3.4 综合验收**（暂不进入 v0.3.5）。全程仅用合成数据、隔离库与本机回环，未批准接入真实 Telegram、实网联调或生产部署。
 
 [v0.3.3 指令、订阅与多后端任务构建](docs/v0.3.3-spec.md) 已于 [`760050e`](https://github.com/JJDonald/KoiGo/commit/760050e) 通过第四轮综合独立验收（M09–M11，A07–A14 全通过，R01–R04 全部关闭）。[使用与演示说明](docs/v0.3.3-usage.md)
 

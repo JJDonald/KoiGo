@@ -1,6 +1,6 @@
 # 开发交接：v0.3.4 · Telegram 测试机器人
 
-**M12（Issue #25，A15–A17）已于 [`99ec5be`](https://github.com/JJDonald/KoiGo/commit/99ec5be) 通过 Astra 第六轮中期独立验收；M13（Issue #26，A18–A21 文字闭环）已于 [`f5ed2e7`](https://github.com/JJDonald/KoiGo/commit/f5ed2e7) 通过 Astra 第四轮独立验收；M14（Issue #27，A22–A24：延迟与下载基础 PNG、媒体投递及 `v034-bot-demo` 端到端回环演示）已完成本地实现、双 umask Race 与回环演示自检，待 Astra 独立验收（Issue #27 保持开放）。**
+**M12（Issue #25，A15–A17）已于 [`99ec5be`](https://github.com/JJDonald/KoiGo/commit/99ec5be) 通过 Astra 第六轮中期独立验收；M13（Issue #26，A18–A21 文字闭环）已于 [`f5ed2e7`](https://github.com/JJDonald/KoiGo/commit/f5ed2e7) 通过 Astra 第四轮独立验收；M14（Issue #27，A22–A24：延迟与下载基础 PNG、媒体投递及 `v034-bot-demo` 端到端回环演示）已于 [`6a8ac59`](https://github.com/JJDonald/KoiGo/commit/6a8ac59) 通过 Astra 第四轮独立验收（A22–A24 全部通过，M14-R01 至 R09 历轮问题全部关闭，Linux 双 `umask` 全量 Race 16/16，Issue #27 已关闭）。M12、M13、M14 均已分别完成独立验收，现以 `6a8ac59` 为已验收代码基线，准备进入 v0.3.4 综合验收（暂不进入 v0.3.5，不进行实网联调或生产部署）。**
 
 先读 [v0.3.4 开发与验收规范](v0.3.4-spec.md) 第 0–5 节，结合 [M14 使用与端到端演示说明](v0.3.4-m14-usage.md)、[M13 使用与合成演示说明](v0.3.4-m13-usage.md)、[M12 使用说明](v0.3.4-m12-usage.md)、[Koipy 指令与交互](koipy-inventory.md)、[身份权限](v0.3.2-spec.md)、[M09 指令接口](v0.3.3-m09-usage.md)、[任务计划与调度](v0.3.3-usage.md) 和 [HTTP/SSE 契约](v0.2-api.md)。
 
@@ -8,14 +8,14 @@
 |---|---|---|
 |M12 · A15–A17|`serve` 可选 Bot 入口、可信身份、基本命令、安全确认更新、本人按钮与会话。用本机 Bot API 替身演示，测速指令止于 M09 候选预览。|**已于 `99ec5be` 通过 Astra 第六轮中期独立验收（A15–A17 全通过，R01–R06 全关闭，Issue #25 已关闭）**|
 |M13 · A18–A21|正式配置驱动后端注册、缺项多选补全、受控读取、同一计划确认与准入、共享事件流和队列、取消、撤权、恢复与安全文字结果回传。|**已于 `f5ed2e7` 通过 Astra 第四轮独立验收（A18–A21 全通过，M13-R01 至 R08 全关闭，Issue #26 已关闭）**|
-|M14 · A22–A24|延迟与下载基础 PNG、媒体投递及端到端回环演示。|**本地实现与合成回归已完成（基于 `f5ed2e7`，Issue #27 保持开放），待 Astra 独立验收**|
+|M14 · A22–A24|延迟与下载基础 PNG、媒体投递及端到端回环演示。|**已于 `6a8ac59` 通过 Astra 第四轮独立验收（A22–A24 全通过，M14-R01 至 R09 历轮问题全关闭，Issue #27 已关闭）**|
 
 - M14 完整保留已验收的 M07、M09、M10、M11、M12（`99ec5be`）与 M13（`f5ed2e7`）全部功能与安全契约，禁止接入真实 Bot Token、真实私人订阅、生产数据库及真实测速后端，不产生实际外部测速流量；测试仅用合成配置、隔离库和本机回环。独立实网联调、真实下载及部署均需另行授权。
 - 各任务分别提交 SHA、演示命令、结果、未覆盖项及规范 §5.1 的构建、静态检查和 Linux 双 umask Race 回归。
 
-### v0.3.4 M14 交付记录（Issue #27 待 Astra 独立验收）
+### v0.3.4 M14 已验收记录（Issue #27 已关闭，基线 `6a8ac59`）
 
-> **边界说明**：本轮已完成 M14（A22–A24）本地实现、真实字体样张人工目视核查、合成端到端演示与 Linux 双 `umask` 全量 Race 回归，**尚未通过独立验收，不提前进入 v0.3.5**。全程零真实 Bot Token、零真实 Telegram、零真实私人订阅、零生产库操作、零实际外部测速流量。
+> **验收与安全边界声明**：M14 基础 PNG 渲染、媒体投递、超页按需翻页与 `v034-bot-demo` 端到端回环演示及四轮审阅加固（A22–A24 全部通过、M14-R01 至 M14-R09 历轮问题全部关闭：含 R07-C1/C2 图片/文字/照片降级文档三条路径 2.5 秒跨退避期零旧请求补发与旧按钮永久失效、R08-B 100 长中文节点 `35+15+34+16` 行拆分与 `65→50→16→0` 剩余节点/按钮/正文编号一致、独立 6/54 双后端签名收包与计费、100 节点图片动态重分页、`unknown` 保护、连续限流、错误分类、历史回归及 Linux 双 `umask` 全量 Race 16/16 全部通过）已于 **`6a8ac59`** 正式通过 Astra 第四轮独立验收，Issue #27 已关闭。M12（`99ec5be`）、M13（`f5ed2e7`）、M14（`6a8ac59`）均已分别完成独立验收，准备进入 v0.3.4 综合验收，**暂不进入 v0.3.5**。全部 M14 验收仅基于合成配置、隔离临时 SQLite 数据库与本机回环服务，**零真实 Bot Token、零真实 Telegram、零真实私人订阅、零生产库操作、零实际外部测速流量，不代表实网联调或生产部署批准**。
 
 - **文档与合成样例**：[v0.3.4 M14 使用、字体配置与端到端演示说明](v0.3.4-m14-usage.md) · [v0.3.4 端到端合成演示程序](../examples/v034-bot-demo/main.go)（`go run ./examples/v034-bot-demo`，自动清理 `0700` 临时目录，支持 `--font` / `--out-dir` / `--synthetic-font`）· [M14 合成服务配置示例](../examples/serve-telegram-m14.synthetic.yaml) · [M14 合成 Koipy 样例](../examples/koipy-m14-bot.synthetic.yaml)。
 - **渲染内核（`internal/render`）**：
