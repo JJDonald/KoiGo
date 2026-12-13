@@ -25,6 +25,16 @@ const (
 	TelegramDeliveryFailed     = "failed"
 	TelegramDeliveryUnknown    = "unknown"
 	TelegramDeliverySuppressed = "suppressed"
+
+	// Sanitized Telegram update receipt outcomes (M12 R02).
+	// Non-terminal outcomes remain re-doable across crash/restart.
+	TelegramUpdateOutcomeInFlight = "in_flight"
+	TelegramUpdateOutcomeAccepted = "accepted"
+	// Terminal outcomes are permanently settled and deduplicated on re-delivery.
+	TelegramUpdateOutcomeCompleted       = "completed"
+	TelegramUpdateOutcomeIgnored         = "ignored"
+	TelegramUpdateOutcomeRejected        = "rejected"
+	TelegramUpdateOutcomeDeliveryUnknown = "delivery_unknown"
 )
 
 var (
@@ -32,7 +42,10 @@ var (
 	ErrInvalidTelegramReceipt = errors.New("store: invalid telegram receipt parameters")
 )
 
-const maxTelegramTokenLen = 128
+const (
+	maxTelegramTokenLen  = 128
+	maxTelegramPruneRows = 500
+)
 
 // TelegramBotCursor tracks the sanitized per-bot getUpdates polling cursor.
 // BotKeyHash is a keyed hash of the bot identity, never a raw Bot token or raw Bot ID.
@@ -78,6 +91,51 @@ type TelegramSessionReceipt struct {
 	ExpiresAt      time.Time
 	CreatedAt      time.Time
 	UpdatedAt      time.Time
+}
+
+// TelegramOriginReceipt records persistent cross-restart origin message deduplication
+// metadata keyed by (bot_key_hash, origin_key_hash) without storing any raw Telegram
+// chat IDs, user IDs, message IDs, URLs, or payloads (M12 R03).
+type TelegramOriginReceipt struct {
+	BotKeyHash     string
+	OriginKeyHash  string
+	OwnerID        string
+	ScopeHash      string
+	SessionID      string
+	State          string
+	LogicalKeyHash string
+	DeliveryStatus string
+	ExpiresAt      time.Time
+	CreatedAt      time.Time
+	UpdatedAt      time.Time
+}
+
+// IsTerminalTelegramUpdateOutcome reports whether outcome is a terminal, settled update
+// receipt outcome that must be deduplicated on re-delivery rather than re-executed.
+func IsTerminalTelegramUpdateOutcome(outcome string) bool {
+	switch outcome {
+	case TelegramUpdateOutcomeCompleted,
+		TelegramUpdateOutcomeIgnored,
+		TelegramUpdateOutcomeRejected,
+		TelegramUpdateOutcomeDeliveryUnknown:
+		return true
+	default:
+		return false
+	}
+}
+
+func isReclaimableTelegramOrigin(existing TelegramOriginReceipt) bool {
+	if existing.DeliveryStatus != TelegramDeliveryFailed {
+		return false
+	}
+	switch existing.State {
+	case TelegramSessionStateSelecting,
+		TelegramSessionStateAwaitingConfirm,
+		TelegramSessionStateConfirming:
+		return true
+	default:
+		return false
+	}
 }
 
 func isValidTelegramSessionState(state string) bool {
@@ -222,6 +280,225 @@ func (s *Store) SaveTelegramBotCursor(ctx context.Context, cur TelegramBotCursor
 		return wrapCommitErr("save_telegram_bot_cursor", err)
 	}
 	return nil
+}
+
+// AdvanceTelegramBotCursor atomically advances or explicitly resets the persisted bot cursor.
+// Negative lastUpdateID or nextOffset values are always rejected.
+// When allowReset is false, next_offset and last_update_id advance monotonically (MAX), updating
+// updated_at only when the cursor advances. When allowReset is true, next_offset, last_update_id,
+// and updated_at are explicitly overwritten (e.g. for post-idle re-anchor).
+func (s *Store) AdvanceTelegramBotCursor(
+	ctx context.Context,
+	botKeyHash string,
+	lastUpdateID, nextOffset int64,
+	allowReset bool,
+	updatedAt time.Time,
+) error {
+	if !isSafeSanitizedToken(botKeyHash, maxTelegramTokenLen) {
+		return fmt.Errorf("%w: bot_key_hash is invalid", ErrInvalidTelegramCursor)
+	}
+	if lastUpdateID < 0 {
+		return fmt.Errorf("%w: last_update_id must be >= 0", ErrInvalidTelegramCursor)
+	}
+	if nextOffset < 0 {
+		return fmt.Errorf("%w: next_offset must be >= 0", ErrInvalidTelegramCursor)
+	}
+	if s == nil {
+		return ErrStoreClosed
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return ErrStoreClosed
+	}
+
+	nowMs := resolveUTCUnixMilli(updatedAt, time.Now().UTC())
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return wrapTxErr(ctx, "advance_telegram_bot_cursor", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var curNextOffset, curLastUpdateID int64
+	err = tx.QueryRowContext(ctx,
+		`SELECT next_offset, last_update_id FROM telegram_bot_cursors WHERE bot_key_hash = ?`,
+		botKeyHash,
+	).Scan(&curNextOffset, &curLastUpdateID)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO telegram_bot_cursors(bot_key_hash, next_offset, last_update_id, updated_at)
+			 VALUES(?, ?, ?, ?)`,
+			botKeyHash, nextOffset, lastUpdateID, nowMs,
+		); err != nil {
+			return wrapTxErr(ctx, "advance_telegram_bot_cursor", err)
+		}
+	case err != nil:
+		return wrapTxErr(ctx, "advance_telegram_bot_cursor", err)
+	default:
+		if allowReset {
+			if _, err := tx.ExecContext(ctx,
+				`UPDATE telegram_bot_cursors
+				 SET next_offset = ?, last_update_id = ?, updated_at = ?
+				 WHERE bot_key_hash = ?`,
+				nextOffset, lastUpdateID, nowMs, botKeyHash,
+			); err != nil {
+				return wrapTxErr(ctx, "advance_telegram_bot_cursor", err)
+			}
+		} else {
+			newNextOffset := curNextOffset
+			if nextOffset > newNextOffset {
+				newNextOffset = nextOffset
+			}
+			newLastUpdateID := curLastUpdateID
+			if lastUpdateID > newLastUpdateID {
+				newLastUpdateID = lastUpdateID
+			}
+			if newNextOffset != curNextOffset || newLastUpdateID != curLastUpdateID {
+				if _, err := tx.ExecContext(ctx,
+					`UPDATE telegram_bot_cursors
+					 SET next_offset = ?, last_update_id = ?, updated_at = ?
+					 WHERE bot_key_hash = ?`,
+					newNextOffset, newLastUpdateID, nowMs, botKeyHash,
+				); err != nil {
+					return wrapTxErr(ctx, "advance_telegram_bot_cursor", err)
+				}
+			}
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return wrapCommitErr("advance_telegram_bot_cursor", err)
+	}
+	return nil
+}
+
+func scanUpdateReceipt(q rowQuerier, ctx context.Context, botKeyHash string, updateID int64) (TelegramUpdateReceipt, bool, error) {
+	var rec TelegramUpdateReceipt
+	var createdAtMs int64
+	err := q.QueryRowContext(ctx,
+		`SELECT bot_key_hash, update_id, update_kind, outcome, created_at
+		 FROM telegram_update_receipts
+		 WHERE bot_key_hash = ? AND update_id = ?`,
+		botKeyHash, updateID,
+	).Scan(&rec.BotKeyHash, &rec.UpdateID, &rec.UpdateKind, &rec.Outcome, &createdAtMs)
+	if errors.Is(err, sql.ErrNoRows) {
+		return TelegramUpdateReceipt{}, false, nil
+	}
+	if err != nil {
+		return TelegramUpdateReceipt{}, false, err
+	}
+	rec.CreatedAt = unixMilliToTime(createdAtMs)
+	return rec, true, nil
+}
+
+// GetTelegramUpdateReceipt reads the full persisted update receipt row for (botKeyHash, updateID).
+func (s *Store) GetTelegramUpdateReceipt(ctx context.Context, botKeyHash string, updateID int64) (TelegramUpdateReceipt, bool, error) {
+	if !isSafeSanitizedToken(botKeyHash, maxTelegramTokenLen) {
+		return TelegramUpdateReceipt{}, false, fmt.Errorf("%w: bot_key_hash is invalid", ErrInvalidTelegramReceipt)
+	}
+	if updateID < 0 {
+		return TelegramUpdateReceipt{}, false, fmt.Errorf("%w: update_id must be >= 0", ErrInvalidTelegramReceipt)
+	}
+	db, err := s.activeDB()
+	if err != nil {
+		return TelegramUpdateReceipt{}, false, err
+	}
+	return scanUpdateReceipt(db, ctx, botKeyHash, updateID)
+}
+
+// UpsertTelegramUpdateReceiptOutcome atomically inserts rec if absent, leaves any already-terminal
+// receipt unchanged (returning alreadyTerminal=true), or upgrades an existing non-terminal
+// receipt's outcome (preserving original created_at and returning alreadyTerminal=false).
+func (s *Store) UpsertTelegramUpdateReceiptOutcome(ctx context.Context, rec TelegramUpdateReceipt) (alreadyTerminal bool, err error) {
+	if err := validateUpdateReceipt(rec); err != nil {
+		return false, err
+	}
+	if s == nil {
+		return false, ErrStoreClosed
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return false, ErrStoreClosed
+	}
+
+	createdAtMs := resolveUTCUnixMilli(rec.CreatedAt, time.Now().UTC())
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, wrapTxErr(ctx, "upsert_telegram_update_receipt_outcome", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	existing, found, err := scanUpdateReceipt(tx, ctx, rec.BotKeyHash, rec.UpdateID)
+	if err != nil {
+		return false, wrapTxErr(ctx, "upsert_telegram_update_receipt_outcome", err)
+	}
+	if !found {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO telegram_update_receipts(bot_key_hash, update_id, update_kind, outcome, created_at)
+			 VALUES(?, ?, ?, ?, ?)`,
+			rec.BotKeyHash, rec.UpdateID, rec.UpdateKind, rec.Outcome, createdAtMs,
+		); err != nil {
+			return false, wrapTxErr(ctx, "upsert_telegram_update_receipt_outcome", err)
+		}
+		if err := tx.Commit(); err != nil {
+			return false, wrapCommitErr("upsert_telegram_update_receipt_outcome", err)
+		}
+		return false, nil
+	}
+
+	if IsTerminalTelegramUpdateOutcome(existing.Outcome) {
+		return true, nil
+	}
+
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE telegram_update_receipts
+		 SET update_kind = ?, outcome = ?
+		 WHERE bot_key_hash = ? AND update_id = ?`,
+		rec.UpdateKind, rec.Outcome, rec.BotKeyHash, rec.UpdateID,
+	); err != nil {
+		return false, wrapTxErr(ctx, "upsert_telegram_update_receipt_outcome", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return false, wrapCommitErr("upsert_telegram_update_receipt_outcome", err)
+	}
+	return false, nil
+}
+
+// MinIncompleteTelegramUpdateID returns the smallest update_id in telegram_update_receipts for
+// botKeyHash whose outcome is not terminal ('completed', 'ignored', 'rejected', 'delivery_unknown'),
+// or (0, false, nil) if no non-terminal update receipts exist.
+func (s *Store) MinIncompleteTelegramUpdateID(ctx context.Context, botKeyHash string) (int64, bool, error) {
+	if !isSafeSanitizedToken(botKeyHash, maxTelegramTokenLen) {
+		return 0, false, fmt.Errorf("%w: bot_key_hash is invalid", ErrInvalidTelegramReceipt)
+	}
+	db, err := s.activeDB()
+	if err != nil {
+		return 0, false, err
+	}
+
+	var minID sql.NullInt64
+	err = db.QueryRowContext(ctx,
+		`SELECT MIN(update_id)
+		 FROM telegram_update_receipts
+		 WHERE bot_key_hash = ?
+		   AND outcome NOT IN (?, ?, ?, ?)`,
+		botKeyHash,
+		TelegramUpdateOutcomeCompleted,
+		TelegramUpdateOutcomeIgnored,
+		TelegramUpdateOutcomeRejected,
+		TelegramUpdateOutcomeDeliveryUnknown,
+	).Scan(&minID)
+	if err != nil {
+		return 0, false, err
+	}
+	if !minID.Valid {
+		return 0, false, nil
+	}
+	return minID.Int64, true, nil
 }
 
 // HasTelegramUpdateReceipt checks whether (botKeyHash, updateID) has already been recorded.
@@ -539,6 +816,16 @@ func (s *Store) UpsertTelegramSessionReceipt(ctx context.Context, rec TelegramSe
 		return wrapTxErr(ctx, "upsert_telegram_session_receipt", err)
 	}
 
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE telegram_origin_receipts
+		 SET state = ?, logical_key_hash = ?, delivery_status = ?, expires_at = ?, updated_at = ?
+		 WHERE bot_key_hash = ? AND session_id = ?`,
+		rec.State, rec.LogicalKeyHash, deliveryStatus, expiresAtMs, updatedAtMs,
+		rec.BotKeyHash, rec.SessionID,
+	); err != nil {
+		return wrapTxErr(ctx, "upsert_telegram_session_receipt", err)
+	}
+
 	if err := tx.Commit(); err != nil {
 		return wrapCommitErr("upsert_telegram_session_receipt", err)
 	}
@@ -702,6 +989,16 @@ func (s *Store) CompareAndSwapTelegramSessionReceipt(
 		return false, cur, nil
 	}
 
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE telegram_origin_receipts
+		 SET state = ?, logical_key_hash = ?, delivery_status = ?, expires_at = ?, updated_at = ?
+		 WHERE bot_key_hash = ? AND session_id = ?`,
+		next.State, logicalKeyHash, deliveryStatus, expiresAtMs, updatedAtMs,
+		botKeyHash, sessionID,
+	); err != nil {
+		return false, TelegramSessionReceipt{}, wrapTxErr(ctx, "cas_telegram_session_receipt", err)
+	}
+
 	if err := tx.Commit(); err != nil {
 		return false, TelegramSessionReceipt{}, wrapCommitErr("cas_telegram_session_receipt", err)
 	}
@@ -766,10 +1063,383 @@ func (s *Store) InvalidateActiveTelegramSessionsOnStartup(ctx context.Context, b
 		return 0, wrapTxErr(ctx, "invalidate_active_telegram_sessions", err)
 	}
 
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE telegram_origin_receipts
+		 SET state = ?, updated_at = ?
+		 WHERE bot_key_hash = ? AND state IN (?, ?, ?)`,
+		TelegramSessionStateRestartInvalidated,
+		nowMs,
+		botKeyHash,
+		TelegramSessionStateSelecting,
+		TelegramSessionStateAwaitingConfirm,
+		TelegramSessionStateConfirming,
+	); err != nil {
+		return 0, wrapTxErr(ctx, "invalidate_active_telegram_sessions", err)
+	}
+
 	if err := tx.Commit(); err != nil {
 		return 0, wrapCommitErr("invalidate_active_telegram_sessions", err)
 	}
 	return affected, nil
+}
+
+func scanOriginReceipt(q rowQuerier, ctx context.Context, botKeyHash, originKeyHash string) (TelegramOriginReceipt, bool, error) {
+	var rec TelegramOriginReceipt
+	var expiresAtMs, createdAtMs, updatedAtMs int64
+	err := q.QueryRowContext(ctx,
+		`SELECT bot_key_hash, origin_key_hash, owner_id, scope_hash, session_id, state,
+		        logical_key_hash, delivery_status, expires_at, created_at, updated_at
+		 FROM telegram_origin_receipts
+		 WHERE bot_key_hash = ? AND origin_key_hash = ?`,
+		botKeyHash, originKeyHash,
+	).Scan(
+		&rec.BotKeyHash, &rec.OriginKeyHash, &rec.OwnerID, &rec.ScopeHash,
+		&rec.SessionID, &rec.State, &rec.LogicalKeyHash, &rec.DeliveryStatus,
+		&expiresAtMs, &createdAtMs, &updatedAtMs,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return TelegramOriginReceipt{}, false, nil
+	}
+	if err != nil {
+		return TelegramOriginReceipt{}, false, err
+	}
+	rec.ExpiresAt = unixMilliToTime(expiresAtMs)
+	rec.CreatedAt = unixMilliToTime(createdAtMs)
+	rec.UpdatedAt = unixMilliToTime(updatedAtMs)
+	return rec, true, nil
+}
+
+// GetTelegramOriginReceipt retrieves a persisted origin message receipt by (botKeyHash, originKeyHash).
+func (s *Store) GetTelegramOriginReceipt(ctx context.Context, botKeyHash, originKeyHash string) (TelegramOriginReceipt, bool, error) {
+	if !isSafeSanitizedToken(botKeyHash, maxTelegramTokenLen) {
+		return TelegramOriginReceipt{}, false, fmt.Errorf("%w: bot_key_hash is invalid", ErrInvalidTelegramReceipt)
+	}
+	if !isSafeSanitizedToken(originKeyHash, maxTelegramTokenLen) {
+		return TelegramOriginReceipt{}, false, fmt.Errorf("%w: origin_key_hash is invalid", ErrInvalidTelegramReceipt)
+	}
+	db, err := s.activeDB()
+	if err != nil {
+		return TelegramOriginReceipt{}, false, err
+	}
+	return scanOriginReceipt(db, ctx, botKeyHash, originKeyHash)
+}
+
+// TryClaimTelegramOriginReceipt atomically claims (bot_key_hash, origin_key_hash) and inserts
+// both the origin receipt and its companion session receipt in a single SQLite write transaction.
+// If an origin receipt already exists, atomic reclaim is permitted ONLY when the prior attempt
+// recorded an explicit pre-delivery failure (delivery_status='failed') while still in an active
+// draft state (selecting/awaiting_confirm/confirming); confirmed, invalidated, expired, cancelled,
+// superseded, delivery_unknown, pending, and sent rows are never reclaimed and are returned in
+// existing with claimed=false.
+func (s *Store) TryClaimTelegramOriginReceipt(
+	ctx context.Context,
+	origin TelegramOriginReceipt,
+	session TelegramSessionReceipt,
+) (claimed bool, existing TelegramOriginReceipt, err error) {
+	if !isSafeSanitizedToken(origin.BotKeyHash, maxTelegramTokenLen) {
+		return false, TelegramOriginReceipt{}, fmt.Errorf("%w: origin.bot_key_hash is invalid", ErrInvalidTelegramReceipt)
+	}
+	if !isSafeSanitizedToken(origin.OriginKeyHash, maxTelegramTokenLen) {
+		return false, TelegramOriginReceipt{}, fmt.Errorf("%w: origin.origin_key_hash is invalid", ErrInvalidTelegramReceipt)
+	}
+	if !isSafeSanitizedToken(origin.OwnerID, maxTelegramTokenLen) {
+		return false, TelegramOriginReceipt{}, fmt.Errorf("%w: origin.owner_id is invalid", ErrInvalidTelegramReceipt)
+	}
+	if !isSafeSanitizedToken(origin.ScopeHash, maxTelegramTokenLen) {
+		return false, TelegramOriginReceipt{}, fmt.Errorf("%w: origin.scope_hash is invalid", ErrInvalidTelegramReceipt)
+	}
+	if !isSafeSanitizedToken(origin.SessionID, maxTelegramTokenLen) {
+		return false, TelegramOriginReceipt{}, fmt.Errorf("%w: origin.session_id is invalid", ErrInvalidTelegramReceipt)
+	}
+	if !isValidTelegramSessionState(origin.State) {
+		return false, TelegramOriginReceipt{}, fmt.Errorf("%w: unsupported origin state", ErrInvalidTelegramReceipt)
+	}
+	if origin.LogicalKeyHash != "" && !isSafeSanitizedToken(origin.LogicalKeyHash, maxTelegramTokenLen) {
+		return false, TelegramOriginReceipt{}, fmt.Errorf("%w: origin.logical_key_hash is invalid", ErrInvalidTelegramReceipt)
+	}
+	originDelivery := origin.DeliveryStatus
+	if originDelivery == "" {
+		originDelivery = TelegramDeliveryPending
+	}
+	if !isValidTelegramDeliveryStatus(originDelivery) {
+		return false, TelegramOriginReceipt{}, fmt.Errorf("%w: unsupported origin delivery_status", ErrInvalidTelegramReceipt)
+	}
+
+	if session.BotKeyHash != origin.BotKeyHash {
+		return false, TelegramOriginReceipt{}, fmt.Errorf("%w: session.bot_key_hash mismatch", ErrInvalidTelegramReceipt)
+	}
+	if session.OwnerID != origin.OwnerID {
+		return false, TelegramOriginReceipt{}, fmt.Errorf("%w: session.owner_id mismatch", ErrInvalidTelegramReceipt)
+	}
+	if session.ScopeHash != origin.ScopeHash {
+		return false, TelegramOriginReceipt{}, fmt.Errorf("%w: session.scope_hash mismatch", ErrInvalidTelegramReceipt)
+	}
+	if session.SessionID != origin.SessionID {
+		return false, TelegramOriginReceipt{}, fmt.Errorf("%w: session.session_id mismatch", ErrInvalidTelegramReceipt)
+	}
+	if session.Revision < 1 {
+		return false, TelegramOriginReceipt{}, fmt.Errorf("%w: session.revision must be >= 1", ErrInvalidTelegramReceipt)
+	}
+	if !isValidTelegramSessionState(session.State) {
+		return false, TelegramOriginReceipt{}, fmt.Errorf("%w: unsupported session state", ErrInvalidTelegramReceipt)
+	}
+	if session.LogicalKeyHash != "" && !isSafeSanitizedToken(session.LogicalKeyHash, maxTelegramTokenLen) {
+		return false, TelegramOriginReceipt{}, fmt.Errorf("%w: session.logical_key_hash is invalid", ErrInvalidTelegramReceipt)
+	}
+	sessionDelivery := session.DeliveryStatus
+	if sessionDelivery == "" {
+		sessionDelivery = TelegramDeliveryPending
+	}
+	if !isValidTelegramDeliveryStatus(sessionDelivery) {
+		return false, TelegramOriginReceipt{}, fmt.Errorf("%w: unsupported session delivery_status", ErrInvalidTelegramReceipt)
+	}
+	if s == nil {
+		return false, TelegramOriginReceipt{}, ErrStoreClosed
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return false, TelegramOriginReceipt{}, ErrStoreClosed
+	}
+
+	now := time.Now().UTC()
+	originUpdatedAtMs := resolveUTCUnixMilli(origin.UpdatedAt, now)
+	originCreatedAtMs := originUpdatedAtMs
+	if !origin.CreatedAt.IsZero() {
+		originCreatedAtMs = origin.CreatedAt.UTC().UnixMilli()
+	}
+	originExpiresAtMs := timeToUnixMilliOrZero(origin.ExpiresAt)
+
+	sessionUpdatedAtMs := resolveUTCUnixMilli(session.UpdatedAt, now)
+	sessionCreatedAtMs := sessionUpdatedAtMs
+	if !session.CreatedAt.IsZero() {
+		sessionCreatedAtMs = session.CreatedAt.UTC().UnixMilli()
+	}
+	sessionExpiresAtMs := timeToUnixMilliOrZero(session.ExpiresAt)
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, TelegramOriginReceipt{}, wrapTxErr(ctx, "try_claim_telegram_origin_receipt", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	cur, found, err := scanOriginReceipt(tx, ctx, origin.BotKeyHash, origin.OriginKeyHash)
+	if err != nil {
+		return false, TelegramOriginReceipt{}, wrapTxErr(ctx, "try_claim_telegram_origin_receipt", err)
+	}
+
+	if !found {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO telegram_origin_receipts(
+			     bot_key_hash, origin_key_hash, owner_id, scope_hash, session_id, state,
+			     logical_key_hash, delivery_status, expires_at, created_at, updated_at
+			 ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			origin.BotKeyHash, origin.OriginKeyHash, origin.OwnerID, origin.ScopeHash, origin.SessionID, origin.State,
+			origin.LogicalKeyHash, originDelivery, originExpiresAtMs, originCreatedAtMs, originUpdatedAtMs,
+		); err != nil {
+			return false, TelegramOriginReceipt{}, wrapTxErr(ctx, "try_claim_telegram_origin_receipt", err)
+		}
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO telegram_session_receipts(
+			     bot_key_hash, session_id, owner_id, scope_hash, revision, state,
+			     logical_key_hash, delivery_status, expires_at, created_at, updated_at
+			 ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			session.BotKeyHash, session.SessionID, session.OwnerID, session.ScopeHash, session.Revision, session.State,
+			session.LogicalKeyHash, sessionDelivery, sessionExpiresAtMs, sessionCreatedAtMs, sessionUpdatedAtMs,
+		); err != nil {
+			return false, TelegramOriginReceipt{}, wrapTxErr(ctx, "try_claim_telegram_origin_receipt", err)
+		}
+		if err := tx.Commit(); err != nil {
+			return false, TelegramOriginReceipt{}, wrapCommitErr("try_claim_telegram_origin_receipt", err)
+		}
+		return true, TelegramOriginReceipt{}, nil
+	}
+
+	if !isReclaimableTelegramOrigin(cur) {
+		return false, cur, nil
+	}
+
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE telegram_origin_receipts
+		 SET owner_id = ?, scope_hash = ?, session_id = ?, state = ?,
+		     logical_key_hash = ?, delivery_status = ?, expires_at = ?,
+		     created_at = ?, updated_at = ?
+		 WHERE bot_key_hash = ? AND origin_key_hash = ?`,
+		origin.OwnerID, origin.ScopeHash, origin.SessionID, origin.State,
+		origin.LogicalKeyHash, originDelivery, originExpiresAtMs,
+		originCreatedAtMs, originUpdatedAtMs,
+		origin.BotKeyHash, origin.OriginKeyHash,
+	); err != nil {
+		return false, TelegramOriginReceipt{}, wrapTxErr(ctx, "try_claim_telegram_origin_receipt", err)
+	}
+
+	if cur.SessionID == session.SessionID {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO telegram_session_receipts(
+			     bot_key_hash, session_id, owner_id, scope_hash, revision, state,
+			     logical_key_hash, delivery_status, expires_at, created_at, updated_at
+			 ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			 ON CONFLICT(bot_key_hash, session_id) DO UPDATE SET
+			     owner_id = excluded.owner_id,
+			     scope_hash = excluded.scope_hash,
+			     revision = excluded.revision,
+			     state = excluded.state,
+			     logical_key_hash = excluded.logical_key_hash,
+			     delivery_status = excluded.delivery_status,
+			     expires_at = excluded.expires_at,
+			     updated_at = excluded.updated_at`,
+			session.BotKeyHash, session.SessionID, session.OwnerID, session.ScopeHash, session.Revision, session.State,
+			session.LogicalKeyHash, sessionDelivery, sessionExpiresAtMs, sessionCreatedAtMs, sessionUpdatedAtMs,
+		); err != nil {
+			return false, TelegramOriginReceipt{}, wrapTxErr(ctx, "try_claim_telegram_origin_receipt", err)
+		}
+	} else {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO telegram_session_receipts(
+			     bot_key_hash, session_id, owner_id, scope_hash, revision, state,
+			     logical_key_hash, delivery_status, expires_at, created_at, updated_at
+			 ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			session.BotKeyHash, session.SessionID, session.OwnerID, session.ScopeHash, session.Revision, session.State,
+			session.LogicalKeyHash, sessionDelivery, sessionExpiresAtMs, sessionCreatedAtMs, sessionUpdatedAtMs,
+		); err != nil {
+			return false, TelegramOriginReceipt{}, wrapTxErr(ctx, "try_claim_telegram_origin_receipt", err)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return false, TelegramOriginReceipt{}, wrapCommitErr("try_claim_telegram_origin_receipt", err)
+	}
+	return true, TelegramOriginReceipt{}, nil
+}
+
+// PruneExpiredTelegramReceipts performs bounded cleanup of old terminal update receipts
+// (created_at < cutoff and terminal outcome) and old callback receipts (created_at < cutoff)
+// for botKeyHash. Non-terminal update receipts, origin receipts, and session receipts are
+// never deleted. maxRows <= 0 defaults to maxTelegramPruneRows (500); values > 500 are capped.
+func (s *Store) PruneExpiredTelegramReceipts(ctx context.Context, botKeyHash string, cutoff time.Time, maxRows int) (int64, error) {
+	if !isSafeSanitizedToken(botKeyHash, maxTelegramTokenLen) {
+		return 0, fmt.Errorf("%w: bot_key_hash is invalid", ErrInvalidTelegramReceipt)
+	}
+	if cutoff.IsZero() {
+		return 0, fmt.Errorf("%w: cutoff is required", ErrInvalidTelegramReceipt)
+	}
+	if maxRows <= 0 || maxRows > maxTelegramPruneRows {
+		maxRows = maxTelegramPruneRows
+	}
+	if s == nil {
+		return 0, ErrStoreClosed
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return 0, ErrStoreClosed
+	}
+
+	cutoffMs := cutoff.UTC().UnixMilli()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, wrapTxErr(ctx, "prune_expired_telegram_receipts", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	remaining := maxRows
+	var totalDeleted int64
+
+	resUpd, err := tx.ExecContext(ctx,
+		`DELETE FROM telegram_update_receipts
+		 WHERE bot_key_hash = ?
+		   AND update_id IN (
+		       SELECT update_id
+		       FROM telegram_update_receipts
+		       WHERE bot_key_hash = ?
+		         AND created_at < ?
+		         AND outcome IN (?, ?, ?, ?)
+		       ORDER BY created_at ASC, update_id ASC
+		       LIMIT ?
+		   )`,
+		botKeyHash,
+		botKeyHash,
+		cutoffMs,
+		TelegramUpdateOutcomeCompleted,
+		TelegramUpdateOutcomeIgnored,
+		TelegramUpdateOutcomeRejected,
+		TelegramUpdateOutcomeDeliveryUnknown,
+		remaining,
+	)
+	if err != nil {
+		return 0, wrapTxErr(ctx, "prune_expired_telegram_receipts", err)
+	}
+	delUpdates, err := resUpd.RowsAffected()
+	if err != nil {
+		return 0, wrapTxErr(ctx, "prune_expired_telegram_receipts", err)
+	}
+	totalDeleted += delUpdates
+	remaining -= int(delUpdates)
+
+	if remaining > 0 {
+		resCB, err := tx.ExecContext(ctx,
+			`DELETE FROM telegram_callback_receipts
+			 WHERE bot_key_hash = ?
+			   AND callback_id_hash IN (
+			       SELECT callback_id_hash
+			       FROM telegram_callback_receipts
+			       WHERE bot_key_hash = ?
+			         AND created_at < ?
+			       ORDER BY created_at ASC, callback_id_hash ASC
+			       LIMIT ?
+			   )`,
+			botKeyHash,
+			botKeyHash,
+			cutoffMs,
+			remaining,
+		)
+		if err != nil {
+			return 0, wrapTxErr(ctx, "prune_expired_telegram_receipts", err)
+		}
+		delCBs, err := resCB.RowsAffected()
+		if err != nil {
+			return 0, wrapTxErr(ctx, "prune_expired_telegram_receipts", err)
+		}
+		totalDeleted += delCBs
+	}
+
+	if err := tx.Commit(); err != nil {
+		return 0, wrapCommitErr("prune_expired_telegram_receipts", err)
+	}
+	return totalDeleted, nil
+}
+
+// CountTelegramSessionsByScope returns deterministic session audit counts for (botKeyHash, scopeHash):
+// total session receipts, count in confirmed_preview state, and distinct non-empty logical_key_hash values.
+func (s *Store) CountTelegramSessionsByScope(ctx context.Context, botKeyHash, scopeHash string) (total int, confirmed int, distinctLogicalKeys int, err error) {
+	if !isSafeSanitizedToken(botKeyHash, maxTelegramTokenLen) {
+		return 0, 0, 0, fmt.Errorf("%w: bot_key_hash is invalid", ErrInvalidTelegramReceipt)
+	}
+	if !isSafeSanitizedToken(scopeHash, maxTelegramTokenLen) {
+		return 0, 0, 0, fmt.Errorf("%w: scope_hash is invalid", ErrInvalidTelegramReceipt)
+	}
+	db, err := s.activeDB()
+	if err != nil {
+		return 0, 0, 0, err
+	}
+
+	err = db.QueryRowContext(ctx,
+		`SELECT
+		     COUNT(*),
+		     COALESCE(SUM(CASE WHEN state = ? THEN 1 ELSE 0 END), 0),
+		     COUNT(DISTINCT NULLIF(logical_key_hash, ''))
+		 FROM telegram_session_receipts
+		 WHERE bot_key_hash = ? AND scope_hash = ?`,
+		TelegramSessionStateConfirmedPreview,
+		botKeyHash,
+		scopeHash,
+	).Scan(&total, &confirmed, &distinctLogicalKeys)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	return total, confirmed, distinctLogicalKeys, nil
 }
 
 // PrecheckInitializedTelegramDB verifies strictly read-only (without acquiring locks or creating/

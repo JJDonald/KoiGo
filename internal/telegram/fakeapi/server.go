@@ -24,6 +24,7 @@ type ServerOptions struct {
 	Webhook               telegram.WebhookInfo
 	BlockWhenEmpty        bool
 	AutoDetectNotModified bool
+	StrictOffsetMode      bool
 }
 
 // Fault injects an error, malformed response, or dropped TCP connection on a Bot API method.
@@ -162,13 +163,24 @@ type AuditSnapshot struct {
 	NegativeOffsetCalls  int
 	MaxCallbackDataBytes int
 
-	ForbiddenMethods   []string
-	GetUpdatesPayloads []telegram.GetUpdatesParams
-	SentMessages       []RecordedSendMessage
-	EditedMessages     []RecordedEditMessage
-	AnsweredCallbacks  []RecordedAnswerCallback
-	Calls              []CallRecord
+	ForbiddenMethods         []string
+	GetUpdatesPayloads       []telegram.GetUpdatesParams
+	SendMessagePayloads      []telegram.SendMessageParams
+	EditMessageTextPayloads  []telegram.EditMessageTextParams
+	ConfirmedUpdateIDs       []int64
+	DroppedBeforeDeliveryIDs []int64
+	SentMessages             []RecordedSendMessage
+	EditedMessages           []RecordedEditMessage
+	AnsweredCallbacks        []RecordedAnswerCallback
+	Calls                    []CallRecord
 }
+
+type bufferedUpdate struct {
+	update    telegram.Update
+	delivered bool
+}
+
+const maxTelegramGetUpdatesLimit = 100
 
 type messageKey struct {
 	chatID    int64
@@ -197,13 +209,17 @@ type Server struct {
 	webhook               telegram.WebhookInfo
 	blockWhenEmpty        bool
 	autoDetectNotModified bool
+	strictOffsetMode      bool
 
-	getMeFaults       []Fault
-	getWebhookFaults  []Fault
-	getUpdatesQueue   []GetUpdatesResponse
-	sendMessageFaults []Fault
-	editMessageFaults []Fault
-	answerFaults      []Fault
+	getMeFaults        []Fault
+	getWebhookFaults   []Fault
+	getUpdatesQueue    []GetUpdatesResponse
+	unconfirmedUpdates []bufferedUpdate
+	confirmedIDSet     map[int64]bool
+	droppedIDSet       map[int64]bool
+	sendMessageFaults  []Fault
+	editMessageFaults  []Fault
+	answerFaults       []Fault
 
 	queueNotify chan struct{}
 	auditNotify chan struct{}
@@ -235,6 +251,9 @@ func NewServer(opts ServerOptions) (*Server, error) {
 		webhook:               opts.Webhook,
 		blockWhenEmpty:        opts.BlockWhenEmpty,
 		autoDetectNotModified: opts.AutoDetectNotModified,
+		strictOffsetMode:      opts.StrictOffsetMode,
+		confirmedIDSet:        make(map[int64]bool),
+		droppedIDSet:          make(map[int64]bool),
 		queueNotify:           make(chan struct{}),
 		auditNotify:           make(chan struct{}),
 		nextMessageID:         1000,
@@ -290,6 +309,54 @@ func (s *Server) SetWebhook(info telegram.WebhookInfo) {
 func (s *Server) SetBlockWhenEmpty(block bool) {
 	s.mu.Lock()
 	s.blockWhenEmpty = block
+	s.broadcastQueueLocked()
+	s.mu.Unlock()
+}
+
+// SetStrictOffsetMode toggles protocol-accurate Telegram getUpdates offset
+// confirmation and filtering semantics on the unconfirmed update stream.
+func (s *Server) SetStrictOffsetMode(enabled bool) {
+	s.mu.Lock()
+	s.strictOffsetMode = enabled
+	s.broadcastQueueLocked()
+	s.mu.Unlock()
+}
+
+// PushUpdates appends updates to the protocol-accurate unconfirmed update buffer,
+// automatically enables strict offset confirmation mode, and wakes any waiting
+// getUpdates long-poll request.
+func (s *Server) PushUpdates(updates ...telegram.Update) {
+	s.mu.Lock()
+	s.strictOffsetMode = true
+	for _, u := range updates {
+		s.unconfirmedUpdates = append(s.unconfirmedUpdates, bufferedUpdate{
+			update: u,
+		})
+	}
+	s.broadcastQueueLocked()
+	s.mu.Unlock()
+}
+
+// UnconfirmedUpdateIDs returns a copy of the update IDs currently retained in
+// the protocol-accurate unconfirmed update buffer in queue order.
+func (s *Server) UnconfirmedUpdateIDs() []int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ids := make([]int64, len(s.unconfirmedUpdates))
+	for i, item := range s.unconfirmedUpdates {
+		ids[i] = item.update.UpdateID
+	}
+	return ids
+}
+
+// ClearUnconfirmedUpdates clears all buffered unconfirmed updates without
+// recording them as confirmed or dropped in the audit log.
+func (s *Server) ClearUnconfirmedUpdates() {
+	s.mu.Lock()
+	for i := range s.unconfirmedUpdates {
+		s.unconfirmedUpdates[i] = bufferedUpdate{}
+	}
+	s.unconfirmedUpdates = nil
 	s.broadcastQueueLocked()
 	s.mu.Unlock()
 }
@@ -567,7 +634,7 @@ func (s *Server) handleGetUpdates(w http.ResponseWriter, r *http.Request, now ti
 	s.broadcastAuditLocked()
 	s.mu.Unlock()
 
-	resp, cancelled := s.dequeueGetUpdates(r.Context(), params.Timeout)
+	resp, cancelled := s.dequeueGetUpdates(r.Context(), params)
 	if cancelled {
 		return
 	}
@@ -621,22 +688,37 @@ func (s *Server) handleGetUpdates(w http.ResponseWriter, r *http.Request, now ti
 	writeEnvelope(w, http.StatusOK, true, updates, 0, "", nil)
 }
 
-func (s *Server) dequeueGetUpdates(ctx context.Context, pollTimeoutSec int) (GetUpdatesResponse, bool) {
+func (s *Server) dequeueGetUpdates(ctx context.Context, params telegram.GetUpdatesParams) (GetUpdatesResponse, bool) {
 	var deadlineCh <-chan time.Time
 	var timer *time.Timer
-	if pollTimeoutSec > 0 {
-		timer = time.NewTimer(time.Duration(pollTimeoutSec) * time.Second)
+	if params.Timeout > 0 {
+		timer = time.NewTimer(time.Duration(params.Timeout) * time.Second)
 		deadlineCh = timer.C
 		defer timer.Stop()
 	}
 
 	for {
+		select {
+		case <-ctx.Done():
+			return GetUpdatesResponse{}, true
+		case <-s.closed:
+			return GetUpdatesResponse{}, true
+		default:
+		}
+
 		s.mu.Lock()
 		if len(s.getUpdatesQueue) > 0 {
 			resp := s.getUpdatesQueue[0]
 			s.getUpdatesQueue = s.getUpdatesQueue[1:]
 			s.mu.Unlock()
 			return resp, false
+		}
+		if s.strictOffsetMode {
+			updates, hasMatch := s.pollStrictUpdatesLocked(params)
+			if hasMatch {
+				s.mu.Unlock()
+				return GetUpdatesResponse{Updates: updates}, false
+			}
 		}
 		if !s.blockWhenEmpty {
 			s.mu.Unlock()
@@ -655,6 +737,104 @@ func (s *Server) dequeueGetUpdates(ctx context.Context, pollTimeoutSec int) (Get
 			return GetUpdatesResponse{}, true
 		}
 	}
+}
+
+func (s *Server) pollStrictUpdatesLocked(params telegram.GetUpdatesParams) ([]telegram.Update, bool) {
+	if params.Offset > 0 && len(s.unconfirmedUpdates) > 0 {
+		kept := s.unconfirmedUpdates[:0]
+		confirmedAny := false
+		for _, item := range s.unconfirmedUpdates {
+			if item.update.UpdateID < params.Offset {
+				confirmedAny = true
+				droppedBeforeDelivery := !item.delivered && matchesAllowedUpdates(item.update, params.AllowedUpdates)
+				s.recordConfirmedUpdateLocked(item.update.UpdateID, droppedBeforeDelivery)
+				continue
+			}
+			kept = append(kept, item)
+		}
+		for i := len(kept); i < len(s.unconfirmedUpdates); i++ {
+			s.unconfirmedUpdates[i] = bufferedUpdate{}
+		}
+		s.unconfirmedUpdates = kept
+		if confirmedAny {
+			s.broadcastAuditLocked()
+		}
+	}
+
+	limit := params.Limit
+	if limit <= 0 || limit > maxTelegramGetUpdatesLimit {
+		limit = maxTelegramGetUpdatesLimit
+	}
+
+	var matched []telegram.Update
+	for i := range s.unconfirmedUpdates {
+		u := s.unconfirmedUpdates[i].update
+		if params.Offset > 0 && u.UpdateID < params.Offset {
+			continue
+		}
+		if !matchesAllowedUpdates(u, params.AllowedUpdates) {
+			continue
+		}
+		// Keep delivered updates in the buffer until a subsequent getUpdates confirms them
+		// with offset > u.UpdateID, matching real Telegram Bot API semantics.
+		s.unconfirmedUpdates[i].delivered = true
+		matched = append(matched, u)
+		if len(matched) >= limit {
+			break
+		}
+	}
+
+	if len(matched) == 0 {
+		return nil, false
+	}
+	return matched, true
+}
+
+func (s *Server) recordConfirmedUpdateLocked(id int64, droppedBeforeDelivery bool) {
+	if !s.confirmedIDSet[id] {
+		s.confirmedIDSet[id] = true
+		s.audit.ConfirmedUpdateIDs = append(s.audit.ConfirmedUpdateIDs, id)
+	}
+	if droppedBeforeDelivery && !s.droppedIDSet[id] {
+		s.droppedIDSet[id] = true
+		s.audit.DroppedBeforeDeliveryIDs = append(s.audit.DroppedBeforeDeliveryIDs, id)
+	}
+}
+
+func updateKind(u telegram.Update) string {
+	switch {
+	case u.Message != nil:
+		return "message"
+	case u.EditedMessage != nil:
+		return "edited_message"
+	case u.ChannelPost != nil:
+		return "channel_post"
+	case u.EditedChannelPost != nil:
+		return "edited_channel_post"
+	case u.CallbackQuery != nil:
+		return "callback_query"
+	default:
+		return ""
+	}
+}
+
+func matchesAllowedUpdates(u telegram.Update, allowed []string) bool {
+	if len(allowed) == 0 {
+		return true
+	}
+	kind := updateKind(u)
+	if kind == "" {
+		// Synthetic payload-less test fixtures (e.g. Update{UpdateID: 12}) pass
+		// allowed_updates filtering so HTTPClient's default ["message", "callback_query"]
+		// does not hide minimal update_id-only fixtures.
+		return true
+	}
+	for _, a := range allowed {
+		if a == kind {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) handleSendMessage(w http.ResponseWriter, now time.Time, rawBody []byte) {
@@ -925,23 +1105,33 @@ func (s *Server) snapshotLocked() AuditSnapshot {
 			snap.GetUpdatesPayloads[i] = cp
 		}
 	}
+	if len(s.audit.ConfirmedUpdateIDs) > 0 {
+		snap.ConfirmedUpdateIDs = append([]int64(nil), s.audit.ConfirmedUpdateIDs...)
+	}
+	if len(s.audit.DroppedBeforeDeliveryIDs) > 0 {
+		snap.DroppedBeforeDeliveryIDs = append([]int64(nil), s.audit.DroppedBeforeDeliveryIDs...)
+	}
 	if len(s.audit.SentMessages) > 0 {
 		snap.SentMessages = make([]RecordedSendMessage, len(s.audit.SentMessages))
+		snap.SendMessagePayloads = make([]telegram.SendMessageParams, len(s.audit.SentMessages))
 		for i, m := range s.audit.SentMessages {
 			snap.SentMessages[i] = RecordedSendMessage{
 				Timestamp: m.Timestamp,
 				Params:    cloneSendMessageParams(m.Params),
 				MessageID: m.MessageID,
 			}
+			snap.SendMessagePayloads[i] = cloneSendMessageParams(m.Params)
 		}
 	}
 	if len(s.audit.EditedMessages) > 0 {
 		snap.EditedMessages = make([]RecordedEditMessage, len(s.audit.EditedMessages))
+		snap.EditMessageTextPayloads = make([]telegram.EditMessageTextParams, len(s.audit.EditedMessages))
 		for i, m := range s.audit.EditedMessages {
 			snap.EditedMessages[i] = RecordedEditMessage{
 				Timestamp: m.Timestamp,
 				Params:    cloneEditMessageParams(m.Params),
 			}
+			snap.EditMessageTextPayloads[i] = cloneEditMessageParams(m.Params)
 		}
 	}
 	if len(s.audit.AnsweredCallbacks) > 0 {

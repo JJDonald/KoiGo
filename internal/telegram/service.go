@@ -20,6 +20,13 @@ import (
 
 const (
 	defaultWorkerCount = 4
+
+	// DefaultLongIdleResetThreshold is the default idle duration after which a persisted
+	// polling cursor triggers a proactive offset=0 re-anchor request before getUpdates (M12 R05).
+	DefaultLongIdleResetThreshold = 7 * 24 * time.Hour
+
+	defaultReceiptRetention    = 14 * 24 * time.Hour
+	defaultStartupPruneMaxRows = 200
 )
 
 var (
@@ -39,20 +46,21 @@ var (
 
 // ServiceOptions configures an M12 Telegram Bot core runtime Service.
 type ServiceOptions struct {
-	Config         config.ResolvedTelegramConfig
-	Store          *store.Store
-	Authorizer     *access.TelegramAuthorizer
-	Catalog        *migrate.StaticCatalog
-	Resolver       *command.Resolver
-	Client         BotAPI                // optional DI; nil builds NewHTTPClient targeting DefaultAPIBaseURL
-	Logger         io.Writer             // optional sanitized log writer (never logs tokens, raw UIDs, URLs, rule names, or raw updates)
-	Clock          func() time.Time      // optional test clock ONLY for session TTLs; NEVER passed to M07 auth or M09 Resolve!
-	PageSize       int                   // default 8
-	PreviewItems   []string              // optional sanitized fallback candidate aliases when backend catalog is empty
-	CompatOverride *BotCompatibilityInfo // optional explicit Koipy bot compat flags (overrides auto-detection)
-	WorkerCount    int                   // bounded async handler concurrency (default 4)
-	RetryBaseDelay time.Duration         // optional transient poll retry base delay (default 50ms)
-	RetryMaxDelay  time.Duration         // optional transient poll retry max delay (default 2s)
+	Config            config.ResolvedTelegramConfig
+	Store             *store.Store
+	Authorizer        *access.TelegramAuthorizer
+	Catalog           *migrate.StaticCatalog
+	Resolver          *command.Resolver
+	Client            BotAPI                // optional DI; nil builds NewHTTPClient targeting DefaultAPIBaseURL
+	Logger            io.Writer             // optional sanitized log writer (never logs tokens, raw UIDs, URLs, rule names, or raw updates)
+	Clock             func() time.Time      // optional test clock ONLY for session TTLs & long-idle cursor timing; NEVER passed to M07 auth or M09 Resolve!
+	PageSize          int                   // default 8
+	PreviewItems      []string              // optional sanitized fallback candidate aliases when backend catalog is empty
+	CompatOverride    *BotCompatibilityInfo // optional explicit Koipy bot compat flags (overrides auto-detection)
+	WorkerCount       int                   // bounded async handler concurrency (default 4)
+	RetryBaseDelay    time.Duration         // optional transient poll retry base delay (default 50ms)
+	RetryMaxDelay     time.Duration         // optional transient poll retry max delay (default 2s)
+	LongIdleThreshold time.Duration         // optional long-idle cursor re-anchor threshold (default DefaultLongIdleResetThreshold)
 }
 
 // ServiceStats holds thread-safe, strictly sanitized operational counters.
@@ -123,12 +131,13 @@ type Service struct {
 	sessionSecret  []byte
 	idemSecret     []byte
 
-	clock          func() time.Time
-	pageSize       int
-	previewItems   []string
-	compatInfo     BotCompatibilityInfo
-	retryBaseDelay time.Duration
-	retryMaxDelay  time.Duration
+	clock             func() time.Time
+	pageSize          int
+	previewItems      []string
+	compatInfo        BotCompatibilityInfo
+	retryBaseDelay    time.Duration
+	retryMaxDelay     time.Duration
+	longIdleThreshold time.Duration
 
 	loggerMu         sync.Mutex
 	logger           io.Writer
@@ -145,6 +154,8 @@ type Service struct {
 	pollDone       chan struct{}
 	outboundCtx    context.Context
 	outboundCancel context.CancelFunc
+	retryCtx       context.Context
+	retryCancel    context.CancelFunc
 
 	ready          atomic.Bool
 	shuttingDown   atomic.Bool
@@ -153,6 +164,10 @@ type Service struct {
 	dispatchMu     sync.Mutex
 	dispatchClosed bool
 	handlerWG      sync.WaitGroup
+
+	// testBeforeDispatch is an optional unexported hook (nil in production) invoked
+	// immediately before handling an update inside a worker goroutine.
+	testBeforeDispatch func(Update)
 }
 
 // NewService constructs a validated M12 Telegram Bot Service without performing network I/O.
@@ -228,6 +243,10 @@ func NewService(opts ServiceOptions) (*Service, error) {
 			retryMax = retryBase
 		}
 	}
+	longIdleThreshold := opts.LongIdleThreshold
+	if longIdleThreshold <= 0 {
+		longIdleThreshold = DefaultLongIdleResetThreshold
+	}
 
 	compat := ExtractBotCompatibility(cfg.CatalogPath, opts.Catalog)
 	if opts.CompatOverride != nil {
@@ -243,33 +262,37 @@ func NewService(opts ServiceOptions) (*Service, error) {
 
 	tokenRedactor, endpointRedactor := buildTelegramRedactors(cfg.Token, cfg.HTTPProxy)
 	outboundCtx, outboundCancel := context.WithCancel(context.Background())
+	retryCtx, retryCancel := context.WithCancel(outboundCtx)
 
 	return &Service{
-		cfg:              cfg,
-		botID:            cfg.ExpectedBotID,
-		store:            opts.Store,
-		authorizer:       opts.Authorizer,
-		catalog:          opts.Catalog,
-		resolver:         opts.Resolver,
-		client:           client,
-		botKeyHash:       ComputeBotKeyHash(cfg.HMACRoot, cfg.ExpectedBotID),
-		callbackSecret:   config.DeriveTelegramDomainSecret(cfg.HMACRoot, config.TelegramHMACDomainCallback),
-		sessionSecret:    config.DeriveTelegramDomainSecret(cfg.HMACRoot, config.TelegramHMACDomainSession),
-		idemSecret:       config.DeriveTelegramDomainSecret(cfg.HMACRoot, config.TelegramHMACDomainIdempotency),
-		clock:            opts.Clock,
-		pageSize:         pageSize,
-		previewItems:     previewItems,
-		compatInfo:       compat,
-		retryBaseDelay:   retryBase,
-		retryMaxDelay:    retryMax,
-		logger:           opts.Logger,
-		tokenRedactor:    tokenRedactor,
-		endpointRedactor: endpointRedactor,
-		sessions:         newSessionManager(),
-		outboundCtx:      outboundCtx,
-		outboundCancel:   outboundCancel,
-		errCh:            make(chan error, 1),
-		workerSem:        make(chan struct{}, workerCount),
+		cfg:               cfg,
+		botID:             cfg.ExpectedBotID,
+		store:             opts.Store,
+		authorizer:        opts.Authorizer,
+		catalog:           opts.Catalog,
+		resolver:          opts.Resolver,
+		client:            client,
+		botKeyHash:        ComputeBotKeyHash(cfg.HMACRoot, cfg.ExpectedBotID),
+		callbackSecret:    config.DeriveTelegramDomainSecret(cfg.HMACRoot, config.TelegramHMACDomainCallback),
+		sessionSecret:     config.DeriveTelegramDomainSecret(cfg.HMACRoot, config.TelegramHMACDomainSession),
+		idemSecret:        config.DeriveTelegramDomainSecret(cfg.HMACRoot, config.TelegramHMACDomainIdempotency),
+		clock:             opts.Clock,
+		pageSize:          pageSize,
+		previewItems:      previewItems,
+		compatInfo:        compat,
+		retryBaseDelay:    retryBase,
+		retryMaxDelay:     retryMax,
+		longIdleThreshold: longIdleThreshold,
+		logger:            opts.Logger,
+		tokenRedactor:     tokenRedactor,
+		endpointRedactor:  endpointRedactor,
+		sessions:          newSessionManager(),
+		outboundCtx:       outboundCtx,
+		outboundCancel:    outboundCancel,
+		retryCtx:          retryCtx,
+		retryCancel:       retryCancel,
+		errCh:             make(chan error, 1),
+		workerSem:         make(chan struct{}, workerCount),
 	}, nil
 }
 
@@ -322,20 +345,47 @@ func (s *Service) Start(ctx context.Context) error {
 		return fmt.Errorf("telegram preflight: %w", ErrWebhookActive)
 	}
 
-	// 4. Load persisted polling cursor (defaults to offset=0; NEVER negative, NEVER drops backlog).
+	// 4. Load persisted polling cursor (defaults to offset=0; NEVER negative, NEVER drops backlog)
+	// and check proactive long-idle re-anchoring (R05) plus incomplete update recovery (R02).
 	cur, hasCursor, err := s.store.GetTelegramBotCursor(ctx, s.botKeyHash)
 	if err != nil {
 		return fmt.Errorf("telegram preflight: load polling cursor failed: %w", err)
 	}
+	now := s.now()
 	initialOffset := int64(0)
-	if hasCursor && cur.NextOffset > 0 {
-		initialOffset = cur.NextOffset
+	persistedCursorOffset := int64(0)
+	persistedLastUpdateID := int64(0)
+	initialReanchor := false
+	lastActivityAt := now
+	if hasCursor {
+		persistedCursorOffset = cur.NextOffset
+		persistedLastUpdateID = cur.LastUpdateID
+		if !cur.UpdatedAt.IsZero() {
+			lastActivityAt = cur.UpdatedAt
+		}
+		if cur.NextOffset > 0 && !cur.UpdatedAt.IsZero() && now.Sub(cur.UpdatedAt) >= s.longIdleThreshold {
+			initialReanchor = true
+			initialOffset = 0
+		} else if cur.NextOffset > 0 {
+			initialOffset = cur.NextOffset
+		}
+	}
+
+	minIncomplete, hasIncomplete, err := s.store.MinIncompleteTelegramUpdateID(ctx, s.botKeyHash)
+	if err != nil {
+		return fmt.Errorf("telegram preflight: check incomplete update receipts failed: %w", err)
+	}
+	if hasIncomplete && !initialReanchor && (initialOffset == 0 || minIncomplete < initialOffset) {
+		initialOffset = minIncomplete
 	}
 
 	// 5. All read-only preflight checks passed: now mark any pre-restart uncommitted draft sessions
-	// as restart_invalidated (failed preflight performs zero SQLite writes).
+	// as restart_invalidated (failed preflight performs zero SQLite writes) and run bounded cleanup.
 	if _, err := s.store.InvalidateActiveTelegramSessionsOnStartup(ctx, s.botKeyHash, time.Now().UTC()); err != nil {
 		return fmt.Errorf("telegram preflight: invalidate prior sessions failed: %w", err)
+	}
+	if _, pErr := s.store.PruneExpiredTelegramReceipts(ctx, s.botKeyHash, now.Add(-defaultReceiptRetention), defaultStartupPruneMaxRows); pErr != nil {
+		s.logf("startup receipt prune skipped: %s", s.redactErr(pErr))
 	}
 
 	s.lifecycleMu.Lock()
@@ -355,13 +405,13 @@ func (s *Service) Start(ctx context.Context) error {
 	s.ready.Store(true)
 	s.lifecycleMu.Unlock()
 
-	s.logf("startup preflight passed; polling started (offset=%d)", initialOffset)
-	go s.runPoller(pollCtx, initialOffset, hasCursor)
+	s.logf("startup preflight passed; polling started (offset=%d reanchor=%t)", initialOffset, initialReanchor)
+	go s.runPoller(pollCtx, initialOffset, persistedCursorOffset, persistedLastUpdateID, hasCursor, initialReanchor, lastActivityAt)
 	return nil
 }
 
 // BeginShutdown immediately stops accepting new updates, blocks new confirmations,
-// marks Ready() false, seals handler dispatch, and cancels the polling context.
+// marks Ready() false, seals handler dispatch, cancels retry backoffs, and cancels the polling context.
 func (s *Service) BeginShutdown() {
 	s.shuttingDown.Store(true)
 	s.ready.Store(false)
@@ -369,6 +419,10 @@ func (s *Service) BeginShutdown() {
 	s.dispatchMu.Lock()
 	s.dispatchClosed = true
 	s.dispatchMu.Unlock()
+
+	if s.retryCancel != nil {
+		s.retryCancel()
+	}
 
 	s.lifecycleMu.Lock()
 	cancel := s.pollCancel
@@ -527,6 +581,37 @@ func (s *Service) sendTextMessage(
 	}
 	s.stats.messagesSent.Add(1)
 	return msg, nil
+}
+
+func (s *Service) classifySendOutcome(sendErr error, successOutcome string) (string, bool) {
+	if sendErr == nil {
+		return successOutcome, true
+	}
+	if errors.Is(sendErr, ErrServiceClosed) || errors.Is(sendErr, context.Canceled) || s.isShuttingDown() {
+		return "", false
+	}
+	if classifySendErrorDeliveryStatus(sendErr) == store.TelegramDeliveryUnknown {
+		return store.TelegramUpdateOutcomeDeliveryUnknown, true
+	}
+	if isTransientSendError(sendErr) {
+		return "", false
+	}
+	return store.TelegramUpdateOutcomeRejected, true
+}
+
+func isTransientSendError(err error) bool {
+	if errors.Is(err, ErrRateLimited) {
+		return true
+	}
+	var apiErr *APIError
+	if errors.As(err, &apiErr) && apiErr != nil {
+		code := apiErr.ErrorCode
+		if code == 0 {
+			code = apiErr.HTTPStatus
+		}
+		return code == 429 || code >= 500
+	}
+	return false
 }
 
 func (s *Service) logf(format string, args ...any) {

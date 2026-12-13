@@ -8,7 +8,7 @@ import (
 )
 
 // CurrentSchemaVersion is the latest SQLite schema version supported by this binary.
-const CurrentSchemaVersion = 4
+const CurrentSchemaVersion = 5
 
 type migration struct {
 	version int
@@ -241,6 +241,29 @@ var schemaMigrations = []migration{
 			);`,
 			`CREATE INDEX IF NOT EXISTS idx_telegram_session_receipts_owner_updated ON telegram_session_receipts(owner_id, updated_at DESC);`,
 			`CREATE INDEX IF NOT EXISTS idx_telegram_update_receipts_bot_created ON telegram_update_receipts(bot_key_hash, created_at);`,
+		},
+	},
+	{
+		version: 5,
+		stmts: []string{
+			`CREATE TABLE telegram_origin_receipts (
+				bot_key_hash TEXT NOT NULL,
+				origin_key_hash TEXT NOT NULL,
+				owner_id TEXT NOT NULL,
+				scope_hash TEXT NOT NULL,
+				session_id TEXT NOT NULL,
+				state TEXT NOT NULL,
+				logical_key_hash TEXT NOT NULL DEFAULT '',
+				delivery_status TEXT NOT NULL DEFAULT 'pending',
+				expires_at INTEGER NOT NULL,
+				created_at INTEGER NOT NULL,
+				updated_at INTEGER NOT NULL,
+				PRIMARY KEY(bot_key_hash, origin_key_hash)
+			);`,
+			`CREATE INDEX IF NOT EXISTS idx_telegram_origin_receipts_bot_session ON telegram_origin_receipts(bot_key_hash, session_id);`,
+			`CREATE INDEX IF NOT EXISTS idx_telegram_origin_receipts_bot_updated ON telegram_origin_receipts(bot_key_hash, updated_at);`,
+			`CREATE INDEX IF NOT EXISTS idx_telegram_callback_receipts_bot_created ON telegram_callback_receipts(bot_key_hash, created_at);`,
+			`CREATE INDEX IF NOT EXISTS idx_telegram_session_receipts_bot_scope ON telegram_session_receipts(bot_key_hash, scope_hash);`,
 		},
 	},
 }

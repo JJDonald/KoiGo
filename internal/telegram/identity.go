@@ -47,10 +47,10 @@ func (s ChatScope) IsGroup() bool {
 	return (s.ChatType == access.ChatGroup || s.ChatType == access.ChatSupergroup) && s.ChatID < 0
 }
 
-// EffectiveThreadID returns the topic thread ID for group/supergroup topic messages,
-// or 0 for non-topic chats.
+// EffectiveThreadID returns the topic thread ID for private or group/supergroup
+// topic messages, or 0 for non-topic chats.
 func (s ChatScope) EffectiveThreadID() int64 {
-	if s.IsGroup() && s.MessageThreadID > 0 {
+	if (s.IsPrivate() || s.IsGroup()) && s.MessageThreadID > 0 {
 		return s.MessageThreadID
 	}
 	return 0
@@ -96,7 +96,7 @@ func ExtractMessageActor(botID int64, msg *Message) (ExtractedActor, error) {
 		ChatID:          msg.Chat.ID,
 		ChatType:        chatType,
 		MessageThreadID: msg.MessageThreadID,
-		IsTopicMessage:  msg.IsTopicMessage || (msg.MessageThreadID > 0 && (chatType == access.ChatGroup || chatType == access.ChatSupergroup)),
+		IsTopicMessage:  msg.IsTopicMessage || (msg.MessageThreadID > 0 && (chatType == access.ChatPrivate || chatType == access.ChatGroup || chatType == access.ChatSupergroup)),
 		MessageID:       msg.MessageID,
 	}
 
@@ -273,7 +273,7 @@ func ExtractCallbackActor(botID int64, cq *CallbackQuery) (ExtractedActor, error
 		ChatID:          msg.Chat.ID,
 		ChatType:        chatType,
 		MessageThreadID: msg.MessageThreadID,
-		IsTopicMessage:  msg.IsTopicMessage || (msg.MessageThreadID > 0 && (chatType == access.ChatGroup || chatType == access.ChatSupergroup)),
+		IsTopicMessage:  msg.IsTopicMessage || (msg.MessageThreadID > 0 && (chatType == access.ChatPrivate || chatType == access.ChatGroup || chatType == access.ChatSupergroup)),
 		MessageID:       msg.MessageID,
 	}
 

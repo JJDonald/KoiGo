@@ -15,6 +15,10 @@
 //     429 retry_after recovery, 3-page pagination with next/prev/toggle/clear/back, wrong-user &
 //     stale/cross-topic rejections, duplicate callback_query.id dedup, concurrent double-confirm
 //     CAS, two parallel independent sessions, and real restart on the same SQLite DB)
+//   - Round-1 R01-R05 hardening & schema v5 verification (private chat topic 77 routing and
+//     topic 88 callback/text isolation, cross-restart persistent telegram_origin_receipts dedup
+//     with CountTelegramSessionsByScope audit, honest <1s callback acks & 429 panel edit
+//     recovery, and isolated strict-offset 8-day long-idle offset=0 re-anchor)
 //   - Self-checks & zero-leak byte audit across stdout JSON, Bot logs, SQLite DB + WAL, and all
 //     callback_data payloads, asserting 0 tasks and 0 quota rows.
 //
@@ -70,6 +74,9 @@ const (
 
 	demoDupCallbackID string = "SYNTH_M12_DEMO_DUP_CBQ_01"
 	demoNoticeBody    string = "这是仅返回受控纯文本的合成自定义指令（不绑定测速模板、不读取来源、不创建任务）。"
+
+	demoR01Topic88Text string = "SYNTH_M12_R01_TOPIC88_TEXT_UNBOUND"
+	demoR01Topic77Text string = "SYNTH_M12_R01_TOPIC77_TEXT_BOUND"
 )
 
 type syncBuffer struct {
@@ -133,6 +140,7 @@ type m12DemoReport struct {
 	A15Preflight        preflightReport         `json:"a15_preflight"`
 	A16CommandMatrix    a16Report               `json:"a16_command_matrix"`
 	A17SessionAndPoller a17Report               `json:"a17_session_and_poller"`
+	R01R05Hardening     r01r05Report            `json:"r01_r05_hardening"`
 	SQLiteAudit         sqliteAuditReport       `json:"sqlite_audit"`
 	LeakAudit           leakAuditReport         `json:"leak_audit"`
 	CapabilityBoundary  []capabilityBoundaryRow `json:"capability_boundary"`
@@ -225,12 +233,36 @@ type a17Report struct {
 	SessionsConfirmedTotal         int64   `json:"sessions_confirmed_total"`
 }
 
+type r01r05Report struct {
+	SchemaVersion5Verified       bool  `json:"schema_version_5_verified"`
+	R01PrivateTopic77Routed      bool  `json:"r01_private_topic_77_routed"`
+	R01Topic88CallbackRejected   bool  `json:"r01_topic_88_callback_rejected"`
+	R01Topic88CallbackZeroEdits  bool  `json:"r01_topic_88_callback_zero_edits"`
+	R01Topic88TextInputNotBound  bool  `json:"r01_topic_88_text_input_not_bound"`
+	R01Topic77TextInputBound     bool  `json:"r01_topic_77_text_input_bound"`
+	R03CrossRestartZeroNewPanels bool  `json:"r03_cross_restart_zero_new_panels"`
+	R03ScopeTotalSessions        int   `json:"r03_scope_total_sessions"`
+	R03ScopeConfirmedSessions    int   `json:"r03_scope_confirmed_sessions"`
+	R03ScopeDistinctLogicalKeys  int   `json:"r03_scope_distinct_logical_keys"`
+	R04HonestCallbackAcks        bool  `json:"r04_honest_callback_acks"`
+	R04Edit429Recovered          bool  `json:"r04_edit_429_recovered"`
+	R05StrictOffsetMode          bool  `json:"r05_strict_offset_mode"`
+	R05FirstPollOffset           int64 `json:"r05_first_poll_offset"`
+	R05DroppedBeforeDelivery     int   `json:"r05_dropped_before_delivery"`
+	R05Update12Processed         bool  `json:"r05_update_12_processed"`
+	R05ReanchoredCursorLastID    int64 `json:"r05_reanchored_cursor_last_id"`
+	R05ReanchoredCursorNextOff   int64 `json:"r05_reanchored_cursor_next_offset"`
+	R05ForbiddenCalls            int   `json:"r05_forbidden_calls"`
+	R05NegativeOffsetCalls       int   `json:"r05_negative_offset_calls"`
+}
+
 type sqliteAuditReport struct {
 	TasksCount            int   `json:"tasks_count"`
 	QuotaDailyRows        int   `json:"quota_daily_rows"`
 	UpdateReceiptsCount   int   `json:"update_receipts_count"`
 	CallbackReceiptsCount int   `json:"callback_receipts_count"`
 	SessionReceiptsCount  int   `json:"session_receipts_count"`
+	OriginReceiptsCount   int   `json:"origin_receipts_count"`
 	CursorNextOffset      int64 `json:"cursor_next_offset"`
 	CursorLastUpdateID    int64 `json:"cursor_last_update_id"`
 }
@@ -474,7 +506,7 @@ func run() error {
 		return fmt.Errorf("LoadStaticCatalog failed: %w", err)
 	}
 
-	// Open SQLite store (exclusive lock + schema v4 + key check + single RecoverOnStartup).
+	// Open SQLite store (exclusive lock + additive schema v5 + key check + single RecoverOnStartup).
 	st1, err := store.Open(ctx, cfgRun.DBPath)
 	if err != nil {
 		return fmt.Errorf("store.Open failed: %w", err)
@@ -490,7 +522,10 @@ func run() error {
 	}
 	schemaVer, err := st1.SchemaVersion(ctx)
 	if err != nil || schemaVer != store.CurrentSchemaVersion {
-		return fmt.Errorf("unexpected schema version %d (err=%v)", schemaVer, err)
+		return fmt.Errorf("unexpected schema version %d (want %d, err=%v)", schemaVer, store.CurrentSchemaVersion, err)
+	}
+	if schemaVer != 5 {
+		return fmt.Errorf("expected M12 schema version 5, got %d", schemaVer)
 	}
 	rec1, err := st1.RecoverOnStartup(ctx, time.Now().UTC())
 	if err != nil {
@@ -960,8 +995,12 @@ func run() error {
 		if err := recordLatency(time.Since(start)); err != nil {
 			return fakeapi.RecordedEditMessage{}, fmt.Errorf("%s: %w", desc, err)
 		}
-		if ansSnap.AnsweredCallbacks[len(ansSnap.AnsweredCallbacks)-1].Params.CacheTime != 0 {
+		lastAns := ansSnap.AnsweredCallbacks[len(ansSnap.AnsweredCallbacks)-1].Params
+		if lastAns.CacheTime != 0 {
 			return fakeapi.RecordedEditMessage{}, fmt.Errorf("%s: expected cache_time=0", desc)
+		}
+		if lastAns.Text != "正在更新面板…" {
+			return fakeapi.RecordedEditMessage{}, fmt.Errorf("%s: expected honest callback ack %q, got %q", desc, "正在更新面板…", lastAns.Text)
 		}
 		editSnap, wErr := waitAudit(fakeSrv, 5*time.Second, func(a fakeapi.AuditSnapshot) bool {
 			return a.EditMessageTextCalls >= beforeEdit+1
@@ -1139,6 +1178,15 @@ func run() error {
 	if svc1.Stats().SessionsConfirmed != 1 || dblSnap.EditMessageTextCalls != beforeDblEdit+1 {
 		return fmt.Errorf("double-confirm violated single-winner CAS: confirmed=%d edits=%d", svc1.Stats().SessionsConfirmed, dblSnap.EditMessageTextCalls-beforeDblEdit)
 	}
+	honestConfirmAckCount := 0
+	for _, ans := range dblSnap.AnsweredCallbacks[beforeDblAns:] {
+		if ans.Params.Text == "正在确认预览（暂未提交）…" {
+			honestConfirmAckCount++
+		}
+	}
+	if honestConfirmAckCount != 1 {
+		return fmt.Errorf("expected strictly 1 honest confirm ack %q across double-confirm race, got %d", "正在确认预览（暂未提交）…", honestConfirmAckCount)
+	}
 	confirmedEdit := dblSnap.EditedMessages[len(dblSnap.EditedMessages)-1]
 	if !strings.Contains(confirmedEdit.Params.Text, "已确认候选预览 · 暂未提交") || confirmedEdit.Params.ReplyMarkup != nil {
 		return errors.New("confirmed preview panel mismatch")
@@ -1170,6 +1218,125 @@ func run() error {
 	tokSess2, ok := telegram.VerifyCallbackToken(cbSecret, demoBotID, preRestartBtn)
 	if !ok {
 		return errors.New("failed to verify session 2 callback token")
+	}
+
+	// 8. R01 + R04 check: private chat topic 77 /test routing, honest <1s callback ack + 429 panel
+	//    edit recovery, topic 88 cross-topic callback rejection (0 edits), topic 88 text input
+	//    isolation (0 replies), and topic 77 text input binding + honest cancel ack.
+	privTopic77Panel, err := sendAndWaitOne("R01 private topic 77 /test", privateTopicUpdate(nextUpd(), nextMsg(), demoUserUID, demoTopicID, "/test"))
+	if err != nil {
+		return err
+	}
+	if privTopic77Panel.Params.ChatID != demoUserUID || privTopic77Panel.Params.MessageThreadID != demoTopicID || privTopic77Panel.Params.ReplyMarkup == nil {
+		return fmt.Errorf("R01 private topic 77 /test lost topic routing: chat=%d thread=%d", privTopic77Panel.Params.ChatID, privTopic77Panel.Params.MessageThreadID)
+	}
+	privTopicBeABtn, err := findButtonData(privTopic77Panel.Params.ReplyMarkup, "beA")
+	if err != nil {
+		return err
+	}
+	// Inject 429 retry_after=1 on editMessageText -> immediate <1s honest ack ("正在更新面板…"),
+	// followed by automatic background coalesced retry delivering the rev-2 edit.
+	beforeR04Ans := fakeSrv.Audit().AnswerCallbackCalls
+	beforeR04Edit := fakeSrv.Audit().EditMessageTextCalls
+	fakeSrv.EnqueueEditMessageTextFault(fakeapi.FaultRateLimit(1))
+	r04Start := time.Now()
+	fakeSrv.EnqueueUpdates(callbackUpdate(nextUpd(), "cb_r04_topic77_429", demoUserUID, demoUserUID, "private", demoTopicID, privTopic77Panel.MessageID, privTopicBeABtn))
+	r04AnsSnap, err := waitAudit(fakeSrv, 5*time.Second, func(a fakeapi.AuditSnapshot) bool {
+		return a.AnswerCallbackCalls >= beforeR04Ans+1
+	})
+	if err != nil {
+		return fmt.Errorf("R04 429 panel edit immediate ack: %w", err)
+	}
+	if err := recordLatency(time.Since(r04Start)); err != nil {
+		return fmt.Errorf("R04 429 panel edit immediate ack latency: %w", err)
+	}
+	r04AnsParams := r04AnsSnap.AnsweredCallbacks[len(r04AnsSnap.AnsweredCallbacks)-1].Params
+	if r04AnsParams.CacheTime != 0 || r04AnsParams.Text != "正在更新面板…" {
+		return fmt.Errorf("R04 expected honest immediate ack %q (cache_time=0), got %q (cache_time=%d)", "正在更新面板…", r04AnsParams.Text, r04AnsParams.CacheTime)
+	}
+	r04EditSnap, err := waitAudit(fakeSrv, 5*time.Second, func(a fakeapi.AuditSnapshot) bool {
+		return a.EditMessageTextCalls >= beforeR04Edit+2
+	})
+	if err != nil {
+		return fmt.Errorf("R04 429 panel edit retry recovery: %w", err)
+	}
+	privTopic77Rev2Edit := r04EditSnap.EditedMessages[len(r04EditSnap.EditedMessages)-1]
+	if !strings.Contains(privTopic77Rev2Edit.Params.Text, "已选项目（1）：beA") {
+		return fmt.Errorf("R04 retried edit did not reflect toggled beA: %s", privTopic77Rev2Edit.Params.Text)
+	}
+	privTopicBeBBtn, err := findButtonData(privTopic77Rev2Edit.Params.ReplyMarkup, "beB")
+	if err != nil {
+		return err
+	}
+	privTopicCancelBtn, err := findButtonData(privTopic77Rev2Edit.Params.ReplyMarkup, "取消")
+	if err != nil {
+		return err
+	}
+	// Topic 88 callback against topic 77 panel MUST be rejected with 0 edits.
+	editsBeforeTopic88 := fakeSrv.Audit().EditMessageTextCalls
+	if err := clickAndExpectReject("R01 private topic 88 cross-topic callback", "cb_r01_priv_topic88_rej", demoUserUID, demoUserUID, "private", demoOtherTopicID, privTopic77Panel.MessageID, privTopicBeBBtn, "跨话题"); err != nil {
+		return err
+	}
+	if fakeSrv.Audit().EditMessageTextCalls != editsBeforeTopic88 {
+		return errors.New("R01 private topic 88 callback unexpectedly mutated topic 77 panel")
+	}
+	// Topic 88 unquoted text + replied text pointing to topic 77 panel MUST NOT bind (0 replies before sentinel).
+	beforeR01Text := fakeSrv.Audit().SendMessageCalls
+	topic88Unquoted := privateTopicUpdate(nextUpd(), nextMsg(), demoUserUID, demoOtherTopicID, demoR01Topic88Text)
+	topic88Replied := privateTopicUpdate(nextUpd(), nextMsg(), demoUserUID, demoOtherTopicID, demoR01Topic88Text)
+	topic88Replied.Message.ReplyToMessage = &telegram.Message{
+		MessageID:       privTopic77Panel.MessageID,
+		MessageThreadID: demoTopicID,
+		IsTopicMessage:  true,
+		Date:            1734000001,
+		Chat:            telegram.Chat{ID: demoUserUID, Type: "private"},
+	}
+	r01SentinelUpd := nextUpd()
+	r01Sentinel := dmUpdate(r01SentinelUpd, nextMsg(), demoGuestUID, "/version")
+	fakeSrv.EnqueueUpdates(topic88Unquoted, topic88Replied, r01Sentinel)
+	r01TextSnap, err := waitAudit(fakeSrv, 5*time.Second, func(a fakeapi.AuditSnapshot) bool {
+		return a.SendMessageCalls >= beforeR01Text+1 &&
+			len(a.GetUpdatesPayloads) > 0 &&
+			a.GetUpdatesPayloads[len(a.GetUpdatesPayloads)-1].Offset == r01SentinelUpd+1
+	})
+	if err != nil {
+		return fmt.Errorf("R01 topic 88 text isolation sentinel: %w", err)
+	}
+	if r01TextSnap.SendMessageCalls != beforeR01Text+1 {
+		return fmt.Errorf("R01 topic 88 text input bound unexpectedly: replies=%d want 1 sentinel", r01TextSnap.SendMessageCalls-beforeR01Text)
+	}
+	r01SentinelResp := r01TextSnap.SentMessages[len(r01TextSnap.SentMessages)-1]
+	if r01SentinelResp.Params.MessageThreadID != 0 || !strings.Contains(r01SentinelResp.Params.Text, telegram.KoiGoBotAppVersion) {
+		return fmt.Errorf("R01 expected only /version sentinel reply, got thread=%d text=%q", r01SentinelResp.Params.MessageThreadID, r01SentinelResp.Params.Text)
+	}
+	// Topic 77 unquoted text input binds cleanly to topic 77 (isolated from plain DM Session 2) and replies in topic 77.
+	topic77BindMsg, err := sendAndWaitOne("R01 topic 77 text bind", privateTopicUpdate(nextUpd(), nextMsg(), demoUserUID, demoTopicID, demoR01Topic77Text))
+	if err != nil {
+		return err
+	}
+	if topic77BindMsg.Params.ChatID != demoUserUID || topic77BindMsg.Params.MessageThreadID != demoTopicID ||
+		!strings.Contains(topic77BindMsg.Params.Text, "已收到补充输入") || strings.Contains(topic77BindMsg.Params.Text, demoR01Topic77Text) {
+		return fmt.Errorf("R01 topic 77 text bind mismatch: thread=%d", topic77BindMsg.Params.MessageThreadID)
+	}
+	// Cancel topic 77 panel cleanly and verify honest cancel ack ("正在取消会话…").
+	beforeR01CancAns := fakeSrv.Audit().AnswerCallbackCalls
+	beforeR01CancEdit := fakeSrv.Audit().EditMessageTextCalls
+	cancStart := time.Now()
+	fakeSrv.EnqueueUpdates(callbackUpdate(nextUpd(), "cb_r01_topic77_cancel", demoUserUID, demoUserUID, "private", demoTopicID, privTopic77Panel.MessageID, privTopicCancelBtn))
+	cancSnap, err := waitAudit(fakeSrv, 5*time.Second, func(a fakeapi.AuditSnapshot) bool {
+		return a.AnswerCallbackCalls >= beforeR01CancAns+1 && a.EditMessageTextCalls >= beforeR01CancEdit+1
+	})
+	if err != nil {
+		return fmt.Errorf("R01 topic 77 cancel: %w", err)
+	}
+	if err := recordLatency(time.Since(cancStart)); err != nil {
+		return fmt.Errorf("R01 topic 77 cancel latency: %w", err)
+	}
+	if cancAns := cancSnap.AnsweredCallbacks[len(cancSnap.AnsweredCallbacks)-1].Params; cancAns.CacheTime != 0 || cancAns.Text != "正在取消会话…" {
+		return fmt.Errorf("R04 expected honest cancel ack %q, got %q", "正在取消会话…", cancAns.Text)
+	}
+	if !strings.Contains(cancSnap.EditedMessages[len(cancSnap.EditedMessages)-1].Params.Text, "会话已取消") {
+		return errors.New("R01 topic 77 cancel edit mismatch")
 	}
 
 	// Capture boot 1 stats before graceful shutdown & real restart on the SAME SQLite DB!
@@ -1247,6 +1414,44 @@ func run() error {
 		return err
 	}
 
+	// R03 check: after DB close/reopen restart, re-delivering the previously confirmed origin_message_id
+	// (sess1Origin) under a brand-new update_id MUST produce 0 new panels, and CountTelegramSessionsByScope
+	// MUST report total=1, confirmed=1, distinct_logical_keys=1!
+	beforeR03 := fakeSrv.Audit().SendMessageCalls
+	r03RedelivUpd := nextUpd()
+	r03SentinelUpd := nextUpd()
+	fakeSrv.EnqueueUpdates(
+		dmUpdate(r03RedelivUpd, sess1Origin, demoUserUID, "/test"),
+		dmUpdate(r03SentinelUpd, nextMsg(), demoGuestUID, "/version"),
+	)
+	r03Snap, err := waitAudit(fakeSrv, 5*time.Second, func(a fakeapi.AuditSnapshot) bool {
+		return a.SendMessageCalls >= beforeR03+1 &&
+			len(a.GetUpdatesPayloads) > 0 &&
+			a.GetUpdatesPayloads[len(a.GetUpdatesPayloads)-1].Offset == r03SentinelUpd+1
+	})
+	if err != nil {
+		return fmt.Errorf("R03 cross-restart origin redelivery check: %w", err)
+	}
+	if r03Snap.SendMessageCalls != beforeR03+1 {
+		return fmt.Errorf("R03 cross-restart origin dedup failed: expected 0 new panels (1 sentinel reply), got %d sends", r03Snap.SendMessageCalls-beforeR03)
+	}
+	r03LastSent := r03Snap.SentMessages[len(r03Snap.SentMessages)-1]
+	if r03LastSent.Params.ReplyMarkup != nil || !strings.Contains(r03LastSent.Params.Text, telegram.KoiGoBotAppVersion) {
+		return errors.New("R03 cross-restart redelivery created an unexpected panel instead of only sentinel /version")
+	}
+	sessionSecret := cfgRun.Telegram.DeriveDomainSecret(config.TelegramHMACDomainSession)
+	sess1ScopeHash := telegram.ComputeScopeHash(sessionSecret, demoBotID, demoUserUID, demoUserUID, 0, sess1Origin)
+	r03ScopeTotal, r03ScopeConfirmed, r03ScopeDistinctLogical, err := st2.CountTelegramSessionsByScope(ctx, svc2.BotKeyHash(), sess1ScopeHash)
+	if err != nil {
+		return fmt.Errorf("R03 CountTelegramSessionsByScope failed: %w", err)
+	}
+	if r03ScopeTotal != 1 || r03ScopeConfirmed != 1 || r03ScopeDistinctLogical != 1 {
+		return fmt.Errorf("R03 scope audit mismatch: total=%d confirmed=%d distinct_logical_keys=%d (want 1, 1, 1)", r03ScopeTotal, r03ScopeConfirmed, r03ScopeDistinctLogical)
+	}
+	if svc2.Stats().UpdatesDeduped < 1 {
+		return fmt.Errorf("R03 expected >=1 post-restart deduped update, got %d", svc2.Stats().UpdatesDeduped)
+	}
+
 	stats2 := svc2.Stats()
 	shCtx2, shCancel2 := context.WithTimeout(context.Background(), 5*time.Second)
 	err = svc2.Shutdown(shCtx2)
@@ -1254,6 +1459,164 @@ func run() error {
 	svc2Active = false
 	if err != nil {
 		return fmt.Errorf("svc2.Shutdown failed: %w", err)
+	}
+
+	// =========================================================================
+	// (e2) R05 Isolated Strict-Offset Long-Idle Re-Anchor Check (8-day-old cursor)
+	// =========================================================================
+	r05DBPath := filepath.Join(privDir, "m12-demo-r05.db")
+	r05PlanRep, r05PlanCode := migrate.Plan(migrate.PlanOptions{
+		ConfigPath:  absKoipyPath,
+		TargetPath:  r05DBPath,
+		KeyEnv:      "KOIGO_TEST_DATA_KEY",
+		IndexKeyEnv: "KOIGO_TEST_INDEX_KEY",
+	})
+	if r05PlanCode != migrate.ExitOK || r05PlanRep.Status != migrate.StatusOK || r05PlanRep.PlanID == "" {
+		return fmt.Errorf("R05 migrate.Plan failed: code=%d status=%s", r05PlanCode, r05PlanRep.Status)
+	}
+	r05ApplyRep, r05ApplyCode := migrate.Apply(ctx, migrate.ApplyOptions{
+		ConfigPath:   absKoipyPath,
+		TargetPath:   r05DBPath,
+		KeyEnv:       "KOIGO_TEST_DATA_KEY",
+		IndexKeyEnv:  "KOIGO_TEST_INDEX_KEY",
+		ExpectPlanID: r05PlanRep.PlanID,
+	})
+	if r05ApplyCode != migrate.ExitOK || r05ApplyRep.Status != migrate.ApplyStatusApplied {
+		return fmt.Errorf("R05 migrate.Apply failed: code=%d status=%s", r05ApplyCode, r05ApplyRep.Status)
+	}
+	r05Store, err := store.Open(ctx, r05DBPath)
+	if err != nil {
+		return fmt.Errorf("R05 store.Open failed: %w", err)
+	}
+	r05StoreOpen := true
+	defer func() {
+		if r05StoreOpen {
+			_ = r05Store.Close()
+		}
+	}()
+	if err := r05Store.VerifyCryptoKeyRing(ctx, cfgRun.Telegram.Keys); err != nil {
+		return fmt.Errorf("R05 VerifyCryptoKeyRing failed: %w", err)
+	}
+	r05Now := time.Date(2026, 4, 15, 12, 0, 0, 0, time.UTC)
+	r05BotKeyHash := telegram.ComputeBotKeyHash(cfgRun.Telegram.HMACRoot, demoBotID)
+	if err := r05Store.SaveTelegramBotCursor(ctx, store.TelegramBotCursor{
+		BotKeyHash:   r05BotKeyHash,
+		LastUpdateID: 900,
+		NextOffset:   901,
+		UpdatedAt:    r05Now.Add(-8 * 24 * time.Hour),
+	}); err != nil {
+		return fmt.Errorf("R05 SaveTelegramBotCursor failed: %w", err)
+	}
+	r05FakeSrv, err := fakeapi.NewServer(fakeapi.ServerOptions{
+		ExpectedToken:         demoBotToken,
+		Me:                    validMe,
+		BlockWhenEmpty:        true,
+		AutoDetectNotModified: true,
+		StrictOffsetMode:      true,
+	})
+	if err != nil {
+		return fmt.Errorf("R05 start fakeapi server: %w", err)
+	}
+	defer func() { _ = r05FakeSrv.Close() }()
+	r05FakeSrv.PushUpdates(dmUpdate(12, 9012, demoGuestUID, "/version"))
+
+	r05Client, err := telegram.NewHTTPClient(telegram.ClientOptions{
+		Token:   cfgRun.Telegram.Token,
+		BaseURL: r05FakeSrv.URL(),
+	})
+	if err != nil {
+		return fmt.Errorf("R05 telegram.NewHTTPClient: %w", err)
+	}
+	r05Auth, err := access.NewTelegramAuthorizer(r05Store, cfgRun.Telegram.Keys, cfgRun.Telegram.Policy.Access)
+	if err != nil {
+		return err
+	}
+	r05Resolver, err := command.NewResolver(catalog, r05Auth)
+	if err != nil {
+		return err
+	}
+	r05Svc, err := telegram.NewService(telegram.ServiceOptions{
+		Config:            cfgRun.Telegram,
+		Store:             r05Store,
+		Authorizer:        r05Auth,
+		Catalog:           catalog,
+		Resolver:          r05Resolver,
+		Client:            r05Client,
+		Logger:            logBuf,
+		Clock:             func() time.Time { return r05Now },
+		PageSize:          2,
+		RetryBaseDelay:    20 * time.Millisecond,
+		RetryMaxDelay:     200 * time.Millisecond,
+		LongIdleThreshold: telegram.DefaultLongIdleResetThreshold,
+	})
+	if err != nil {
+		return fmt.Errorf("R05 NewService: %w", err)
+	}
+	if err := r05Svc.Start(ctx); err != nil {
+		return fmt.Errorf("R05 svc.Start: %w", err)
+	}
+	r05Active := true
+	defer func() {
+		if r05Active {
+			shCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			_ = r05Svc.Shutdown(shCtx)
+		}
+	}()
+	r05Snap, err := waitAudit(r05FakeSrv, 5*time.Second, func(a fakeapi.AuditSnapshot) bool {
+		return a.SendMessageCalls == 1 &&
+			len(a.GetUpdatesPayloads) >= 2 &&
+			a.GetUpdatesPayloads[len(a.GetUpdatesPayloads)-1].Offset == 13 &&
+			containsInt64(a.ConfirmedUpdateIDs, 12)
+	})
+	if err != nil {
+		return fmt.Errorf("R05 long-idle re-anchor wait failed: %w", err)
+	}
+	if r05Snap.GetUpdatesPayloads[0].Offset != 0 {
+		return fmt.Errorf("R05 first getUpdates must send offset=0 after 8-day idle, got %d", r05Snap.GetUpdatesPayloads[0].Offset)
+	}
+	if len(r05Snap.DroppedBeforeDeliveryIDs) != 0 {
+		return fmt.Errorf("R05 low update_id=12 was dropped before delivery: %v", r05Snap.DroppedBeforeDeliveryIDs)
+	}
+	if !containsInt64(r05Snap.ConfirmedUpdateIDs, 12) {
+		return fmt.Errorf("R05 expected update_id=12 confirmed by offset=13 poll, confirmed=%v", r05Snap.ConfirmedUpdateIDs)
+	}
+	if len(r05Snap.SentMessages) != 1 || !strings.Contains(r05Snap.SentMessages[0].Params.Text, telegram.KoiGoBotAppVersion) {
+		return errors.New("R05 update_id=12 /version was not processed cleanly")
+	}
+	if r05Snap.ForbiddenCalls != 0 || r05Snap.NegativeOffsetCalls != 0 {
+		return fmt.Errorf("R05 audit violation: forbidden=%d negative_offset=%d", r05Snap.ForbiddenCalls, r05Snap.NegativeOffsetCalls)
+	}
+	r05Cur, r05Found, err := r05Store.GetTelegramBotCursor(ctx, r05BotKeyHash)
+	if err != nil || !r05Found || r05Cur.LastUpdateID != 12 || r05Cur.NextOffset != 13 {
+		return fmt.Errorf("R05 persisted cursor not re-anchored to (12, 13): found=%t cur=%+v err=%v", r05Found, r05Cur, err)
+	}
+	shCtxR05, shCancelR05 := context.WithTimeout(context.Background(), 5*time.Second)
+	err = r05Svc.Shutdown(shCtxR05)
+	shCancelR05()
+	r05Active = false
+	if err != nil {
+		return fmt.Errorf("R05 svc.Shutdown failed: %w", err)
+	}
+	r05DBOpenBytes, err := os.ReadFile(r05DBPath)
+	if err != nil {
+		return fmt.Errorf("read open R05 sqlite db: %w", err)
+	}
+	r05WALOpenBytes, _ := os.ReadFile(r05DBPath + "-wal")
+	if err := r05Store.Close(); err != nil {
+		return fmt.Errorf("R05 store.Close failed: %w", err)
+	}
+	r05StoreOpen = false
+	r05DBClosedBytes, err := os.ReadFile(r05DBPath)
+	if err != nil {
+		return fmt.Errorf("read closed R05 sqlite db: %w", err)
+	}
+	r05SQLAudit, err := auditSQLiteTables(ctx, r05DBPath, r05BotKeyHash)
+	if err != nil {
+		return fmt.Errorf("R05 sqlite audit failed: %w", err)
+	}
+	if r05SQLAudit.TasksCount != 0 || r05SQLAudit.QuotaDailyRows != 0 {
+		return fmt.Errorf("R05 M12 violation: tasks=%d quota_daily=%d", r05SQLAudit.TasksCount, r05SQLAudit.QuotaDailyRows)
 	}
 
 	// =========================================================================
@@ -1319,6 +1682,10 @@ func run() error {
 			}
 		}
 	}
+	for _, m := range r05Snap.SentMessages {
+		allOutboundTexts.WriteString(m.Params.Text)
+		allOutboundTexts.WriteByte('\n')
+	}
 
 	// Read raw DB + WAL bytes BEFORE closing st2 (captures active WAL frames) and after closing.
 	dbBytesOpen, err := os.ReadFile(dbPath)
@@ -1348,6 +1715,9 @@ func run() error {
 	if sqlAudit.QuotaDailyRows != 0 {
 		return fmt.Errorf("M12 violation: quota_daily rows=%d, want 0", sqlAudit.QuotaDailyRows)
 	}
+	if sqlAudit.OriginReceiptsCount == 0 {
+		return errors.New("M12 schema v5 violation: telegram_origin_receipts count is 0")
+	}
 
 	secretMarkers := []string{
 		demoBotToken,
@@ -1373,6 +1743,8 @@ func run() error {
 		"probe",
 		"beHidden",
 		demoDupCallbackID,
+		demoR01Topic88Text,
+		demoR01Topic77Text,
 		strconv.FormatInt(demoAdminUID, 10),
 		strconv.FormatInt(demoUserUID, 10),
 		strconv.FormatInt(demoGuestUID, 10),
@@ -1385,12 +1757,23 @@ func run() error {
 	if err := scanZeroLeak("sqlite_db_open", string(dbBytesOpen), secretMarkers); err != nil {
 		return err
 	}
+	if err := scanZeroLeak("sqlite_db_open", string(r05DBOpenBytes), secretMarkers); err != nil {
+		return err
+	}
 	if len(walBytesOpen) > 0 {
 		if err := scanZeroLeak("sqlite_wal_open", string(walBytesOpen), secretMarkers); err != nil {
 			return err
 		}
 	}
+	if len(r05WALOpenBytes) > 0 {
+		if err := scanZeroLeak("sqlite_wal_open", string(r05WALOpenBytes), secretMarkers); err != nil {
+			return err
+		}
+	}
 	if err := scanZeroLeak("sqlite_db_closed", string(dbBytesClosed), secretMarkers); err != nil {
+		return err
+	}
+	if err := scanZeroLeak("sqlite_db_closed", string(r05DBClosedBytes), secretMarkers); err != nil {
 		return err
 	}
 	if err := scanZeroLeak("bot_logger", logText, secretMarkers); err != nil {
@@ -1426,6 +1809,8 @@ func run() error {
 		"probe",
 		"beHidden",
 		demoDupCallbackID,
+		demoR01Topic88Text,
+		demoR01Topic77Text,
 	}
 	if err := scanZeroLeak("outbound_messages", allOutboundTexts.String(), outboundSecretMarkers); err != nil {
 		return err
@@ -1519,6 +1904,28 @@ func run() error {
 			CallbacksDedupedTotal:          stats1.CallbacksDeduped + stats2.CallbacksDeduped,
 			SessionsConfirmedTotal:         stats1.SessionsConfirmed + stats2.SessionsConfirmed,
 		},
+		R01R05Hardening: r01r05Report{
+			SchemaVersion5Verified:       schemaVer == 5,
+			R01PrivateTopic77Routed:      true,
+			R01Topic88CallbackRejected:   true,
+			R01Topic88CallbackZeroEdits:  true,
+			R01Topic88TextInputNotBound:  true,
+			R01Topic77TextInputBound:     true,
+			R03CrossRestartZeroNewPanels: true,
+			R03ScopeTotalSessions:        r03ScopeTotal,
+			R03ScopeConfirmedSessions:    r03ScopeConfirmed,
+			R03ScopeDistinctLogicalKeys:  r03ScopeDistinctLogical,
+			R04HonestCallbackAcks:        true,
+			R04Edit429Recovered:          true,
+			R05StrictOffsetMode:          true,
+			R05FirstPollOffset:           r05Snap.GetUpdatesPayloads[0].Offset,
+			R05DroppedBeforeDelivery:     len(r05Snap.DroppedBeforeDeliveryIDs),
+			R05Update12Processed:         true,
+			R05ReanchoredCursorLastID:    r05Cur.LastUpdateID,
+			R05ReanchoredCursorNextOff:   r05Cur.NextOffset,
+			R05ForbiddenCalls:            r05Snap.ForbiddenCalls,
+			R05NegativeOffsetCalls:       r05Snap.NegativeOffsetCalls,
+		},
 		SQLiteAudit: sqlAudit,
 		LeakAudit: leakAuditReport{
 			Passed:             true,
@@ -1527,9 +1934,9 @@ func run() error {
 			CallbackTokensSeen: cbTokenCount,
 		},
 		CapabilityBoundary: []capabilityBoundaryRow{
-			{Area: "A15 Startup & Isolation", Status: "verified_loopback", Detail: "Default-off Bot, strict serve config, M08-off independent DB check, getMe/getWebhookInfo preflight, 0 forbidden API methods"},
-			{Area: "A16 Trusted Identity & Commands", Status: "verified_loopback", Detail: "Lossless 64-bit UIDs, group/topic privacy boundary, anonymous/channel/bot/forward-spoof defenses, /start /help /id /version /about, M09 preview-only commands & text_only"},
-			{Area: "A17 Safe Poller & Strict Sessions", Status: "verified_loopback", Detail: "Monotonic/reset-safe cursor, 3-layer dedup, <=64B HMAC callback tokens, 3-page pagination, owner/scope/rev/CAS guards, restart invalidation"},
+			{Area: "A15 Startup & Isolation", Status: "verified_loopback", Detail: "Default-off Bot, strict serve config, M08-off independent DB check, additive schema v5, getMe/getWebhookInfo preflight, 0 forbidden API methods"},
+			{Area: "A16 Trusted Identity & Commands", Status: "verified_loopback", Detail: "Lossless 64-bit UIDs, group/private topic isolation, anonymous/channel/bot/forward-spoof defenses, /start /help /id /version /about, M09 preview-only commands & text_only"},
+			{Area: "A17 Safe Poller & Strict Sessions (R01-R05)", Status: "verified_loopback", Detail: "Deferred contiguous-prefix ack, proactive long-idle offset=0 re-anchor, 3-layer + cross-restart origin dedup, honest <1s acks & 429 edit recovery, <=64B HMAC tokens, 3-page pagination, CAS guards, restart invalidation"},
 			{Area: "M13 Controlled Fetch, Admit, Queue & Cancel", Status: "not_in_m12", Detail: "Stops at M09 preview & confirmed_preview; 0 getFile, 0 subscription fetch, 0 tasks, 0 quota"},
 			{Area: "M14 Result PNG Rendering & Media Delivery", Status: "not_in_m12", Detail: "0 sendPhoto/sendDocument; deferred to M14 after M12 & M13 acceptance"},
 			{Area: "Live Telegram Network / Production Cutover", Status: "unverified_requires_authorization", Detail: "Not verified against api.telegram.org; no real tokens, webhooks, menus, or production DB touched"},
@@ -1709,6 +2116,22 @@ func dmUpdate(updateID, messageID, userID int64, text string) telegram.Update {
 	}
 }
 
+func privateTopicUpdate(updateID, messageID, userID, threadID int64, text string) telegram.Update {
+	return telegram.Update{
+		UpdateID: updateID,
+		Message: &telegram.Message{
+			MessageID:       messageID,
+			MessageThreadID: threadID,
+			IsTopicMessage:  threadID > 0,
+			Date:            1734000000 + updateID,
+			From:            &telegram.User{ID: userID, FirstName: "SynthUser"},
+			Chat:            telegram.Chat{ID: userID, Type: "private"},
+			Text:            text,
+			Entities:        commandEntity(text),
+		},
+	}
+}
+
 func groupUpdate(updateID, messageID, groupID, threadID, userID int64, text string) telegram.Update {
 	return telegram.Update{
 		UpdateID: updateID,
@@ -1792,10 +2215,22 @@ func auditSQLiteTables(ctx context.Context, dbPath, botKeyHash string) (sqliteAu
 	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM telegram_session_receipts WHERE bot_key_hash = ?`, botKeyHash).Scan(&out.SessionReceiptsCount); err != nil {
 		return sqliteAuditReport{}, err
 	}
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM telegram_origin_receipts WHERE bot_key_hash = ?`, botKeyHash).Scan(&out.OriginReceiptsCount); err != nil {
+		return sqliteAuditReport{}, err
+	}
 	if err := db.QueryRowContext(ctx, `SELECT next_offset, last_update_id FROM telegram_bot_cursors WHERE bot_key_hash = ?`, botKeyHash).Scan(&out.CursorNextOffset, &out.CursorLastUpdateID); err != nil {
 		return sqliteAuditReport{}, err
 	}
 	return out, nil
+}
+
+func containsInt64(vals []int64, target int64) bool {
+	for _, v := range vals {
+		if v == target {
+			return true
+		}
+	}
+	return false
 }
 
 func scanZeroLeak(surface, content string, markers []string) error {

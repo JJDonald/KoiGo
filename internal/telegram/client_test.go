@@ -1079,3 +1079,376 @@ func TestFakeAPICloseUnderConcurrentRequests(t *testing.T) {
 		t.Fatal("timed out waiting for client goroutines after srv.Close()")
 	}
 }
+
+func assertInt64SliceEqual(t *testing.T, label string, got, want []int64) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("%s = %v (len %d), want %v (len %d)", label, got, len(got), want, len(want))
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("%s[%d] = %d (full %v), want %d (full %v)", label, i, got[i], got, want[i], want)
+		}
+	}
+}
+
+func updateIDs(updates []telegram.Update) []int64 {
+	ids := make([]int64, len(updates))
+	for i, u := range updates {
+		ids[i] = u.UpdateID
+	}
+	return ids
+}
+
+func TestFakeAPIStrictOffsetConfirmationSemantics(t *testing.T) {
+	srv, client := newTestServerAndClient(t, fakeapi.ServerOptions{})
+	ctx := context.Background()
+
+	// Push [12, 13] into protocol-accurate unconfirmed stream.
+	srv.PushUpdates(
+		telegram.Update{
+			UpdateID: 12,
+			Message: &telegram.Message{
+				MessageID: 101,
+				Date:      1734000001,
+				Chat:      telegram.Chat{ID: 7001, Type: "private"},
+				Text:      "/version",
+			},
+		},
+		telegram.Update{
+			UpdateID: 13,
+			Message: &telegram.Message{
+				MessageID: 102,
+				Date:      1734000002,
+				Chat:      telegram.Chat{ID: 7001, Type: "private"},
+				Text:      "/about",
+			},
+		},
+	)
+	assertInt64SliceEqual(t, "initial UnconfirmedUpdateIDs", srv.UnconfirmedUpdateIDs(), []int64{12, 13})
+
+	// Call 1: GetUpdates(offset=0) returns [12, 13], buffer still holds [12, 13],
+	// ConfirmedUpdateIDs empty, DroppedBeforeDeliveryIDs empty.
+	batch1, err := client.GetUpdates(ctx, telegram.GetUpdatesParams{Offset: 0})
+	if err != nil {
+		t.Fatalf("GetUpdates(offset=0) #1: %v", err)
+	}
+	assertInt64SliceEqual(t, "batch1 IDs", updateIDs(batch1), []int64{12, 13})
+	assertInt64SliceEqual(t, "after offset=0 #1 UnconfirmedUpdateIDs", srv.UnconfirmedUpdateIDs(), []int64{12, 13})
+	audit := srv.Audit()
+	assertInt64SliceEqual(t, "after offset=0 #1 ConfirmedUpdateIDs", audit.ConfirmedUpdateIDs, nil)
+	assertInt64SliceEqual(t, "after offset=0 #1 DroppedBeforeDeliveryIDs", audit.DroppedBeforeDeliveryIDs, nil)
+
+	// Call 2: GetUpdates(offset=0) again still returns [12, 13] because neither was confirmed.
+	batch2, err := client.GetUpdates(ctx, telegram.GetUpdatesParams{Offset: 0})
+	if err != nil {
+		t.Fatalf("GetUpdates(offset=0) #2: %v", err)
+	}
+	assertInt64SliceEqual(t, "batch2 IDs", updateIDs(batch2), []int64{12, 13})
+	assertInt64SliceEqual(t, "after offset=0 #2 UnconfirmedUpdateIDs", srv.UnconfirmedUpdateIDs(), []int64{12, 13})
+	audit = srv.Audit()
+	assertInt64SliceEqual(t, "after offset=0 #2 ConfirmedUpdateIDs", audit.ConfirmedUpdateIDs, nil)
+	assertInt64SliceEqual(t, "after offset=0 #2 DroppedBeforeDeliveryIDs", audit.DroppedBeforeDeliveryIDs, nil)
+
+	// Call 3: GetUpdates(offset=13) confirms 12 (NOT dropped before delivery!), returns [13],
+	// UnconfirmedUpdateIDs() == [13].
+	batch3, err := client.GetUpdates(ctx, telegram.GetUpdatesParams{Offset: 13})
+	if err != nil {
+		t.Fatalf("GetUpdates(offset=13): %v", err)
+	}
+	assertInt64SliceEqual(t, "batch3 IDs", updateIDs(batch3), []int64{13})
+	assertInt64SliceEqual(t, "after offset=13 UnconfirmedUpdateIDs", srv.UnconfirmedUpdateIDs(), []int64{13})
+	audit = srv.Audit()
+	assertInt64SliceEqual(t, "after offset=13 ConfirmedUpdateIDs", audit.ConfirmedUpdateIDs, []int64{12})
+	assertInt64SliceEqual(t, "after offset=13 DroppedBeforeDeliveryIDs", audit.DroppedBeforeDeliveryIDs, nil)
+
+	// Call 4: GetUpdates(offset=14) confirms 13, returns [], UnconfirmedUpdateIDs() == [].
+	batch4, err := client.GetUpdates(ctx, telegram.GetUpdatesParams{Offset: 14})
+	if err != nil {
+		t.Fatalf("GetUpdates(offset=14): %v", err)
+	}
+	assertInt64SliceEqual(t, "batch4 IDs", updateIDs(batch4), nil)
+	assertInt64SliceEqual(t, "after offset=14 UnconfirmedUpdateIDs", srv.UnconfirmedUpdateIDs(), nil)
+	audit = srv.Audit()
+	assertInt64SliceEqual(t, "after offset=14 ConfirmedUpdateIDs", audit.ConfirmedUpdateIDs, []int64{12, 13})
+	assertInt64SliceEqual(t, "after offset=14 DroppedBeforeDeliveryIDs", audit.DroppedBeforeDeliveryIDs, nil)
+
+	t.Run("QueuedFaultsFireFirstWithoutConfirmingStrictBuffer", func(t *testing.T) {
+		fsrv, fclient := newTestServerAndClient(t, fakeapi.ServerOptions{})
+		fsrv.PushUpdates(telegram.Update{UpdateID: 20})
+		fsrv.EnqueueGetUpdatesFault(fakeapi.FaultRateLimit(1))
+		fsrv.EnqueueGetUpdatesFault(fakeapi.FaultConflict(""))
+		fsrv.EnqueueGetUpdatesFault(fakeapi.FaultBadGateway())
+
+		if _, err := fclient.GetUpdates(ctx, telegram.GetUpdatesParams{Offset: 999}); !errors.Is(err, telegram.ErrRateLimited) {
+			t.Fatalf("expected ErrRateLimited, got %v", err)
+		}
+		if _, err := fclient.GetUpdates(ctx, telegram.GetUpdatesParams{Offset: 999}); !errors.Is(err, telegram.ErrPollingConflict) {
+			t.Fatalf("expected ErrPollingConflict, got %v", err)
+		}
+		var apiErr *telegram.APIError
+		if _, err := fclient.GetUpdates(ctx, telegram.GetUpdatesParams{Offset: 999}); !errors.As(err, &apiErr) || apiErr.HTTPStatus != 502 {
+			t.Fatalf("expected 502 APIError, got %v", err)
+		}
+
+		// Faulted calls must NOT have confirmed or dropped update 20.
+		assertInt64SliceEqual(t, "UnconfirmedUpdateIDs after faults", fsrv.UnconfirmedUpdateIDs(), []int64{20})
+		fa := fsrv.Audit()
+		assertInt64SliceEqual(t, "ConfirmedUpdateIDs after faults", fa.ConfirmedUpdateIDs, nil)
+		assertInt64SliceEqual(t, "DroppedBeforeDeliveryIDs after faults", fa.DroppedBeforeDeliveryIDs, nil)
+
+		got, err := fclient.GetUpdates(ctx, telegram.GetUpdatesParams{Offset: 0})
+		if err != nil {
+			t.Fatalf("GetUpdates after faults: %v", err)
+		}
+		assertInt64SliceEqual(t, "delivered after faults", updateIDs(got), []int64{20})
+	})
+
+	t.Run("LimitCapAndAllowedUpdatesFiltering", func(t *testing.T) {
+		fsrv, fclient := newTestServerAndClient(t, fakeapi.ServerOptions{})
+		fsrv.PushUpdates(
+			telegram.Update{
+				UpdateID: 10,
+				EditedMessage: &telegram.Message{
+					MessageID: 1,
+					Date:      1734000010,
+					Chat:      telegram.Chat{ID: 7001, Type: "private"},
+					Text:      "edited",
+				},
+			},
+			telegram.Update{
+				UpdateID: 11,
+				Message: &telegram.Message{
+					MessageID: 2,
+					Date:      1734000011,
+					Chat:      telegram.Chat{ID: 7001, Type: "private"},
+					Text:      "/id",
+				},
+			},
+			telegram.Update{
+				UpdateID: 12,
+				CallbackQuery: &telegram.CallbackQuery{
+					ID:   "cb_12",
+					From: &telegram.User{ID: 7001, FirstName: "Alice"},
+					Data: "tok",
+				},
+			},
+			telegram.Update{
+				UpdateID: 13,
+				Message: &telegram.Message{
+					MessageID: 3,
+					Date:      1734000013,
+					Chat:      telegram.Chat{ID: 7001, Type: "private"},
+					Text:      "/help",
+				},
+			},
+		)
+
+		// Limit=1 delivers only 11 (skipping disallowed edited_message 10); 12 and 13 stay undelivered.
+		b1, err := fclient.GetUpdates(ctx, telegram.GetUpdatesParams{
+			Offset:         0,
+			Limit:          1,
+			AllowedUpdates: []string{"message", "callback_query"},
+		})
+		if err != nil {
+			t.Fatalf("GetUpdates(limit=1): %v", err)
+		}
+		assertInt64SliceEqual(t, "limit=1 delivered", updateIDs(b1), []int64{11})
+
+		// Advancing directly to offset=13 confirms 10, 11, 12; only eligible undelivered 12 is dropped!
+		b2, err := fclient.GetUpdates(ctx, telegram.GetUpdatesParams{
+			Offset:         13,
+			AllowedUpdates: []string{"message", "callback_query"},
+		})
+		if err != nil {
+			t.Fatalf("GetUpdates(offset=13): %v", err)
+		}
+		assertInt64SliceEqual(t, "offset=13 delivered", updateIDs(b2), []int64{13})
+		fa := fsrv.Audit()
+		assertInt64SliceEqual(t, "ConfirmedUpdateIDs", fa.ConfirmedUpdateIDs, []int64{10, 11, 12})
+		assertInt64SliceEqual(t, "DroppedBeforeDeliveryIDs", fa.DroppedBeforeDeliveryIDs, []int64{12})
+		assertInt64SliceEqual(t, "UnconfirmedUpdateIDs", fsrv.UnconfirmedUpdateIDs(), []int64{13})
+
+		// Verify Telegram's 100-update cap and ClearUnconfirmedUpdates helper.
+		fsrv.ClearUnconfirmedUpdates()
+		assertInt64SliceEqual(t, "UnconfirmedUpdateIDs after clear", fsrv.UnconfirmedUpdateIDs(), nil)
+		many := make([]telegram.Update, 105)
+		for i := range many {
+			many[i] = telegram.Update{UpdateID: int64(100 + i)}
+		}
+		fsrv.PushUpdates(many...)
+		capped, err := fclient.GetUpdates(ctx, telegram.GetUpdatesParams{Offset: 0, Limit: 150})
+		if err != nil {
+			t.Fatalf("GetUpdates(limit=150): %v", err)
+		}
+		if len(capped) != 100 || capped[0].UpdateID != 100 || capped[99].UpdateID != 199 {
+			t.Fatalf("expected 100 updates [100..199], got len=%d first=%v last=%v", len(capped), capped[0].UpdateID, capped[len(capped)-1].UpdateID)
+		}
+		rest, err := fclient.GetUpdates(ctx, telegram.GetUpdatesParams{Offset: 200})
+		if err != nil {
+			t.Fatalf("GetUpdates(offset=200): %v", err)
+		}
+		assertInt64SliceEqual(t, "remaining 5 IDs", updateIDs(rest), []int64{200, 201, 202, 203, 204})
+	})
+
+	t.Run("BlockWhenEmptyWakesOnPushUpdatesAndHonorsPollTimeout", func(t *testing.T) {
+		bsrv, bclient := newTestServerAndClient(t, fakeapi.ServerOptions{
+			BlockWhenEmpty: true,
+		})
+		bsrv.SetStrictOffsetMode(true)
+
+		gotCh := make(chan []telegram.Update, 1)
+		errCh := make(chan error, 1)
+		go func() {
+			pctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			ups, err := bclient.GetUpdates(pctx, telegram.GetUpdatesParams{Offset: 0, Timeout: 10})
+			if err != nil {
+				errCh <- err
+				return
+			}
+			gotCh <- ups
+		}()
+
+		waitCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		if _, err := bsrv.WaitForAudit(waitCtx, func(a fakeapi.AuditSnapshot) bool {
+			return a.GetUpdatesCalls >= 1
+		}); err != nil {
+			t.Fatalf("WaitForAudit(GetUpdatesCalls>=1): %v", err)
+		}
+
+		bsrv.PushUpdates(telegram.Update{UpdateID: 55})
+
+		select {
+		case err := <-errCh:
+			t.Fatalf("blocking GetUpdates failed: %v", err)
+		case ups := <-gotCh:
+			assertInt64SliceEqual(t, "woken update IDs", updateIDs(ups), []int64{55})
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for PushUpdates wakeup")
+		}
+		assertInt64SliceEqual(t, "UnconfirmedUpdateIDs after wakeup", bsrv.UnconfirmedUpdateIDs(), []int64{55})
+
+		// Confirm 55 and verify empty poll returns [] when pollTimeoutSec expires.
+		empty, err := bclient.GetUpdates(ctx, telegram.GetUpdatesParams{Offset: 56, Timeout: 1})
+		if err != nil {
+			t.Fatalf("GetUpdates(offset=56, timeout=1): %v", err)
+		}
+		assertInt64SliceEqual(t, "timed out empty poll", updateIDs(empty), nil)
+		assertInt64SliceEqual(t, "UnconfirmedUpdateIDs after confirm", bsrv.UnconfirmedUpdateIDs(), nil)
+		ba := bsrv.Audit()
+		assertInt64SliceEqual(t, "ConfirmedUpdateIDs after confirm", ba.ConfirmedUpdateIDs, []int64{55})
+		assertInt64SliceEqual(t, "DroppedBeforeDeliveryIDs after confirm", ba.DroppedBeforeDeliveryIDs, nil)
+	})
+}
+
+func TestFakeAPIStrictOffsetDropsUnseenLowIDOnStaleHighOffset(t *testing.T) {
+	srv, client := newTestServerAndClient(t, fakeapi.ServerOptions{})
+	ctx := context.Background()
+
+	// Push [12] simulating Telegram post-idle re-randomized low update_id.
+	srv.PushUpdates(telegram.Update{UpdateID: 12})
+
+	// Sending a stale high offset=901 permanently confirms and drops unseen 12 before delivery!
+	got, err := client.GetUpdates(ctx, telegram.GetUpdatesParams{Offset: 901})
+	if err != nil {
+		t.Fatalf("GetUpdates(offset=901): %v", err)
+	}
+	assertInt64SliceEqual(t, "returned updates on stale offset", updateIDs(got), nil)
+	assertInt64SliceEqual(t, "UnconfirmedUpdateIDs after stale offset", srv.UnconfirmedUpdateIDs(), nil)
+
+	audit := srv.Audit()
+	assertInt64SliceEqual(t, "ConfirmedUpdateIDs", audit.ConfirmedUpdateIDs, []int64{12})
+	assertInt64SliceEqual(t, "DroppedBeforeDeliveryIDs", audit.DroppedBeforeDeliveryIDs, []int64{12})
+
+	// Also verify a typed Message update with low ID is dropped before delivery under stale offset.
+	srv.PushUpdates(telegram.Update{
+		UpdateID: 15,
+		Message: &telegram.Message{
+			MessageID: 201,
+			Date:      1734000015,
+			Chat:      telegram.Chat{ID: 7001, Type: "private"},
+			Text:      "/version",
+		},
+	})
+	got, err = client.GetUpdates(ctx, telegram.GetUpdatesParams{Offset: 901})
+	if err != nil {
+		t.Fatalf("GetUpdates(offset=901) #2: %v", err)
+	}
+	assertInt64SliceEqual(t, "returned updates #2", updateIDs(got), nil)
+	audit = srv.Audit()
+	assertInt64SliceEqual(t, "ConfirmedUpdateIDs #2", audit.ConfirmedUpdateIDs, []int64{12, 15})
+	assertInt64SliceEqual(t, "DroppedBeforeDeliveryIDs #2", audit.DroppedBeforeDeliveryIDs, []int64{12, 15})
+}
+
+func TestFakeAPIStrictOffsetPrivateTopicEcho(t *testing.T) {
+	srv, client := newTestServerAndClient(t, fakeapi.ServerOptions{})
+	ctx := context.Background()
+
+	const (
+		privateChatID int64 = 9007199254740993 // > 0 private chat
+		threadID      int64 = 77
+	)
+
+	sent, err := client.SendMessage(ctx, telegram.SendMessageParams{
+		ChatID:          privateChatID,
+		MessageThreadID: threadID,
+		Text:            "private topic panel",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage(private topic): %v", err)
+	}
+	if sent.Chat.ID != privateChatID {
+		t.Fatalf("sent.Chat.ID = %d, want %d", sent.Chat.ID, privateChatID)
+	}
+	if sent.MessageThreadID != threadID {
+		t.Fatalf("sent.MessageThreadID = %d, want %d", sent.MessageThreadID, threadID)
+	}
+	if !sent.IsTopicMessage {
+		t.Fatalf("sent.IsTopicMessage = false, want true")
+	}
+
+	edited, err := client.EditMessageText(ctx, telegram.EditMessageTextParams{
+		ChatID:    privateChatID,
+		MessageID: sent.MessageID,
+		Text:      "private topic panel v2",
+	})
+	if err != nil {
+		t.Fatalf("EditMessageText(private topic): %v", err)
+	}
+	if edited.MessageThreadID != threadID || !edited.IsTopicMessage {
+		t.Fatalf("edited topic echo mismatch: thread=%d is_topic=%v, want thread=%d is_topic=true",
+			edited.MessageThreadID, edited.IsTopicMessage, threadID)
+	}
+
+	// Control: normal private DM without thread ID echoes MessageThreadID=0 and IsTopicMessage=false.
+	plain, err := client.SendMessage(ctx, telegram.SendMessageParams{
+		ChatID: privateChatID,
+		Text:   "plain dm message",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage(plain dm): %v", err)
+	}
+	if plain.MessageThreadID != 0 || plain.IsTopicMessage {
+		t.Fatalf("plain dm unexpected topic fields: thread=%d is_topic=%v", plain.MessageThreadID, plain.IsTopicMessage)
+	}
+
+	audit := srv.Audit()
+	if len(audit.SendMessagePayloads) != 2 {
+		t.Fatalf("len(SendMessagePayloads) = %d, want 2", len(audit.SendMessagePayloads))
+	}
+	if audit.SendMessagePayloads[0].ChatID != privateChatID || audit.SendMessagePayloads[0].MessageThreadID != threadID {
+		t.Fatalf("SendMessagePayloads[0] = %+v, want ChatID=%d MessageThreadID=%d",
+			audit.SendMessagePayloads[0], privateChatID, threadID)
+	}
+	if audit.SendMessagePayloads[1].MessageThreadID != 0 {
+		t.Fatalf("SendMessagePayloads[1].MessageThreadID = %d, want 0", audit.SendMessagePayloads[1].MessageThreadID)
+	}
+	if len(audit.SentMessages) != 2 || audit.SentMessages[0].Params.MessageThreadID != threadID {
+		t.Fatalf("SentMessages[0] topic mismatch: %+v", audit.SentMessages)
+	}
+	if len(audit.EditMessageTextPayloads) != 1 || audit.EditMessageTextPayloads[0].ChatID != privateChatID || audit.EditMessageTextPayloads[0].MessageID != sent.MessageID {
+		t.Fatalf("EditMessageTextPayloads mismatch: %+v", audit.EditMessageTextPayloads)
+	}
+}

@@ -31,22 +31,56 @@ func classifyUpdateKind(u Update) string {
 	}
 }
 
+type batchSlot struct {
+	updateID      int64
+	done          bool
+	safeToAdvance bool
+	skipCursor    bool
+	deduped       bool
+}
+
+type batchSlotResult struct {
+	idx           int
+	safeToAdvance bool
+}
+
 // runPoller runs strictly ONE getUpdates long-polling loop per Bot instance.
-// It never issues negative offsets, never discards backlog on startup, deduplicates
-// by (bot_key_hash, update_id), handles post-idle update_id re-randomization without
-// regressing on duplicates, advances the cursor strictly through the durably receipted
-// contiguous prefix, and dispatches handlers asynchronously on a bounded worker pool.
-func (s *Service) runPoller(pollCtx context.Context, initialOffset int64, initialHasCursor bool) {
+// It never issues negative offsets, never discards backlog on startup, proactively
+// switches to offset=0 after long idle periods before getUpdates (R05), deduplicates
+// strictly on terminal update outcomes, dispatches handlers concurrently on a bounded
+// worker pool, and advances the persisted cursor strictly along the durably settled
+// contiguous prefix AFTER handler completion (R02).
+func (s *Service) runPoller(
+	pollCtx context.Context,
+	initialOffset int64,
+	persistedCursorOffset int64,
+	persistedLastUpdateID int64,
+	initialHasCursor bool,
+	initialReanchor bool,
+	initialLastActivity time.Time,
+) {
 	defer func() {
 		s.ready.Store(false)
 		close(s.pollDone)
 	}()
 
-	offset := initialOffset
-	if offset < 0 {
-		offset = 0
+	cursorOffset := initialOffset
+	if initialReanchor && persistedCursorOffset > 0 {
+		cursorOffset = persistedCursorOffset
+	}
+	if cursorOffset < 0 {
+		cursorOffset = 0
+	}
+	lastUpdateID := persistedLastUpdateID
+	if lastUpdateID < 0 {
+		lastUpdateID = 0
 	}
 	hasCursor := initialHasCursor
+	reanchoring := initialReanchor
+	lastActivityAt := initialLastActivity
+	if lastActivityAt.IsZero() {
+		lastActivityAt = s.now()
+	}
 	backoff := time.Duration(0)
 
 	pollTimeoutSec := int(s.cfg.PollTimeout / time.Second)
@@ -59,9 +93,21 @@ func (s *Service) runPoller(pollCtx context.Context, initialOffset int64, initia
 			return
 		}
 
+		// R05: Proactive long-idle check BEFORE issuing getUpdates so Telegram never
+		// silently confirms/drops re-randomized low update_ids with a stale high offset.
+		if !reanchoring && hasCursor && cursorOffset > 0 && s.now().Sub(lastActivityAt) >= s.longIdleThreshold {
+			reanchoring = true
+			s.logf("polling long-idle threshold reached; switching next getUpdates to offset=0 for re-anchor")
+		}
+
+		reqOffset := cursorOffset
+		if reanchoring {
+			reqOffset = 0
+		}
+
 		reqStart := time.Now()
 		updates, err := s.client.GetUpdates(pollCtx, GetUpdatesParams{
-			Offset:         offset,
+			Offset:         reqOffset,
 			Timeout:        pollTimeoutSec,
 			AllowedUpdates: []string{"message", "callback_query"},
 		})
@@ -94,8 +140,8 @@ func (s *Service) runPoller(pollCtx context.Context, initialOffset int64, initia
 			continue
 		}
 
-		backoff = 0
 		if len(updates) == 0 {
+			backoff = 0
 			// Guard against tight CPU spinning if a non-blocking endpoint returns empty immediately.
 			if time.Since(reqStart) < 5*time.Millisecond {
 				if !sleepContext(pollCtx, 10*time.Millisecond) {
@@ -105,37 +151,62 @@ func (s *Service) runPoller(pollCtx context.Context, initialOffset int64, initia
 			continue
 		}
 
-		// Evaluate post-idle update_id re-randomization at the BATCH level against preBatchOffset.
-		// A batch qualifies as a post-idle reset ONLY when we already have a positive cursor,
-		// every valid (>= 0) update in the batch is strictly below preBatchOffset, AND none of
-		// them already exists in telegram_update_receipts. This guarantees mixed or out-of-order
-		// batches can never regress next_offset.
-		preBatchOffset := offset
-		seenFlags := make([]bool, len(updates))
+		// Step 1: Inspect existing update receipts and evaluate batch-level post-idle reset eligibility.
+		// A batch qualifies for cursor reset ONLY when we have a positive cursor, every valid (>= 0)
+		// update is strictly below preBatchOffset, AND none of them already has a receipt row.
+		// Already-terminal updates are deduplicated immediately; non-terminal receipts (e.g. legacy
+		// "accepted" or interrupted "in_flight") are NOT skipped and execute safely to terminal outcome.
+		preBatchOffset := cursorOffset
+		slots := make([]batchSlot, len(updates))
+		needDispatch := make([]bool, len(updates))
+		kinds := make([]string, len(updates))
+		inBatchSeen := make(map[int64]bool, len(updates))
+
 		batchIsPostIdleReset := hasCursor && preBatchOffset > 0
 		validCount := 0
 		batchHalted := false
+
 		for i, upd := range updates {
 			if pollCtx.Err() != nil || s.isShuttingDown() {
 				return
 			}
+			slots[i].updateID = upd.UpdateID
 			if upd.UpdateID < 0 {
+				slots[i].done = true
+				slots[i].safeToAdvance = true
+				slots[i].skipCursor = true
 				continue
 			}
 			validCount++
-			seen, seenErr := s.store.HasTelegramUpdateReceipt(pollCtx, s.botKeyHash, upd.UpdateID)
-			if seenErr != nil {
+			if inBatchSeen[upd.UpdateID] {
+				slots[i].done = true
+				slots[i].safeToAdvance = true
+				slots[i].deduped = true
+				batchIsPostIdleReset = false
+				continue
+			}
+			inBatchSeen[upd.UpdateID] = true
+
+			rec, found, gErr := s.store.GetTelegramUpdateReceipt(pollCtx, s.botKeyHash, upd.UpdateID)
+			if gErr != nil {
 				if pollCtx.Err() != nil || s.isShuttingDown() {
 					return
 				}
-				s.logf("check update receipt failed; halting cursor advance: %s", s.redactErr(seenErr))
+				s.logf("check update receipt failed; halting cursor advance: %s", s.redactErr(gErr))
 				batchHalted = true
 				break
 			}
-			seenFlags[i] = seen
-			if seen || upd.UpdateID >= preBatchOffset {
+			if found || upd.UpdateID >= preBatchOffset {
 				batchIsPostIdleReset = false
 			}
+			if found && store.IsTerminalTelegramUpdateOutcome(rec.Outcome) {
+				slots[i].done = true
+				slots[i].safeToAdvance = true
+				slots[i].deduped = true
+				continue
+			}
+			needDispatch[i] = true
+			kinds[i] = classifyUpdateKind(upd)
 		}
 		if batchHalted {
 			backoff = nextBackoff(backoff, s.retryBaseDelay, s.retryMaxDelay)
@@ -148,7 +219,65 @@ func (s *Service) runPoller(pollCtx context.Context, initialOffset int64, initia
 			batchIsPostIdleReset = false
 		}
 
+		// Step 2: Dispatch non-terminal updates concurrently onto the bounded worker pool and commit
+		// the persisted bot cursor strictly along the durably settled contiguous prefix (R02).
+		batchDoneCh := make(chan batchSlotResult, len(updates))
+		prefixIdx := 0
+		pending := 0
 		resetConsumed := false
+		prefixSettledAny := false
+		cursorPersisted := false
+
+		advancePrefix := func() bool {
+			for prefixIdx < len(slots) && slots[prefixIdx].done {
+				slot := slots[prefixIdx]
+				if !slot.safeToAdvance {
+					batchHalted = true
+					return true
+				}
+				if slot.skipCursor {
+					prefixIdx++
+					continue
+				}
+				allowReset := batchIsPostIdleReset && !resetConsumed && !slot.deduped
+				if allowReset || !hasCursor || slot.updateID+1 > cursorOffset {
+					if cErr := s.store.AdvanceTelegramBotCursor(
+						pollCtx,
+						s.botKeyHash,
+						slot.updateID,
+						slot.updateID+1,
+						allowReset,
+						s.now(),
+					); cErr != nil {
+						if pollCtx.Err() != nil || s.isShuttingDown() {
+							return false
+						}
+						s.logf("advance polling cursor failed; halting cursor advance: %s", s.redactErr(cErr))
+						slots[prefixIdx].safeToAdvance = false
+						batchHalted = true
+						return true
+					}
+					if allowReset {
+						resetConsumed = true
+						cursorOffset = slot.updateID + 1
+						lastUpdateID = slot.updateID
+					} else {
+						if slot.updateID+1 > cursorOffset {
+							cursorOffset = slot.updateID + 1
+						}
+						if slot.updateID > lastUpdateID {
+							lastUpdateID = slot.updateID
+						}
+					}
+					hasCursor = true
+					cursorPersisted = true
+				}
+				prefixSettledAny = true
+				prefixIdx++
+			}
+			return true
+		}
+
 		for i, upd := range updates {
 			if pollCtx.Err() != nil || s.isShuttingDown() {
 				return
@@ -157,99 +286,79 @@ func (s *Service) runPoller(pollCtx context.Context, initialOffset int64, initia
 			s.stats.updatesReceived.Add(1)
 			if upd.UpdateID < 0 {
 				s.stats.updatesIgnored.Add(1)
-				continue
-			}
-
-			kind := classifyUpdateKind(upd)
-
-			if seenFlags[i] {
-				s.stats.updatesDeduped.Add(1)
-				if upd.UpdateID+1 > offset {
-					offset = upd.UpdateID + 1
+				if !advancePrefix() {
+					return
 				}
-				hasCursor = true
 				continue
 			}
 
-			// Allow cursor reset strictly on the first unseen update of a verified post-idle reset batch;
-			// all subsequent items advance strictly monotonically.
-			allowReset := batchIsPostIdleReset && !resetConsumed
+			if slots[i].deduped {
+				s.stats.updatesDeduped.Add(1)
+				if !advancePrefix() {
+					return
+				}
+				continue
+			}
 
+			if !needDispatch[i] {
+				if !advancePrefix() {
+					return
+				}
+				continue
+			}
+
+			kind := kinds[i]
 			if kind != "message" && kind != "callback_query" {
-				inserted, rErr := s.store.RecordTelegramUpdateAndAdvanceCursor(
+				alreadyTerminal, rErr := s.store.UpsertTelegramUpdateReceiptOutcome(
 					pollCtx,
 					store.TelegramUpdateReceipt{
 						BotKeyHash: s.botKeyHash,
 						UpdateID:   upd.UpdateID,
 						UpdateKind: kind,
-						Outcome:    "ignored",
+						Outcome:    store.TelegramUpdateOutcomeIgnored,
+						CreatedAt:  s.now(),
 					},
-					upd.UpdateID+1,
-					allowReset,
 				)
 				if rErr != nil {
 					if pollCtx.Err() != nil || s.isShuttingDown() {
 						return
 					}
 					s.logf("record ignored update receipt failed; halting cursor advance: %s", s.redactErr(rErr))
+					slots[i].done = true
+					slots[i].safeToAdvance = false
 					batchHalted = true
 					break
 				}
-				if allowReset && inserted {
-					resetConsumed = true
-					offset = upd.UpdateID + 1
-				} else if upd.UpdateID+1 > offset {
-					offset = upd.UpdateID + 1
-				}
-				hasCursor = true
-				if inserted {
-					s.stats.updatesIgnored.Add(1)
-				} else {
+				if alreadyTerminal {
 					s.stats.updatesDeduped.Add(1)
+				} else {
+					s.stats.updatesIgnored.Add(1)
 				}
-				continue
-			}
-
-			// Acquire a bounded worker slot BEFORE durably recording the receipt and advancing offset.
-			select {
-			case s.workerSem <- struct{}{}:
-			case <-pollCtx.Done():
-				return
-			}
-
-			inserted, rErr := s.store.RecordTelegramUpdateAndAdvanceCursor(
-				pollCtx,
-				store.TelegramUpdateReceipt{
-					BotKeyHash: s.botKeyHash,
-					UpdateID:   upd.UpdateID,
-					UpdateKind: kind,
-					Outcome:    "accepted",
-				},
-				upd.UpdateID+1,
-				allowReset,
-			)
-			if rErr != nil {
-				<-s.workerSem
-				if pollCtx.Err() != nil || s.isShuttingDown() {
+				slots[i].done = true
+				slots[i].safeToAdvance = true
+				if !advancePrefix() {
 					return
 				}
-				s.logf("record update receipt failed; halting cursor advance: %s", s.redactErr(rErr))
-				batchHalted = true
-				break
-			}
-
-			if allowReset && inserted {
-				resetConsumed = true
-				offset = upd.UpdateID + 1
-			} else if upd.UpdateID+1 > offset {
-				offset = upd.UpdateID + 1
-			}
-			hasCursor = true
-
-			if !inserted {
-				<-s.workerSem
-				s.stats.updatesDeduped.Add(1)
 				continue
+			}
+
+			// Acquire a bounded worker slot while draining any already-completed batch slots
+			// so the contiguous prefix advances promptly even on large batches.
+			acquired := false
+			for !acquired {
+				select {
+				case res := <-batchDoneCh:
+					slots[res.idx].done = true
+					slots[res.idx].safeToAdvance = res.safeToAdvance
+					pending--
+					if !advancePrefix() {
+						return
+					}
+				case s.workerSem <- struct{}{}:
+					acquired = true
+				case <-pollCtx.Done():
+					return
+				}
 			}
 
 			// Synchronize handlerWG.Add(1) against Shutdown's dispatchClosed barrier so
@@ -264,11 +373,82 @@ func (s *Service) runPoller(pollCtx context.Context, initialOffset int64, initia
 			s.dispatchMu.Unlock()
 
 			s.stats.updatesProcessed.Add(1)
-			go func(u Update) {
+			pending++
+
+			go func(slotIdx int, u Update, updKind string) {
 				defer s.handlerWG.Done()
 				defer func() { <-s.workerSem }()
-				s.dispatchUpdate(u)
-			}(upd)
+
+				outcome, safe := s.dispatchUpdate(u)
+				if safe {
+					if !store.IsTerminalTelegramUpdateOutcome(outcome) {
+						outcome = store.TelegramUpdateOutcomeCompleted
+					}
+					if _, rErr := s.store.UpsertTelegramUpdateReceiptOutcome(
+						s.outboundCtx,
+						store.TelegramUpdateReceipt{
+							BotKeyHash: s.botKeyHash,
+							UpdateID:   u.UpdateID,
+							UpdateKind: updKind,
+							Outcome:    outcome,
+							CreatedAt:  s.now(),
+						},
+					); rErr != nil {
+						if !s.isShuttingDown() && !errors.Is(rErr, context.Canceled) {
+							s.logf("record terminal update receipt failed; halting cursor advance: %s", s.redactErr(rErr))
+						}
+						safe = false
+					}
+				}
+				batchDoneCh <- batchSlotResult{idx: slotIdx, safeToAdvance: safe}
+			}(i, upd, kind)
+		}
+
+		// Wait for all dispatched workers in this batch to finish and advance the contiguous prefix
+		// as slots settle, exiting immediately on pollCtx cancellation (leaving unfinished head
+		// slots unconfirmed in telegram_bot_cursors).
+		for pending > 0 {
+			select {
+			case res := <-batchDoneCh:
+				slots[res.idx].done = true
+				slots[res.idx].safeToAdvance = res.safeToAdvance
+				pending--
+				if !advancePrefix() {
+					return
+				}
+			case <-pollCtx.Done():
+				return
+			}
+		}
+		if !advancePrefix() {
+			return
+		}
+
+		// If a re-anchor poll settled only already-terminal updates at/below the persisted cursor,
+		// refresh telegram_bot_cursors.updated_at durably so a subsequent restart does not re-enter
+		// long-idle offset=0 re-anchoring.
+		if reanchoring && prefixSettledAny && !cursorPersisted && hasCursor && cursorOffset > 0 {
+			if cErr := s.store.AdvanceTelegramBotCursor(
+				pollCtx,
+				s.botKeyHash,
+				lastUpdateID,
+				cursorOffset,
+				true,
+				s.now(),
+			); cErr != nil {
+				if pollCtx.Err() != nil || s.isShuttingDown() {
+					return
+				}
+				s.logf("refresh re-anchored polling cursor failed; halting cursor advance: %s", s.redactErr(cErr))
+				batchHalted = true
+			} else {
+				cursorPersisted = true
+			}
+		}
+
+		if prefixSettledAny && (!reanchoring || cursorPersisted) {
+			reanchoring = false
+			lastActivityAt = s.now()
 		}
 
 		if batchHalted {
@@ -276,19 +456,26 @@ func (s *Service) runPoller(pollCtx context.Context, initialOffset int64, initia
 			if !sleepContext(pollCtx, backoff) {
 				return
 			}
+		} else {
+			backoff = 0
 		}
 	}
 }
 
-func (s *Service) dispatchUpdate(u Update) {
+func (s *Service) dispatchUpdate(u Update) (string, bool) {
+	if s.testBeforeDispatch != nil {
+		s.testBeforeDispatch(u)
+	}
 	switch {
 	case u.CallbackQuery != nil:
-		s.handleCallbackQuery(s.outboundCtx, u.CallbackQuery)
+		return s.handleCallbackQuery(s.outboundCtx, u.CallbackQuery)
 	case u.Message != nil:
 		if s.isShuttingDown() {
-			return
+			return "", false
 		}
-		s.handleMessage(s.outboundCtx, u.Message)
+		return s.handleMessage(s.outboundCtx, u.Message)
+	default:
+		return store.TelegramUpdateOutcomeIgnored, true
 	}
 }
 
