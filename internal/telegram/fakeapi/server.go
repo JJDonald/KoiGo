@@ -35,6 +35,7 @@ type Fault struct {
 	Description  string
 	Parameters   *telegram.ResponseParameters
 	RawBody      string
+	ContentType  string
 	DropResponse bool
 }
 
@@ -97,6 +98,17 @@ func FaultOKFalse200(code int, desc string) Fault {
 		OK:          false,
 		ErrorCode:   code,
 		Description: desc,
+	}
+}
+
+// FaultOKTrueNullResult returns an HTTP 200 response carrying {"ok":true,"result":null}
+// to verify uncertain/protocol-anomaly response handling across mutating Bot API calls.
+func FaultOKTrueNullResult() Fault {
+	return Fault{
+		HTTPStatus:  http.StatusOK,
+		OK:          true,
+		RawBody:     `{"ok":true,"result":null}`,
+		ContentType: "application/json",
 	}
 }
 
@@ -1043,7 +1055,11 @@ func writeFault(w http.ResponseWriter, f Fault) {
 	}
 	status := faultStatus(f)
 	if f.RawBody != "" {
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		contentType := f.ContentType
+		if contentType == "" {
+			contentType = "text/html; charset=utf-8"
+		}
+		w.Header().Set("Content-Type", contentType)
 		w.WriteHeader(status)
 		_, _ = io.WriteString(w, f.RawBody)
 		return

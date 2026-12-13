@@ -1452,3 +1452,520 @@ func TestFakeAPIStrictOffsetPrivateTopicEcho(t *testing.T) {
 		t.Fatalf("EditMessageTextPayloads mismatch: %+v", audit.EditMessageTextPayloads)
 	}
 }
+
+func TestR04UncertainResponsesAndExplicitTelegramRejections(t *testing.T) {
+	const tokenSecret = "AAFakeSecretToken_DoNotLeak_987654"
+	ctx := context.Background()
+
+	t.Run("FaultOKTrueNullResult_EditAndSend_AreUncertainAndRedacted", func(t *testing.T) {
+		srv, client := newTestServerAndClient(t, fakeapi.ServerOptions{})
+
+		sent, err := client.SendMessage(ctx, telegram.SendMessageParams{
+			ChatID: 7001,
+			Text:   "initial panel",
+		})
+		if err != nil {
+			t.Fatalf("SendMessage(initial): %v", err)
+		}
+
+		// EditMessageText receiving HTTP 200 {"ok":true,"result":null}
+		srv.EnqueueEditMessageTextFault(fakeapi.FaultOKTrueNullResult())
+		_, err = client.EditMessageText(ctx, telegram.EditMessageTextParams{
+			ChatID:    7001,
+			MessageID: sent.MessageID,
+			Text:      "updated panel",
+		})
+		if err == nil {
+			t.Fatal("EditMessageText: expected error on FaultOKTrueNullResult")
+		}
+		if !errors.Is(err, telegram.ErrUncertainResponse) {
+			t.Fatalf("EditMessageText: expected ErrUncertainResponse, got %v", err)
+		}
+		if telegram.IsExplicitTelegramRejection(err) {
+			t.Fatalf("EditMessageText: FaultOKTrueNullResult must NOT be explicit rejection: %v", err)
+		}
+		assertNoSecretLeak(t, err, testBotToken, tokenSecret)
+
+		// SendMessage receiving HTTP 200 {"ok":true,"result":null}
+		srv.EnqueueSendMessageFault(fakeapi.FaultOKTrueNullResult())
+		_, err = client.SendMessage(ctx, telegram.SendMessageParams{
+			ChatID: 7001,
+			Text:   "second panel",
+		})
+		if err == nil {
+			t.Fatal("SendMessage: expected error on FaultOKTrueNullResult")
+		}
+		if !errors.Is(err, telegram.ErrUncertainResponse) {
+			t.Fatalf("SendMessage: expected ErrUncertainResponse, got %v", err)
+		}
+		if telegram.IsExplicitTelegramRejection(err) {
+			t.Fatalf("SendMessage: FaultOKTrueNullResult must NOT be explicit rejection: %v", err)
+		}
+		assertNoSecretLeak(t, err, testBotToken, tokenSecret)
+
+		audit := srv.Audit()
+		if audit.EditMessageTextCalls != 1 || audit.SendMessageCalls != 2 {
+			t.Fatalf("unexpected audit call counts: send=%d edit=%d", audit.SendMessageCalls, audit.EditMessageTextCalls)
+		}
+		for _, c := range audit.Calls {
+			if c.HTTPStatus != http.StatusOK {
+				t.Fatalf("expected HTTP 200 recorded for %s, got %d", c.Method, c.HTTPStatus)
+			}
+		}
+	})
+
+	t.Run("ProtocolAnomalies_Invalid2xxJSON_MalformedResult_Oversized_Non2xxOKTrue", func(t *testing.T) {
+		srv, client := newTestServerAndClient(t, fakeapi.ServerOptions{})
+
+		anomalyCases := []struct {
+			name  string
+			fault fakeapi.Fault
+		}{
+			{
+				name: "http200_non_json_html_with_token",
+				fault: fakeapi.Fault{
+					HTTPStatus: http.StatusOK,
+					RawBody:    fmt.Sprintf("<html>proxy error /bot%s/sendMessage</html>", testBotToken),
+				},
+			},
+			{
+				name: "http200_missing_ok_field",
+				fault: fakeapi.Fault{
+					HTTPStatus:  http.StatusOK,
+					RawBody:     `{"result":{"message_id":123}}`,
+					ContentType: "application/json",
+				},
+			},
+			{
+				name: "http200_ok_true_missing_result",
+				fault: fakeapi.Fault{
+					HTTPStatus:  http.StatusOK,
+					RawBody:     `{"ok":true}`,
+					ContentType: "application/json",
+				},
+			},
+			{
+				name: "http200_ok_true_malformed_result_type",
+				fault: fakeapi.Fault{
+					HTTPStatus:  http.StatusOK,
+					RawBody:     fmt.Sprintf(`{"ok":true,"result":"bad_%s"}`, testBotToken),
+					ContentType: "application/json",
+				},
+			},
+			{
+				name: "http200_ok_true_malformed_message_field",
+				fault: fakeapi.Fault{
+					HTTPStatus:  http.StatusOK,
+					RawBody:     `{"ok":true,"result":{"message_id":"not-an-int"}}`,
+					ContentType: "application/json",
+				},
+			},
+		}
+
+		for _, tc := range anomalyCases {
+			t.Run(tc.name, func(t *testing.T) {
+				srv.EnqueueSendMessageFault(tc.fault)
+				_, err := client.SendMessage(ctx, telegram.SendMessageParams{ChatID: 7001, Text: "probe"})
+				if err == nil {
+					t.Fatalf("%s: expected error", tc.name)
+				}
+				if !errors.Is(err, telegram.ErrUncertainResponse) {
+					t.Fatalf("%s: expected ErrUncertainResponse, got %v", tc.name, err)
+				}
+				if telegram.IsExplicitTelegramRejection(err) {
+					t.Fatalf("%s: must NOT be explicit rejection: %v", tc.name, err)
+				}
+				assertNoSecretLeak(t, err, testBotToken, tokenSecret)
+			})
+		}
+
+		// Non-2xx HTTP status with ok=true -> *APIError{FromTelegramEnvelope: false, Uncertain: true}
+		// and Unwrap() -> ErrUncertainResponse (even when HTTPStatus is 429 or 502).
+		non2xxOKTrueCases := []struct {
+			name   string
+			status int
+			body   string
+		}{
+			{
+				name:   "http502_ok_true_with_token_in_description",
+				status: http.StatusBadGateway,
+				body:   fmt.Sprintf(`{"ok":true,"description":"leaked /bot%s/editMessageText"}`, testBotToken),
+			},
+			{
+				name:   "http429_ok_true_anomalous",
+				status: http.StatusTooManyRequests,
+				body:   `{"ok":true,"result":{"message_id":99}}`,
+			},
+		}
+		for _, tc := range non2xxOKTrueCases {
+			t.Run(tc.name, func(t *testing.T) {
+				srv.EnqueueEditMessageTextFault(fakeapi.Fault{
+					HTTPStatus:  tc.status,
+					RawBody:     tc.body,
+					ContentType: "application/json",
+				})
+				_, err := client.EditMessageText(ctx, telegram.EditMessageTextParams{
+					ChatID:    7001,
+					MessageID: 42,
+					Text:      "probe",
+				})
+				var apiErr *telegram.APIError
+				if !errors.As(err, &apiErr) {
+					t.Fatalf("%s: expected *APIError, got %v", tc.name, err)
+				}
+				if apiErr.HTTPStatus != tc.status || apiErr.FromTelegramEnvelope || !apiErr.Uncertain {
+					t.Fatalf("%s: unexpected APIError flags: %+v", tc.name, apiErr)
+				}
+				if !errors.Is(err, telegram.ErrUncertainResponse) {
+					t.Fatalf("%s: expected ErrUncertainResponse, got %v", tc.name, err)
+				}
+				if errors.Is(err, telegram.ErrRateLimited) {
+					t.Fatalf("%s: uncertain ok=true response must NOT match ErrRateLimited: %v", tc.name, err)
+				}
+				if telegram.IsExplicitTelegramRejection(err) {
+					t.Fatalf("%s: must NOT be explicit rejection: %v", tc.name, err)
+				}
+				assertNoSecretLeak(t, err, testBotToken, tokenSecret)
+			})
+		}
+
+		// Oversized response body (> 16 MiB safety limit) -> ErrUncertainResponse.
+		t.Run("response_body_exceeds_safety_limit", func(t *testing.T) {
+			oversized := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				chunk := bytes.Repeat([]byte(" "), 64*1024)
+				for written := 0; written <= (16 << 20); written += len(chunk) {
+					_, _ = w.Write(chunk)
+				}
+			}))
+			defer oversized.Close()
+
+			overClient, err := telegram.NewHTTPClient(telegram.ClientOptions{
+				Token:          testBotToken,
+				BaseURL:        oversized.URL,
+				RequestTimeout: 5 * time.Second,
+			})
+			if err != nil {
+				t.Fatalf("NewHTTPClient: %v", err)
+			}
+			_, err = overClient.SendMessage(ctx, telegram.SendMessageParams{ChatID: 7001, Text: "probe"})
+			if !errors.Is(err, telegram.ErrUncertainResponse) {
+				t.Fatalf("oversized body: expected ErrUncertainResponse, got %v", err)
+			}
+			if telegram.IsExplicitTelegramRejection(err) {
+				t.Fatalf("oversized body: must NOT be explicit rejection: %v", err)
+			}
+			assertNoSecretLeak(t, err, testBotToken, tokenSecret)
+		})
+	})
+
+	t.Run("Gateway5xx_NonJSON_And_JSON5xx_AreNotExplicitRejections", func(t *testing.T) {
+		srv, client := newTestServerAndClient(t, fakeapi.ServerOptions{})
+
+		// Non-JSON 502 Bad Gateway via FaultBadGateway()
+		srv.EnqueueSendMessageFault(fakeapi.FaultBadGateway())
+		_, err := client.SendMessage(ctx, telegram.SendMessageParams{ChatID: 7001, Text: "probe"})
+		var apiErr *telegram.APIError
+		if !errors.As(err, &apiErr) || apiErr.HTTPStatus != http.StatusBadGateway || apiErr.FromTelegramEnvelope || apiErr.Uncertain {
+			t.Fatalf("502 Bad Gateway: expected *APIError{HTTPStatus:502, FromTelegramEnvelope:false, Uncertain:false}, got %#v (%v)", apiErr, err)
+		}
+		if telegram.IsExplicitTelegramRejection(err) {
+			t.Fatalf("502 Bad Gateway must NOT be explicit rejection: %v", err)
+		}
+		assertNoSecretLeak(t, err, testBotToken, tokenSecret)
+
+		// Non-JSON 503/504 gateway errors & non-JSON 403/429 proxy errors -> FromTelegramEnvelope == false
+		nonJSONCases := []struct {
+			name         string
+			status       int
+			wantSentinel error
+		}{
+			{name: "non_json_500", status: http.StatusInternalServerError},
+			{name: "non_json_503", status: http.StatusServiceUnavailable},
+			{name: "non_json_504", status: http.StatusGatewayTimeout},
+			{name: "non_json_302", status: http.StatusFound},
+			{name: "non_json_403_proxy", status: http.StatusForbidden, wantSentinel: telegram.ErrForbidden},
+			{name: "non_json_429_proxy", status: http.StatusTooManyRequests, wantSentinel: telegram.ErrRateLimited},
+		}
+		for _, tc := range nonJSONCases {
+			t.Run(tc.name, func(t *testing.T) {
+				srv.EnqueueEditMessageTextFault(fakeapi.Fault{
+					HTTPStatus: tc.status,
+					RawBody:    fmt.Sprintf("<html>HTTP %d /bot%s</html>", tc.status, testBotToken),
+				})
+				_, err := client.EditMessageText(ctx, telegram.EditMessageTextParams{ChatID: 7001, MessageID: 1, Text: "probe"})
+				var ae *telegram.APIError
+				if !errors.As(err, &ae) || ae.HTTPStatus != tc.status || ae.FromTelegramEnvelope {
+					t.Fatalf("%s: expected *APIError{HTTPStatus:%d, FromTelegramEnvelope:false}, got %+v (%v)", tc.name, tc.status, ae, err)
+				}
+				if tc.wantSentinel != nil && !errors.Is(err, tc.wantSentinel) {
+					t.Fatalf("%s: expected sentinel %v, got %v", tc.name, tc.wantSentinel, err)
+				}
+				if telegram.IsExplicitTelegramRejection(err) {
+					t.Fatalf("%s: non-JSON response must NOT be explicit Telegram rejection: %v", tc.name, err)
+				}
+				assertNoSecretLeak(t, err, testBotToken, tokenSecret)
+			})
+		}
+
+		// Valid Telegram JSON envelope with 5xx server error -> FromTelegramEnvelope == true, NOT explicit rejection.
+		srv.EnqueueSendMessageFault(fakeapi.Fault{
+			HTTPStatus:  http.StatusInternalServerError,
+			ErrorCode:   http.StatusInternalServerError,
+			Description: "Internal Server Error",
+		})
+		_, err = client.SendMessage(ctx, telegram.SendMessageParams{ChatID: 7001, Text: "probe"})
+		apiErr = nil
+		if !errors.As(err, &apiErr) || !apiErr.FromTelegramEnvelope || apiErr.ErrorCode != http.StatusInternalServerError {
+			t.Fatalf("JSON 500: expected *APIError{FromTelegramEnvelope:true, ErrorCode:500}, got %+v (%v)", apiErr, err)
+		}
+		if telegram.IsExplicitTelegramRejection(err) {
+			t.Fatalf("JSON 500 server error must NOT be explicit Telegram rejection: %v", err)
+		}
+
+		// Valid Telegram JSON envelope ok=false on HTTP 200 without 4xx error_code -> NOT explicit rejection.
+		srv.EnqueueSendMessageFault(fakeapi.Fault{
+			HTTPStatus:  http.StatusOK,
+			RawBody:     `{"ok":false,"description":"ambiguous envelope without error_code"}`,
+			ContentType: "application/json",
+		})
+		_, err = client.SendMessage(ctx, telegram.SendMessageParams{ChatID: 7001, Text: "probe"})
+		apiErr = nil
+		if !errors.As(err, &apiErr) || !apiErr.FromTelegramEnvelope || apiErr.ErrorCode != 0 {
+			t.Fatalf("JSON 200 ok=false code=0: unexpected APIError %+v (%v)", apiErr, err)
+		}
+		if telegram.IsExplicitTelegramRejection(err) {
+			t.Fatalf("JSON 200 ok=false without 4xx error_code must NOT be explicit rejection: %v", err)
+		}
+	})
+
+	t.Run("ExplicitTelegram4xxRejections_FromTelegramEnvelopeTrue", func(t *testing.T) {
+		srv, client := newTestServerAndClient(t, fakeapi.ServerOptions{})
+
+		explicitCases := []struct {
+			name         string
+			fault        fakeapi.Fault
+			wantCode     int
+			wantSentinel error
+		}{
+			{
+				name: "json_400_bad_request",
+				fault: fakeapi.Fault{
+					HTTPStatus:  http.StatusBadRequest,
+					ErrorCode:   http.StatusBadRequest,
+					Description: "Bad Request: message to edit not found",
+				},
+				wantCode: http.StatusBadRequest,
+			},
+			{
+				name:     "json_200_ok_false_400",
+				fault:    fakeapi.FaultOKFalse200(http.StatusBadRequest, "Bad Request: chat not found"),
+				wantCode: http.StatusBadRequest,
+			},
+			{
+				name:         "json_400_message_not_modified",
+				fault:        fakeapi.FaultMessageNotModified(),
+				wantCode:     http.StatusBadRequest,
+				wantSentinel: telegram.ErrMessageNotModified,
+			},
+			{
+				name: "json_401_unauthorized",
+				fault: fakeapi.Fault{
+					HTTPStatus:  http.StatusUnauthorized,
+					ErrorCode:   http.StatusUnauthorized,
+					Description: "Unauthorized",
+				},
+				wantCode:     http.StatusUnauthorized,
+				wantSentinel: telegram.ErrUnauthorized,
+			},
+			{
+				name:         "json_403_forbidden",
+				fault:        fakeapi.FaultForbidden(""),
+				wantCode:     http.StatusForbidden,
+				wantSentinel: telegram.ErrForbidden,
+			},
+			{
+				name: "json_404_not_found",
+				fault: fakeapi.Fault{
+					HTTPStatus:  http.StatusNotFound,
+					ErrorCode:   http.StatusNotFound,
+					Description: "Not Found",
+				},
+				wantCode: http.StatusNotFound,
+			},
+			{
+				name:         "json_409_conflict",
+				fault:        fakeapi.FaultConflict(""),
+				wantCode:     http.StatusConflict,
+				wantSentinel: telegram.ErrPollingConflict,
+			},
+			{
+				name:         "json_429_rate_limited",
+				fault:        fakeapi.FaultRateLimit(5),
+				wantCode:     http.StatusTooManyRequests,
+				wantSentinel: telegram.ErrRateLimited,
+			},
+		}
+
+		for _, tc := range explicitCases {
+			t.Run(tc.name, func(t *testing.T) {
+				srv.EnqueueEditMessageTextFault(tc.fault)
+				_, err := client.EditMessageText(ctx, telegram.EditMessageTextParams{
+					ChatID:    7001,
+					MessageID: 10,
+					Text:      "update",
+				})
+				var ae *telegram.APIError
+				if !errors.As(err, &ae) {
+					t.Fatalf("%s: expected *APIError, got %v", tc.name, err)
+				}
+				if !ae.FromTelegramEnvelope || ae.Uncertain || ae.ErrorCode != tc.wantCode {
+					t.Fatalf("%s: expected FromTelegramEnvelope=true Uncertain=false ErrorCode=%d, got %+v", tc.name, tc.wantCode, ae)
+				}
+				if tc.wantSentinel != nil && !errors.Is(err, tc.wantSentinel) {
+					t.Fatalf("%s: expected sentinel %v, got %v", tc.name, tc.wantSentinel, err)
+				}
+				if !telegram.IsExplicitTelegramRejection(err) {
+					t.Fatalf("%s: expected IsExplicitTelegramRejection == true, got false (%v)", tc.name, err)
+				}
+				wrapped := fmt.Errorf("outer context: %w", err)
+				if !telegram.IsExplicitTelegramRejection(wrapped) {
+					t.Fatalf("%s: wrapped error must preserve IsExplicitTelegramRejection == true", tc.name)
+				}
+				assertNoSecretLeak(t, err, testBotToken, tokenSecret)
+			})
+		}
+	})
+
+	t.Run("PreSendValidationErrors_AreExplicitRejections", func(t *testing.T) {
+		_, client := newTestServerAndClient(t, fakeapi.ServerOptions{})
+
+		_, errText := client.SendMessage(ctx, telegram.SendMessageParams{ChatID: 7001, Text: ""})
+		if !errors.Is(errText, telegram.ErrInvalidMessageText) || !telegram.IsExplicitTelegramRejection(errText) {
+			t.Fatalf("ErrInvalidMessageText: expected explicit rejection, got %v", errText)
+		}
+
+		_, errCB := client.EditMessageText(ctx, telegram.EditMessageTextParams{
+			ChatID:    7001,
+			MessageID: 1,
+			Text:      "ok",
+			ReplyMarkup: &telegram.InlineKeyboardMarkup{
+				InlineKeyboard: [][]telegram.InlineKeyboardButton{{{Text: "bad", CallbackData: strings.Repeat("x", 65)}}},
+			},
+		})
+		if !errors.Is(errCB, telegram.ErrInvalidCallbackData) || !telegram.IsExplicitTelegramRejection(errCB) {
+			t.Fatalf("ErrInvalidCallbackData: expected explicit rejection, got %v", errCB)
+		}
+
+		errAns := client.AnswerCallbackQuery(ctx, telegram.AnswerCallbackQueryParams{CallbackQueryID: ""})
+		if !errors.Is(errAns, telegram.ErrInvalidCallbackAnswer) || !telegram.IsExplicitTelegramRejection(errAns) {
+			t.Fatalf("ErrInvalidCallbackAnswer: expected explicit rejection, got %v", errAns)
+		}
+
+		_, errNeg := client.GetUpdates(ctx, telegram.GetUpdatesParams{Offset: -1})
+		if !errors.Is(errNeg, telegram.ErrNegativeOffsetForbidden) || !telegram.IsExplicitTelegramRejection(errNeg) {
+			t.Fatalf("ErrNegativeOffsetForbidden: expected explicit rejection, got %v", errNeg)
+		}
+
+		_, errTok := telegram.NewHTTPClient(telegram.ClientOptions{Token: ""})
+		if !errors.Is(errTok, telegram.ErrInvalidToken) || !telegram.IsExplicitTelegramRejection(errTok) {
+			t.Fatalf("ErrInvalidToken: expected explicit rejection, got %v", errTok)
+		}
+
+		_, errBase := telegram.NewHTTPClient(telegram.ClientOptions{Token: testBotToken, BaseURL: "ftp://bad.invalid"})
+		if !errors.Is(errBase, telegram.ErrInvalidBaseURL) || !telegram.IsExplicitTelegramRejection(errBase) {
+			t.Fatalf("ErrInvalidBaseURL: expected explicit rejection, got %v", errBase)
+		}
+
+		_, errProxy := telegram.NewHTTPClient(telegram.ClientOptions{Token: testBotToken, HTTPProxy: "socks5://127.0.0.1:1080"})
+		if !errors.Is(errProxy, telegram.ErrInvalidProxy) || !telegram.IsExplicitTelegramRejection(errProxy) {
+			t.Fatalf("ErrInvalidProxy: expected explicit rejection, got %v", errProxy)
+		}
+	})
+
+	t.Run("Transport_EOF_Deadline_Canceled_AreNotExplicitRejections", func(t *testing.T) {
+		srv, client := newTestServerAndClient(t, fakeapi.ServerOptions{})
+
+		// Dropped connection on SendMessage and EditMessageText
+		srv.EnqueueSendMessageFault(fakeapi.FaultDropConnection())
+		_, err := client.SendMessage(ctx, telegram.SendMessageParams{ChatID: 7001, Text: "dropped"})
+		if err == nil {
+			t.Fatal("SendMessage(FaultDropConnection): expected error")
+		}
+		if telegram.IsExplicitTelegramRejection(err) {
+			t.Fatalf("SendMessage(FaultDropConnection) must NOT be explicit rejection: %v", err)
+		}
+		assertNoSecretLeak(t, err, testBotToken, tokenSecret)
+
+		srv.EnqueueEditMessageTextFault(fakeapi.FaultDropConnection())
+		_, err = client.EditMessageText(ctx, telegram.EditMessageTextParams{ChatID: 7001, MessageID: 1, Text: "dropped"})
+		if err == nil {
+			t.Fatal("EditMessageText(FaultDropConnection): expected error")
+		}
+		if telegram.IsExplicitTelegramRejection(err) {
+			t.Fatalf("EditMessageText(FaultDropConnection) must NOT be explicit rejection: %v", err)
+		}
+		assertNoSecretLeak(t, err, testBotToken, tokenSecret)
+
+		// Slow endpoint -> context.DeadlineExceeded & context.Canceled
+		release := make(chan struct{})
+		slowSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case <-release:
+			case <-r.Context().Done():
+			}
+		}))
+		defer func() {
+			close(release)
+			slowSrv.Close()
+		}()
+
+		slowClient, err := telegram.NewHTTPClient(telegram.ClientOptions{
+			Token:          testBotToken,
+			BaseURL:        slowSrv.URL,
+			RequestTimeout: 5 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("NewHTTPClient(slow): %v", err)
+		}
+
+		dlCtx, dlCancel := context.WithTimeout(ctx, 80*time.Millisecond)
+		defer dlCancel()
+		_, err = slowClient.EditMessageText(dlCtx, telegram.EditMessageTextParams{ChatID: 7001, MessageID: 1, Text: "timeout"})
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected context.DeadlineExceeded, got %v", err)
+		}
+		if telegram.IsExplicitTelegramRejection(err) {
+			t.Fatalf("context.DeadlineExceeded must NOT be explicit rejection: %v", err)
+		}
+		assertNoSecretLeak(t, err, testBotToken, tokenSecret)
+
+		cancelCtx, cancel := context.WithCancel(ctx)
+		cancel()
+		_, err = slowClient.SendMessage(cancelCtx, telegram.SendMessageParams{ChatID: 7001, Text: "canceled"})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		if telegram.IsExplicitTelegramRejection(err) {
+			t.Fatalf("context.Canceled must NOT be explicit rejection: %v", err)
+		}
+		assertNoSecretLeak(t, err, testBotToken, tokenSecret)
+
+		// Direct sentinel and generic error checks
+		nonExplicit := []error{
+			nil,
+			telegram.ErrUncertainResponse,
+			io.EOF,
+			io.ErrUnexpectedEOF,
+			context.DeadlineExceeded,
+			context.Canceled,
+			errors.New("dial tcp: connection refused"),
+		}
+		for _, e := range nonExplicit {
+			if telegram.IsExplicitTelegramRejection(e) {
+				t.Fatalf("IsExplicitTelegramRejection(%v) = true, want false", e)
+			}
+		}
+	})
+}

@@ -55,6 +55,7 @@ var (
 	ErrPollingConflict    = errors.New("telegram: polling conflict (409)")
 	ErrRateLimited        = errors.New("telegram: rate limited (429)")
 	ErrMessageNotModified = errors.New("telegram: message is not modified")
+	ErrUncertainResponse  = errors.New("telegram: response does not confirm delivery outcome")
 
 	botTokenPathPattern = regexp.MustCompile(`(?i)(/bot)([^/\s"'<>]+)`)
 )
@@ -74,12 +75,14 @@ type BotAPI interface {
 // APIError represents an error returned by the Telegram Bot API envelope (including
 // HTTP 200 responses with ok=false) or a non-2xx HTTP error response.
 type APIError struct {
-	Method      string
-	HTTPStatus  int
-	ErrorCode   int
-	Description string
-	RetryAfter  time.Duration
-	Parameters  *ResponseParameters
+	Method               string
+	HTTPStatus           int
+	ErrorCode            int
+	Description          string
+	RetryAfter           time.Duration
+	Parameters           *ResponseParameters
+	FromTelegramEnvelope bool
+	Uncertain            bool
 }
 
 func (e *APIError) Error() string {
@@ -97,10 +100,14 @@ func (e *APIError) Error() string {
 	return b.String()
 }
 
-// Unwrap maps known Telegram error codes and descriptions to exported sentinel errors.
+// Unwrap maps known Telegram error codes, descriptions, and uncertain protocol responses
+// to exported sentinel errors.
 func (e *APIError) Unwrap() error {
 	if e == nil {
 		return nil
+	}
+	if e.Uncertain {
+		return ErrUncertainResponse
 	}
 	code := e.ErrorCode
 	if code == 0 {
@@ -126,6 +133,44 @@ func (e *APIError) Unwrap() error {
 // "message is not modified" response from editMessageText.
 func IsMessageNotModifiedError(err error) bool {
 	return errors.Is(err, ErrMessageNotModified)
+}
+
+// IsExplicitTelegramRejection reports whether err provides positive proof that
+// Telegram did not execute the request: either a pre-send local validation error
+// before any HTTP request was issued, or an explicit 4xx client/rate-limit
+// rejection decoded from a genuine Telegram Bot API JSON error envelope (ok=false).
+//
+// Ambiguous or post-send outcomes (ErrUncertainResponse, EOF/unexpected EOF,
+// deadlines, transport errors, context cancellation, non-JSON gateway/proxy
+// responses, and 5xx server errors) return false.
+func IsExplicitTelegramRejection(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrInvalidToken) ||
+		errors.Is(err, ErrInvalidBaseURL) ||
+		errors.Is(err, ErrInvalidProxy) ||
+		errors.Is(err, ErrNegativeOffsetForbidden) ||
+		errors.Is(err, ErrInvalidMessageText) ||
+		errors.Is(err, ErrInvalidCallbackData) ||
+		errors.Is(err, ErrInvalidCallbackAnswer) {
+		return true
+	}
+	if errors.Is(err, ErrUncertainResponse) {
+		return false
+	}
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr == nil {
+		return false
+	}
+	if !apiErr.FromTelegramEnvelope || apiErr.Uncertain {
+		return false
+	}
+	code := apiErr.ErrorCode
+	if code == 0 {
+		code = apiErr.HTTPStatus
+	}
+	return code >= 400 && code < 500
 }
 
 // ClientOptions configures an HTTPClient for the Telegram Bot API.
@@ -426,31 +471,39 @@ func (c *HTTPClient) doMethod(ctx context.Context, method string, payload any, o
 		return c.wrapTransportError(method, readErr)
 	}
 	if int64(len(rawResp)) > maxAPIResponseBytes {
-		return fmt.Errorf("telegram %s: response body exceeds %d byte safety limit", method, maxAPIResponseBytes)
+		return &redactedError{
+			msg:   c.redactString(fmt.Sprintf("telegram %s: response body exceeds %d byte safety limit", method, maxAPIResponseBytes)),
+			cause: ErrUncertainResponse,
+		}
 	}
 
 	var env apiEnvelope
 	if decErr := DecodeJSONLossless(rawResp, &env); decErr != nil || env.OK == nil {
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			apiErr := &APIError{
-				Method:      method,
-				HTTPStatus:  resp.StatusCode,
-				ErrorCode:   resp.StatusCode,
-				Description: fmt.Sprintf("non-JSON HTTP %d response", resp.StatusCode),
+				Method:               method,
+				HTTPStatus:           resp.StatusCode,
+				ErrorCode:            resp.StatusCode,
+				Description:          fmt.Sprintf("non-JSON HTTP %d response", resp.StatusCode),
+				FromTelegramEnvelope: false,
 			}
 			applyRetryAfterHeader(apiErr, resp.Header.Get("Retry-After"))
 			return apiErr
 		}
-		return fmt.Errorf("telegram %s: invalid Bot API JSON envelope (http=%d)", method, resp.StatusCode)
+		return &redactedError{
+			msg:   c.redactString(fmt.Sprintf("telegram %s: invalid Bot API JSON envelope (http=%d)", method, resp.StatusCode)),
+			cause: ErrUncertainResponse,
+		}
 	}
 
 	if !*env.OK {
 		apiErr := &APIError{
-			Method:      method,
-			HTTPStatus:  resp.StatusCode,
-			ErrorCode:   env.ErrorCode,
-			Description: c.redactString(env.Description),
-			Parameters:  env.Parameters,
+			Method:               method,
+			HTTPStatus:           resp.StatusCode,
+			ErrorCode:            env.ErrorCode,
+			Description:          c.redactString(env.Description),
+			Parameters:           env.Parameters,
+			FromTelegramEnvelope: true,
 		}
 		if env.Parameters != nil && env.Parameters.RetryAfter > 0 {
 			apiErr.RetryAfter = time.Duration(env.Parameters.RetryAfter) * time.Second
@@ -462,11 +515,13 @@ func (c *HTTPClient) doMethod(ctx context.Context, method string, payload any, o
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		apiErr := &APIError{
-			Method:      method,
-			HTTPStatus:  resp.StatusCode,
-			ErrorCode:   env.ErrorCode,
-			Description: c.redactString(env.Description),
-			Parameters:  env.Parameters,
+			Method:               method,
+			HTTPStatus:           resp.StatusCode,
+			ErrorCode:            env.ErrorCode,
+			Description:          c.redactString(env.Description),
+			Parameters:           env.Parameters,
+			FromTelegramEnvelope: false,
+			Uncertain:            true,
 		}
 		if apiErr.ErrorCode == 0 {
 			apiErr.ErrorCode = resp.StatusCode
@@ -480,10 +535,16 @@ func (c *HTTPClient) doMethod(ctx context.Context, method string, payload any, o
 	if out != nil {
 		trimmed := bytes.TrimSpace(env.Result)
 		if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-			return fmt.Errorf("telegram %s: missing result in ok=true response", method)
+			return &redactedError{
+				msg:   c.redactString(fmt.Sprintf("telegram %s: missing result in ok=true response", method)),
+				cause: ErrUncertainResponse,
+			}
 		}
 		if err := DecodeJSONLossless(trimmed, out); err != nil {
-			return fmt.Errorf("telegram %s: decode result: %s", method, c.redactString(err.Error()))
+			return &redactedError{
+				msg:   fmt.Sprintf("telegram %s: decode result: %s", method, c.redactString(err.Error())),
+				cause: ErrUncertainResponse,
+			}
 		}
 	}
 	return nil

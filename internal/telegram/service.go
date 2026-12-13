@@ -19,7 +19,8 @@ import (
 )
 
 const (
-	defaultWorkerCount = 4
+	defaultWorkerCount      = 4
+	maxSendRateLimitRetries = 3
 
 	// DefaultLongIdleResetThreshold is the default idle duration after which a persisted
 	// polling cursor triggers a proactive offset=0 re-anchor request before getUpdates (M12 R05).
@@ -42,6 +43,8 @@ var (
 	ErrAlreadyStarted = errors.New("telegram: service already started")
 	// ErrServiceClosed indicates the Service is shutting down or closed.
 	ErrServiceClosed = errors.New("telegram: service is shutting down or closed")
+
+	errSendSuppressed = errors.New("telegram: outbound message suppressed after recheck")
 )
 
 // ServiceOptions configures an M12 Telegram Bot core runtime Service.
@@ -583,35 +586,100 @@ func (s *Service) sendTextMessage(
 	return msg, nil
 }
 
-func (s *Service) classifySendOutcome(sendErr error, successOutcome string) (string, bool) {
-	if sendErr == nil {
-		return successOutcome, true
+func (s *Service) sleepRetryWait(ctx context.Context, d time.Duration) bool {
+	if s.isShuttingDown() || ctx.Err() != nil {
+		return false
 	}
-	if errors.Is(sendErr, ErrServiceClosed) || errors.Is(sendErr, context.Canceled) || s.isShuttingDown() {
-		return "", false
+	if s.retryCtx != nil && s.retryCtx.Err() != nil {
+		return false
 	}
-	if classifySendErrorDeliveryStatus(sendErr) == store.TelegramDeliveryUnknown {
-		return store.TelegramUpdateOutcomeDeliveryUnknown, true
-	}
-	if isTransientSendError(sendErr) {
-		return "", false
-	}
-	return store.TelegramUpdateOutcomeRejected, true
-}
-
-func isTransientSendError(err error) bool {
-	if errors.Is(err, ErrRateLimited) {
+	if d <= 0 {
 		return true
 	}
-	var apiErr *APIError
-	if errors.As(err, &apiErr) && apiErr != nil {
-		code := apiErr.ErrorCode
-		if code == 0 {
-			code = apiErr.HTTPStatus
-		}
-		return code == 429 || code >= 500
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	var retryDone <-chan struct{}
+	if s.retryCtx != nil {
+		retryDone = s.retryCtx.Done()
 	}
-	return false
+	select {
+	case <-timer.C:
+		return !s.isShuttingDown() && ctx.Err() == nil
+	case <-ctx.Done():
+		return false
+	case <-retryDone:
+		return false
+	}
+}
+
+func (s *Service) sendTextMessageWithRateLimitRetry(
+	ctx context.Context,
+	scope ChatScope,
+	text string,
+	markup *InlineKeyboardMarkup,
+	replyToOrigin bool,
+	recheckAuth func(context.Context) bool,
+) (Message, error, time.Duration) {
+	msg, err := s.sendTextMessage(ctx, scope, text, markup, replyToOrigin)
+	if err == nil || !isExplicitRateLimit(err) {
+		return msg, err, 0
+	}
+	for attempt := 0; attempt < maxSendRateLimitRetries; attempt++ {
+		wait := extractRetryAfter(err)
+		s.logf("sendMessage rate limited (attempt=%d/%d retry_after=%s): %s", attempt+1, maxSendRateLimitRetries, wait, s.redactErr(err))
+		if !s.sleepRetryWait(ctx, wait) {
+			if s.isShuttingDown() {
+				return Message{}, ErrServiceClosed, 0
+			}
+			if ctx.Err() != nil {
+				return Message{}, ctx.Err(), 0
+			}
+			return Message{}, ErrServiceClosed, 0
+		}
+		if recheckAuth != nil && !recheckAuth(ctx) {
+			if s.isShuttingDown() {
+				return Message{}, ErrServiceClosed, 0
+			}
+			if ctx.Err() != nil {
+				return Message{}, ctx.Err(), 0
+			}
+			return Message{}, errSendSuppressed, 0
+		}
+		msg, err = s.sendTextMessage(ctx, scope, text, markup, replyToOrigin)
+		if err == nil {
+			return msg, nil, 0
+		}
+		if !isExplicitRateLimit(err) {
+			return Message{}, err, 0
+		}
+	}
+	return Message{}, err, extractRetryAfter(err)
+}
+
+func (s *Service) classifySendOutcome(sendErr error, successOutcome string, retryAfter time.Duration) (string, bool, time.Duration) {
+	if sendErr == nil {
+		return successOutcome, true, 0
+	}
+	if errors.Is(sendErr, errSendSuppressed) {
+		return store.TelegramUpdateOutcomeRejected, true, 0
+	}
+	if errors.Is(sendErr, ErrServiceClosed) || errors.Is(sendErr, context.Canceled) || s.isShuttingDown() {
+		return "", false, 0
+	}
+	if isExplicitRateLimit(sendErr) {
+		if retryAfter <= 0 {
+			retryAfter = extractRetryAfter(sendErr)
+		}
+		return "", false, retryAfter
+	}
+	if classifySendErrorDeliveryStatus(sendErr) == store.TelegramDeliveryUnknown {
+		return store.TelegramUpdateOutcomeDeliveryUnknown, true, 0
+	}
+	return store.TelegramUpdateOutcomeRejected, true, 0
+}
+
+func isExplicitRateLimit(err error) bool {
+	return errors.Is(err, ErrRateLimited) && IsExplicitTelegramRejection(err)
 }
 
 func (s *Service) logf(format string, args ...any) {

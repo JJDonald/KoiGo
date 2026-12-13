@@ -42,6 +42,7 @@ type batchSlot struct {
 type batchSlotResult struct {
 	idx           int
 	safeToAdvance bool
+	retryAfter    time.Duration
 }
 
 // runPoller runs strictly ONE getUpdates long-polling loop per Bot instance.
@@ -220,32 +221,59 @@ func (s *Service) runPoller(
 		}
 
 		// Step 2: Dispatch non-terminal updates concurrently onto the bounded worker pool and commit
-		// the persisted bot cursor strictly along the durably settled contiguous prefix (R02).
+		// the persisted bot cursor strictly along the durably settled contiguous prefix (R02/R05).
+		// Coalesce contiguous settled non-skip slots per sweep to minimize SQLite writes.
 		batchDoneCh := make(chan batchSlotResult, len(updates))
 		prefixIdx := 0
 		pending := 0
 		resetConsumed := false
 		prefixSettledAny := false
 		cursorPersisted := false
+		var maxSlotRetryAfter time.Duration
 
 		advancePrefix := func() bool {
-			for prefixIdx < len(slots) && slots[prefixIdx].done {
-				slot := slots[prefixIdx]
+			scanIdx := prefixIdx
+			var (
+				hasNonSkip    bool
+				maxSettledID  int64
+				anyNonDeduped bool
+				hitHalt       bool
+			)
+			for scanIdx < len(slots) && slots[scanIdx].done {
+				slot := slots[scanIdx]
 				if !slot.safeToAdvance {
-					batchHalted = true
-					return true
+					hitHalt = true
+					break
 				}
-				if slot.skipCursor {
-					prefixIdx++
-					continue
+				if !slot.skipCursor {
+					if !hasNonSkip || slot.updateID > maxSettledID {
+						maxSettledID = slot.updateID
+					}
+					hasNonSkip = true
+					if !slot.deduped {
+						anyNonDeduped = true
+					}
 				}
-				allowReset := batchIsPostIdleReset && !resetConsumed && !slot.deduped
-				if allowReset || !hasCursor || slot.updateID+1 > cursorOffset {
+				scanIdx++
+			}
+			if hasNonSkip {
+				allowReset := false
+				if reanchoring && !resetConsumed {
+					// R05: While reanchoring (after getUpdates(offset=0)), the stale high
+					// cursorOffset is NOT a lower bound for the returned batch. The first
+					// settled contiguous prefix of this batch (even if deduped) becomes the
+					// new cursor anchor so low re-randomized batches never jump back to the
+					// stale high offset and drop subsequent updates on Telegram.
+					allowReset = true
+				} else if batchIsPostIdleReset && !resetConsumed && anyNonDeduped {
+					allowReset = true
+				}
+				if allowReset || !hasCursor || maxSettledID+1 > cursorOffset {
 					if cErr := s.store.AdvanceTelegramBotCursor(
 						pollCtx,
 						s.botKeyHash,
-						slot.updateID,
-						slot.updateID+1,
+						maxSettledID,
+						maxSettledID+1,
 						allowReset,
 						s.now(),
 					); cErr != nil {
@@ -259,21 +287,24 @@ func (s *Service) runPoller(
 					}
 					if allowReset {
 						resetConsumed = true
-						cursorOffset = slot.updateID + 1
-						lastUpdateID = slot.updateID
+						cursorOffset = maxSettledID + 1
+						lastUpdateID = maxSettledID
 					} else {
-						if slot.updateID+1 > cursorOffset {
-							cursorOffset = slot.updateID + 1
+						if maxSettledID+1 > cursorOffset {
+							cursorOffset = maxSettledID + 1
 						}
-						if slot.updateID > lastUpdateID {
-							lastUpdateID = slot.updateID
+						if maxSettledID > lastUpdateID {
+							lastUpdateID = maxSettledID
 						}
 					}
 					hasCursor = true
 					cursorPersisted = true
 				}
 				prefixSettledAny = true
-				prefixIdx++
+			}
+			prefixIdx = scanIdx
+			if hitHalt {
+				batchHalted = true
 			}
 			return true
 		}
@@ -350,6 +381,9 @@ func (s *Service) runPoller(
 				case res := <-batchDoneCh:
 					slots[res.idx].done = true
 					slots[res.idx].safeToAdvance = res.safeToAdvance
+					if res.retryAfter > maxSlotRetryAfter {
+						maxSlotRetryAfter = res.retryAfter
+					}
 					pending--
 					if !advancePrefix() {
 						return
@@ -379,7 +413,7 @@ func (s *Service) runPoller(
 				defer s.handlerWG.Done()
 				defer func() { <-s.workerSem }()
 
-				outcome, safe := s.dispatchUpdate(u)
+				outcome, safe, retryAfter := s.dispatchUpdate(u)
 				if safe {
 					if !store.IsTerminalTelegramUpdateOutcome(outcome) {
 						outcome = store.TelegramUpdateOutcomeCompleted
@@ -400,7 +434,7 @@ func (s *Service) runPoller(
 						safe = false
 					}
 				}
-				batchDoneCh <- batchSlotResult{idx: slotIdx, safeToAdvance: safe}
+				batchDoneCh <- batchSlotResult{idx: slotIdx, safeToAdvance: safe, retryAfter: retryAfter}
 			}(i, upd, kind)
 		}
 
@@ -412,6 +446,9 @@ func (s *Service) runPoller(
 			case res := <-batchDoneCh:
 				slots[res.idx].done = true
 				slots[res.idx].safeToAdvance = res.safeToAdvance
+				if res.retryAfter > maxSlotRetryAfter {
+					maxSlotRetryAfter = res.retryAfter
+				}
 				pending--
 				if !advancePrefix() {
 					return
@@ -424,28 +461,6 @@ func (s *Service) runPoller(
 			return
 		}
 
-		// If a re-anchor poll settled only already-terminal updates at/below the persisted cursor,
-		// refresh telegram_bot_cursors.updated_at durably so a subsequent restart does not re-enter
-		// long-idle offset=0 re-anchoring.
-		if reanchoring && prefixSettledAny && !cursorPersisted && hasCursor && cursorOffset > 0 {
-			if cErr := s.store.AdvanceTelegramBotCursor(
-				pollCtx,
-				s.botKeyHash,
-				lastUpdateID,
-				cursorOffset,
-				true,
-				s.now(),
-			); cErr != nil {
-				if pollCtx.Err() != nil || s.isShuttingDown() {
-					return
-				}
-				s.logf("refresh re-anchored polling cursor failed; halting cursor advance: %s", s.redactErr(cErr))
-				batchHalted = true
-			} else {
-				cursorPersisted = true
-			}
-		}
-
 		if prefixSettledAny && (!reanchoring || cursorPersisted) {
 			reanchoring = false
 			lastActivityAt = s.now()
@@ -453,7 +468,11 @@ func (s *Service) runPoller(
 
 		if batchHalted {
 			backoff = nextBackoff(backoff, s.retryBaseDelay, s.retryMaxDelay)
-			if !sleepContext(pollCtx, backoff) {
+			wait := backoff
+			if maxSlotRetryAfter > wait {
+				wait = maxSlotRetryAfter
+			}
+			if !sleepContext(pollCtx, wait) {
 				return
 			}
 		} else {
@@ -462,20 +481,21 @@ func (s *Service) runPoller(
 	}
 }
 
-func (s *Service) dispatchUpdate(u Update) (string, bool) {
+func (s *Service) dispatchUpdate(u Update) (string, bool, time.Duration) {
 	if s.testBeforeDispatch != nil {
 		s.testBeforeDispatch(u)
 	}
 	switch {
 	case u.CallbackQuery != nil:
-		return s.handleCallbackQuery(s.outboundCtx, u.CallbackQuery)
+		outcome, safe := s.handleCallbackQuery(s.outboundCtx, u.CallbackQuery)
+		return outcome, safe, 0
 	case u.Message != nil:
 		if s.isShuttingDown() {
-			return "", false
+			return "", false, 0
 		}
 		return s.handleMessage(s.outboundCtx, u.Message)
 	default:
-		return store.TelegramUpdateOutcomeIgnored, true
+		return store.TelegramUpdateOutcomeIgnored, true, 0
 	}
 }
 

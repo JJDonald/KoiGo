@@ -6,21 +6,21 @@
 
 |任务|交付与验收|开工条件|
 |---|---|---|
-|M12 · A15–A17|`serve` 可选 Bot 入口、可信身份、基本命令、安全确认更新、本人按钮与会话。用本机 Bot API 替身演示，测速指令止于 M09 候选预览。|**本机回环交付与 R01–R05 加固完成，暂停等待 Astra 第二轮中期独立验收**|
+|M12 · A15–A17|`serve` 可选 Bot 入口、可信身份、基本命令、安全确认更新、本人按钮与会话。用本机 Bot API 替身演示，测速指令止于 M09 候选预览。|**本机回环交付及 R01–R06 加固完成，暂停等待 Astra 独立复验**|
 |M13 · A18–A21|补齐选择、同一计划确认与准入、共享事件流和队列、取消、撤权及恢复。先交付文字闭环。|M12 中期验收通过后|
 |M14 · A22–A24|延迟与下载基础 PNG、媒体投递及端到端回环演示。|M13 完成并单独提交后|
 
 - M12 不读取订阅、不测速、不计费、不绘图。不接触真实 Token、Webhook、菜单、生产库或真实网络资源。测试仅用合成配置、隔离库和本机回环。独立实网联调、真实下载及部署均需另行授权。
 - 各任务分别提交 SHA、演示命令、结果、未覆盖项及规范 §5.1 的构建、静态检查和 Linux 双 umask Race 回归。M14 完成后停下等待综合独立验收。
 
-### v0.3.4 M12 交付进度（Issue #25，A15–A17 及 R01–R05 加固已完成，等待 Astra 第二轮中期独立验收）
+### v0.3.4 M12 交付进度（Issue #25，A15–A17 及 R01–R06 加固已完成，等待 Astra 独立复验）
 
-> **停步与安全边界声明**：M12 实现、第一轮审阅 R01–R05 修复（含增量 schema v5 `telegram_origin_receipts`）与本机回环验证已完成（最终集成提交 SHA 随交付说明报告），**到此暂停等待 Astra 第二轮中期独立验收**；**未进入 M13/M14**，不读取外部订阅、不调用 `getFile`、不创建测速任务、不扣减配额、不出图；全程仅使用合成配置、隔离临时库与 `127.0.0.1` 本机回环 Bot API 替身，**未接入真实 Telegram 或生产环境，不代表生产上线或实网联调批准**。
+> **停步与安全边界声明**：M12 实现、第一轮审阅 R01–R05 与第二轮审阅 R03/R04/R05/R06 加固（SQLite schema 维持 v5）及本机回环验证已完成（最终集成提交 SHA 随交付说明报告），**到此暂停等待 Astra 独立复验**；**未进入 M13/M14**，不读取外部订阅、不调用 `getFile`、不创建测速任务、不扣减配额、不出图；全程仅使用合成配置、隔离临时库与 `127.0.0.1` 本机回环 Bot API 替身，**未接入真实 Telegram 或生产环境，不代表生产上线或实网联调批准**。
 
-- **文档与合成样例**：[v0.3.4 M12 使用与回环演示说明](v0.3.4-m12-usage.md)（已补充 §1.3 进程共享启动与 `Service.Start` 只读 Bot 预检边界澄清、schema v4 → v5 及 R01–R05 说明）· [M12 本机回环演示程序](../examples/v034-m12-bot-demo/main.go)（仓库根目录直接运行 `go run ./examples/v034-m12-bot-demo`，自动清理 `0700` 临时目录，退出码 `0`）· [M12 合成服务配置示例](../examples/serve-telegram-m12.synthetic.yaml) · [M12 合成 Koipy 目录样例](../examples/koipy-m12-bot.synthetic.yaml)。
-- **A15 启动与隔离**：`internal/config/telegram_serve.go` 与 `internal/config/serve.go` 定义默认关闭的严格 `telegram` 配置契约、环境变量隔离密钥、分域 HMAC（绝不从 Bot Token 派生）、M08 关闭时独立隔离库校验及后端可选能力字段；`internal/store/telegram.go` 与增量 schema v4 → v5 新增脱敏游标及四类收据表（含 schema v5 新增 `telegram_origin_receipts`，对既有 v1–v4 库 100% 兼容升级）；`internal/telegram/client.go` 与 `service.go` 实现受限 6 方法 Bot API 客户端（零 `deleteWebhook`/`setMyCommands`/`getFile`、禁 3xx 重定向、校验 `ok` 信封）、`Service.Start` 只读 Bot 预检阶段 Fail-Closed 零写拒启与有序停机；`cmd/koigo/serve.go` 复用单实例锁、单次共享 `RecoverOnStartup` 与既有服务生命周期。
+- **文档与合成样例**：[v0.3.4 M12 使用与回环演示说明](v0.3.4-m12-usage.md)（已补充 §1.3 进程共享启动与 `Service.Start` 只读 Bot 预检边界澄清、schema v4 → v5 历史孤儿兼容及 R01–R06 说明）· [M12 本机回环演示程序](../examples/v034-m12-bot-demo/main.go)（仓库根目录直接运行 `go run ./examples/v034-m12-bot-demo`，自动清理 `0700` 临时目录，退出码 `0`）· [M12 合成服务配置示例](../examples/serve-telegram-m12.synthetic.yaml) · [M12 合成 Koipy 目录样例](../examples/koipy-m12-bot.synthetic.yaml)。
+- **A15 启动与隔离**：`internal/config/telegram_serve.go` 与 `internal/config/serve.go` 定义默认关闭的严格 `telegram` 配置契约、环境变量隔离密钥、分域 HMAC（绝不从 Bot Token 派生）、M08 关闭时独立隔离库校验及后端可选能力字段；`internal/store/telegram.go` 与增量 schema v4 → v5 新增脱敏游标及四类收据表（schema 维持 v5，`TryClaimTelegramOriginReceiptWithLegacyScopes` 原子兼容真实 v4 升级库历史孤儿会话）；`internal/telegram/client.go` 与 `service.go` 实现受限 6 方法 Bot API 客户端（零 `deleteWebhook`/`setMyCommands`/`getFile`、禁 3xx 重定向、校验 `ok` 信封、显式区分 `ErrUncertainResponse`/`FromTelegramEnvelope`/`IsExplicitTelegramRejection`）、`Service.Start` 只读 Bot 预检阶段 Fail-Closed 零写拒启与有序停机；`cmd/koigo/serve.go` 复用单实例锁、单次共享 `RecoverOnStartup` 与既有服务生命周期。
 - **A16 身份与命令**：`internal/telegram/identity.go`、`entities.go`、`commands.go` 实现无损 64 位大 UID / 负群 ID / 话题提取与 **R01 私聊话题（`message_thread_id`）全链路隔离**（出站回复、私聊 `/id`、按钮绑定与待补充文本输入匹配）、严格 `from` 归属（阻断匿名管理员 `sender_chat`、频道、其他 Bot 与转发伪造）、UTF-16 实体切片与 `@ownbot`/`@otherbot`/`@ownbot?d=8` 处理、`/start`、游客与授权动态 `/help`、私聊/群聊隐私边界 `/id`、脱敏 `/version`/`/about`、纯文本 `text_only` `/notice` 及 M09 候选预览（管理员不可读他人私人规则，群聊私人规则引导私聊且不自动私发）。
-- **A17 更新、会话与 R02–R05 加固**：`internal/telegram/poller.go`、`session.go` 与 `internal/telegram/fakeapi` 实现单一长轮询协程、**R02 延迟连续前缀确认与非终态（`in_flight`/`accepted`）启动回卷恢复（`MinIncompleteTelegramUpdateID`、零更新明文）**、**R05 长时静默（默认 `>= 7d`）请求前主动 `offset=0` 重锚及 `fakeapi.Server` 协议级严格 offset 校验（零预投递丢弃、零负 offset）**、429 `retry_after` 与瞬时故障退避、`update_id`/`callback_query.id`/业务逻辑键三层独立去重与 **R03 跨重启原子原始消息去重（`telegram_origin_receipts`、区分已确认/已失效/投递前失败/`delivery_unknown` 及有界清理）**、**R04 诚实即时 `<1s` 回调应答（`正在更新面板…`）、429 合并面板编辑恢复（实时 M07 授权与 TTL 复检）、不可恢复显式失败单次替代面板/安全退出与 `delivery_unknown` 隔离**、`<= 64` 字节签名不透明回调令牌、3 页交互面板、错人/旧版/跨话题拒绝（原面板零变更）、并发双击单胜者 CAS（止于 `confirmed_preview`，“暂未提交”）、同用户并行独立会话、同库重启失效与 7 表面零明文泄露审计（`tasks=0`、`quota_daily=0`）。
+- **A17 更新、会话与 R02–R06 加固**：`internal/telegram/poller.go`、`session.go`、`commands.go` 与 `internal/telegram/fakeapi` 实现单一长轮询协程、**R02 延迟连续前缀确认与非终态（`in_flight`/`accepted`）启动回卷恢复（`MinIncompleteTelegramUpdateID`、零更新明文）**、**R05 长时静默（默认 `>= 7d`）请求前主动 `offset=0` 重锚与首个收敛连续前缀直接锚定（即使低位已含终态收据，跨 >100 批绝不回跳旧高游标，零预投递丢弃、零负 offset）**、**R06 初始 `sendMessage` 显式 `429 retry_after` 有界可取消恢复（实时 M07 授权/TTL/origin 状态复检、不阻塞无关 `<1s` 并发回调、重试耗尽向轮询器传播 `retry_after`）**、`update_id`/`callback_query.id`/业务逻辑键三层独立去重与 **R03 跨重启原子原始消息去重及真实 v4 → v5 升级库历史孤儿保护（零 schema 递增、兼容 v4 归零私聊话题且保 v5 隔离、区分已确认/已失效/投递前显式 4xx 失败/`delivery_unknown` 及有界清理）**、**R04 严格三态投递分类（`ErrUncertainResponse`/200 `result:null`/非 JSON 代理 429/5xx 网关错误/EOF 一律归为 `delivery_unknown`，零重试、零替代面板，后续点击先于版本检查返回诚实锁定提示）、诚实即时 `<1s` 回调应答（`正在更新面板…`）、显式 429 合并面板编辑恢复与不可恢复显式 4xx 失败单次替代面板/安全退出**、`<= 64` 字节签名不透明回调令牌、3 页交互面板、错人/旧版/跨话题拒绝（原面板零变更）、并发双击单胜者 CAS（止于 `confirmed_preview`，“暂未提交”）、同用户并行独立会话、同库重启失效与 7 表面零明文泄露审计（`tasks=0`、`quota_daily=0`）。
 
 ## v0.3.3 历史交接（M09–M11 已通过综合独立验收）
 

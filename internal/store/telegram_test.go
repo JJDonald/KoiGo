@@ -2312,3 +2312,622 @@ func TestTelegramPruneExpiredReceiptsBoundedAndSafe(t *testing.T) {
 		t.Fatalf("remaining prune with default cap = %d (err=%v), want 20", rest, err)
 	}
 }
+
+func TestTelegramOriginClaimLegacyV4UpgradeProtection(t *testing.T) {
+	ctx := context.Background()
+	privDir := filepath.Join(t.TempDir(), "tg_v4_legacy_origin")
+	if err := os.Mkdir(privDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chmod(privDir, 0o700)
+	dbPath := filepath.Join(privDir, "koigo.db")
+
+	_, dk := mustRandomKeyB64(t, 32)
+	_, ik := mustRandomKeyB64(t, 32)
+	kr, err := NewCryptoKeyRing(dk, ik)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const (
+		canaryBotToken   = "900000002:CANARY_V4_BOT_TOKEN_98765"
+		canaryUID        = "9007199254740993"
+		canaryOtherUID   = "9007199254740994"
+		canaryChatID     = "9007199254740993"
+		canarySubURL     = "https://sub.example.invalid/v4-r03?token=CANARY_V4_URL_SECRET"
+		canaryRuleName   = "CANARY_V4_PRIVATE_RULE"
+		canaryOriginText = "/speed CANARY_V4_RAW_CMD_TEXT"
+	)
+
+	botKeyHash := kr.IndexHMAC("tg:bot", canaryBotToken)
+	otherBotKeyHash := kr.IndexHMAC("tg:bot", "other-bot-synthetic")
+	ownerID := "tg:id_v4_r03_owner"
+	otherOwnerID := "tg:id_v4_r03_other"
+
+	scopeFor := func(uid, chat, thread, msg string) string {
+		return kr.IndexHMAC("tg:scope", botKeyHash, uid, chat, thread, msg)
+	}
+	originFor := func(chat, thread, msg string) string {
+		return kr.IndexHMAC("tg:origin", botKeyHash, chat, thread, msg)
+	}
+	logicalFor := func(tag string) string {
+		return kr.IndexHMAC("tg:logical", botKeyHash, ownerID, canarySubURL, canaryRuleName, tag)
+	}
+
+	t0 := time.Date(2026, 12, 13, 1, 0, 0, 0, time.UTC)
+
+	// 1. Build a genuine schema-v4 DB using schemaMigrations[:4] ONLY (no telegram_origin_receipts table).
+	rawDB, err := sql.Open("sqlite", "file:"+filepath.ToSlash(dbPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `PRAGMA foreign_keys = ON;`); err != nil {
+		t.Fatal(err)
+	}
+	if err := runMigrationSet(ctx, rawDB, schemaMigrations[:4]); err != nil {
+		t.Fatalf("apply schemaMigrations[:4]: %v", err)
+	}
+
+	var preVer, originTblCnt int
+	if err := rawDB.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&preVer); err != nil || preVer != 4 {
+		t.Fatalf("expected schema version 4 before upgrade, got ver=%d err=%v", preVer, err)
+	}
+	if err := rawDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='telegram_origin_receipts'`).Scan(&originTblCnt); err != nil || originTblCnt != 0 {
+		t.Fatalf("expected telegram_origin_receipts to NOT exist in schema v4, got cnt=%d err=%v", originTblCnt, err)
+	}
+
+	insertLegacyV4 := func(bot, sessID, own, sc string, rev int64, state, lk, deliv string, exp, created, updated time.Time) {
+		t.Helper()
+		if _, err := rawDB.ExecContext(ctx,
+			`INSERT INTO telegram_session_receipts(
+			     bot_key_hash, session_id, owner_id, scope_hash, revision, state,
+			     logical_key_hash, delivery_status, expires_at, created_at, updated_at
+			 ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			bot, sessID, own, sc, rev, state, lk, deliv,
+			timeToUnixMilliOrZero(exp), timeToUnixMilliOrZero(created), timeToUnixMilliOrZero(updated),
+		); err != nil {
+			t.Fatalf("seed v4 session %s: %v", sessID, err)
+		}
+	}
+
+	// Case 1: Legacy v4 confirmed_preview (msg 1300).
+	scopeConf1300 := scopeFor(canaryUID, canaryChatID, "0", "1300")
+	originConf1300 := originFor(canaryChatID, "0", "1300")
+	lkConf1300 := logicalFor("msg1300")
+	insertLegacyV4(botKeyHash, "sess_v4_conf_1300", ownerID, scopeConf1300, 3,
+		TelegramSessionStateConfirmedPreview, lkConf1300, TelegramDeliverySent,
+		t0.Add(10*time.Minute), t0, t0.Add(2*time.Minute))
+
+	// Case 1b: Legacy v4 confirmed_preview tested via backwards-compatible TryClaimTelegramOriginReceipt (msg 1302).
+	scopeConfCompat := scopeFor(canaryUID, canaryChatID, "0", "1302")
+	originConfCompat := originFor(canaryChatID, "0", "1302")
+	lkConfCompat := logicalFor("msg1302")
+	insertLegacyV4(botKeyHash, "sess_v4_conf_compat", ownerID, scopeConfCompat, 2,
+		TelegramSessionStateConfirmedPreview, lkConfCompat, TelegramDeliverySent,
+		t0.Add(10*time.Minute), t0, t0.Add(time.Minute))
+
+	// Case 2: Legacy v4 restart_invalidated, terminal states (cancelled/expired/superseded),
+	// and an active draft invalidated on startup (msgs 1310..1314).
+	scopeRestart := scopeFor(canaryUID, canaryChatID, "0", "1310")
+	originRestart := originFor(canaryChatID, "0", "1310")
+	insertLegacyV4(botKeyHash, "sess_v4_restart_1310", ownerID, scopeRestart, 2,
+		TelegramSessionStateRestartInvalidated, "", TelegramDeliverySent,
+		t0.Add(10*time.Minute), t0, t0.Add(time.Minute))
+
+	scopeActivePreUpgrade := scopeFor(canaryUID, canaryChatID, "0", "1311")
+	originActivePreUpgrade := originFor(canaryChatID, "0", "1311")
+	insertLegacyV4(botKeyHash, "sess_v4_active_1311", ownerID, scopeActivePreUpgrade, 1,
+		TelegramSessionStateAwaitingConfirm, "", TelegramDeliverySent,
+		t0.Add(10*time.Minute), t0, t0.Add(time.Minute))
+
+	legacyTerminalCases := []struct {
+		state  string
+		msgID  string
+		sessID string
+		scope  string
+		origin string
+	}{
+		{TelegramSessionStateCancelled, "1312", "sess_v4_cancelled_1312", scopeFor(canaryUID, canaryChatID, "0", "1312"), originFor(canaryChatID, "0", "1312")},
+		{TelegramSessionStateExpired, "1313", "sess_v4_expired_1313", scopeFor(canaryUID, canaryChatID, "0", "1313"), originFor(canaryChatID, "0", "1313")},
+		{TelegramSessionStateSuperseded, "1314", "sess_v4_superseded_1314", scopeFor(canaryUID, canaryChatID, "0", "1314"), originFor(canaryChatID, "0", "1314")},
+	}
+	for _, tc := range legacyTerminalCases {
+		insertLegacyV4(botKeyHash, tc.sessID, ownerID, tc.scope, 2,
+			tc.state, "", TelegramDeliveryFailed,
+			t0.Add(10*time.Minute), t0, t0.Add(time.Minute))
+	}
+
+	// Dedicated scope for bot & owner isolation assertions so Case 1 scope counts remain pure (1,1,1).
+	scopeIsolation := scopeFor(canaryUID, canaryChatID, "0", "1319")
+	originIsolation := originFor(canaryChatID, "0", "1319")
+	insertLegacyV4(botKeyHash, "sess_v4_iso_1319", ownerID, scopeIsolation, 2,
+		TelegramSessionStateConfirmedPreview, logicalFor("iso1319"), TelegramDeliverySent,
+		t0.Add(10*time.Minute), t0, t0.Add(time.Minute))
+
+	// Case 3: Legacy v4 delivery_unknown (msg 1320).
+	scopeUnknown := scopeFor(canaryUID, canaryChatID, "0", "1320")
+	originUnknown := originFor(canaryChatID, "0", "1320")
+	insertLegacyV4(botKeyHash, "sess_v4_unknown_1320", ownerID, scopeUnknown, 1,
+		TelegramSessionStateSelecting, "", TelegramDeliveryUnknown,
+		t0.Add(10*time.Minute), t0, t0.Add(time.Minute))
+
+	// Case 4: Legacy v4 rev-1 pre-delivery failed (msg 1330).
+	scopeFailedRev1 := scopeFor(canaryUID, canaryChatID, "0", "1330")
+	originFailedRev1 := originFor(canaryChatID, "0", "1330")
+	insertLegacyV4(botKeyHash, "sess_v4_fail_rev1_1330", ownerID, scopeFailedRev1, 1,
+		TelegramSessionStateSelecting, "", TelegramDeliveryFailed,
+		t0.Add(10*time.Minute), t0, t0.Add(time.Minute))
+
+	// Case 5: Legacy v4 private chat where v4 zeroed topic 77 to 0 (msg 1340).
+	scopePrivV4Zeroed := scopeFor(canaryUID, canaryChatID, "0", "1340")
+	scopePrivV5Topic77 := scopeFor(canaryUID, canaryChatID, "77", "1340")
+	originPrivV5Topic77 := originFor(canaryChatID, "77", "1340")
+	lkPrivV4 := logicalFor("msg1340_priv_topic77")
+	insertLegacyV4(botKeyHash, "sess_v4_priv_zeroed_1340", ownerID, scopePrivV4Zeroed, 2,
+		TelegramSessionStateConfirmedPreview, lkPrivV4, TelegramDeliverySent,
+		t0.Add(10*time.Minute), t0, t0.Add(time.Minute))
+
+	// Priority ordering cases (multiple legacy rows in the same scope).
+	// P1: older confirmed_preview beats newer delivery_unknown & newest rev-1 failed.
+	scopeP1 := scopeFor(canaryUID, canaryChatID, "0", "1351")
+	originP1 := originFor(canaryChatID, "0", "1351")
+	lkP1 := logicalFor("prio_p1")
+	insertLegacyV4(botKeyHash, "sess_v4_p1_conf", ownerID, scopeP1, 2,
+		TelegramSessionStateConfirmedPreview, lkP1, TelegramDeliverySent,
+		t0.Add(10*time.Minute), t0, t0)
+	insertLegacyV4(botKeyHash, "sess_v4_p1_unk", ownerID, scopeP1, 1,
+		TelegramSessionStateSelecting, "", TelegramDeliveryUnknown,
+		t0.Add(10*time.Minute), t0, t0.Add(5*time.Second))
+	insertLegacyV4(botKeyHash, "sess_v4_p1_fail", ownerID, scopeP1, 1,
+		TelegramSessionStateSelecting, "", TelegramDeliveryFailed,
+		t0.Add(10*time.Minute), t0, t0.Add(10*time.Second))
+
+	// P2: older delivery_unknown beats newer restart_invalidated & newest rev-1 failed.
+	scopeP2 := scopeFor(canaryUID, canaryChatID, "0", "1352")
+	originP2 := originFor(canaryChatID, "0", "1352")
+	insertLegacyV4(botKeyHash, "sess_v4_p2_unk", ownerID, scopeP2, 1,
+		TelegramSessionStateSelecting, "", TelegramDeliveryUnknown,
+		t0.Add(10*time.Minute), t0, t0)
+	insertLegacyV4(botKeyHash, "sess_v4_p2_rst", ownerID, scopeP2, 2,
+		TelegramSessionStateRestartInvalidated, "", TelegramDeliverySent,
+		t0.Add(10*time.Minute), t0, t0.Add(5*time.Second))
+	insertLegacyV4(botKeyHash, "sess_v4_p2_fail", ownerID, scopeP2, 1,
+		TelegramSessionStateSelecting, "", TelegramDeliveryFailed,
+		t0.Add(10*time.Minute), t0, t0.Add(10*time.Second))
+
+	// P3: older restart_invalidated beats newer active sent & newest rev-1 failed.
+	scopeP3 := scopeFor(canaryUID, canaryChatID, "0", "1353")
+	originP3 := originFor(canaryChatID, "0", "1353")
+	insertLegacyV4(botKeyHash, "sess_v4_p3_rst", ownerID, scopeP3, 2,
+		TelegramSessionStateRestartInvalidated, "", TelegramDeliverySent,
+		t0.Add(10*time.Minute), t0, t0)
+	insertLegacyV4(botKeyHash, "sess_v4_p3_sent", ownerID, scopeP3, 1,
+		TelegramSessionStateSelecting, "", TelegramDeliverySent,
+		t0.Add(10*time.Minute), t0, t0.Add(5*time.Second))
+	insertLegacyV4(botKeyHash, "sess_v4_p3_fail", ownerID, scopeP3, 1,
+		TelegramSessionStateSelecting, "", TelegramDeliveryFailed,
+		t0.Add(10*time.Minute), t0, t0.Add(10*time.Second))
+
+	// P4: older active sent beats newest rev-1 failed.
+	scopeP4 := scopeFor(canaryUID, canaryChatID, "0", "1354")
+	originP4 := originFor(canaryChatID, "0", "1354")
+	insertLegacyV4(botKeyHash, "sess_v4_p4_sent", ownerID, scopeP4, 1,
+		TelegramSessionStateAwaitingConfirm, "", TelegramDeliverySent,
+		t0.Add(10*time.Minute), t0, t0)
+	insertLegacyV4(botKeyHash, "sess_v4_p4_fail", ownerID, scopeP4, 1,
+		TelegramSessionStateSelecting, "", TelegramDeliveryFailed,
+		t0.Add(10*time.Minute), t0, t0.Add(10*time.Second))
+
+	// P5: older active rev=2 failed is NOT reclaimable and beats newest rev=1 failed.
+	scopeP5 := scopeFor(canaryUID, canaryChatID, "0", "1355")
+	originP5 := originFor(canaryChatID, "0", "1355")
+	insertLegacyV4(botKeyHash, "sess_v4_p5_rev2fail", ownerID, scopeP5, 2,
+		TelegramSessionStateSelecting, "", TelegramDeliveryFailed,
+		t0.Add(10*time.Minute), t0, t0)
+	insertLegacyV4(botKeyHash, "sess_v4_p5_rev1fail", ownerID, scopeP5, 1,
+		TelegramSessionStateSelecting, "", TelegramDeliveryFailed,
+		t0.Add(10*time.Minute), t0, t0.Add(10*time.Second))
+
+	// Concurrent race legacy rows (msg 1360 confirmed, msg 1361 rev-1 failed).
+	scopeRaceConf := scopeFor(canaryUID, canaryChatID, "0", "1360")
+	originRaceConf := originFor(canaryChatID, "0", "1360")
+	lkRaceConf := logicalFor("race_conf")
+	insertLegacyV4(botKeyHash, "sess_v4_race_conf", ownerID, scopeRaceConf, 2,
+		TelegramSessionStateConfirmedPreview, lkRaceConf, TelegramDeliverySent,
+		t0.Add(10*time.Minute), t0, t0)
+
+	scopeRaceFail := scopeFor(canaryUID, canaryChatID, "0", "1361")
+	originRaceFail := originFor(canaryChatID, "0", "1361")
+	insertLegacyV4(botKeyHash, "sess_v4_race_fail", ownerID, scopeRaceFail, 1,
+		TelegramSessionStateSelecting, "", TelegramDeliveryFailed,
+		t0.Add(10*time.Minute), t0, t0)
+
+	if err := rawDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chmod(dbPath, 0o600)
+
+	// 2. Upgrade v4 -> v5 via Open.
+	st, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open upgrading v4 -> v5: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+	ver, err := st.SchemaVersion(ctx)
+	if err != nil || ver != 5 {
+		t.Fatalf("SchemaVersion = %d (err=%v), want 5", ver, err)
+	}
+	assertSchemaV5ObjectsExist(t, ctx, st)
+
+	tClaim := t0.Add(30 * time.Minute)
+	makeClaimPair := func(bot, own, origKey, sc, sessID string) (TelegramOriginReceipt, TelegramSessionReceipt) {
+		o := TelegramOriginReceipt{
+			BotKeyHash:     bot,
+			OriginKeyHash:  origKey,
+			OwnerID:        own,
+			ScopeHash:      sc,
+			SessionID:      sessID,
+			State:          TelegramSessionStateSelecting,
+			DeliveryStatus: TelegramDeliveryPending,
+			ExpiresAt:      tClaim.Add(5 * time.Minute),
+			CreatedAt:      tClaim,
+			UpdatedAt:      tClaim,
+		}
+		s := TelegramSessionReceipt{
+			BotKeyHash:     bot,
+			SessionID:      sessID,
+			OwnerID:        own,
+			ScopeHash:      sc,
+			Revision:       1,
+			State:          TelegramSessionStateSelecting,
+			DeliveryStatus: TelegramDeliveryPending,
+			ExpiresAt:      tClaim.Add(5 * time.Minute),
+			CreatedAt:      tClaim,
+			UpdatedAt:      tClaim,
+		}
+		return o, s
+	}
+
+	// Input validation on legacyScopeHashes: raw URL/path/whitespace/overlong rejected with zero writes.
+	for _, badLegacy := range []string{
+		canarySubURL,
+		"/bot" + canaryBotToken + "/sendMessage",
+		canaryOriginText,
+		"   ",
+		string(bytes.Repeat([]byte("a"), maxTelegramTokenLen+1)),
+	} {
+		oBad, sBad := makeClaimPair(botKeyHash, ownerID, originConf1300, scopeConf1300, "sess_v5_bad_legacy")
+		if _, _, err := st.TryClaimTelegramOriginReceiptWithLegacyScopes(ctx, oBad, sBad, []string{badLegacy}); !errors.Is(err, ErrInvalidTelegramReceipt) {
+			t.Fatalf("expected ErrInvalidTelegramReceipt for legacyScopeHash %q, got %v", badLegacy, err)
+		}
+	}
+	if _, found, err := st.GetTelegramOriginReceipt(ctx, botKeyHash, originConf1300); err != nil || found {
+		t.Fatalf("rejected legacyScopeHashes call wrote origin receipt: found=%v err=%v", found, err)
+	}
+
+	// --- Case 1: Legacy v4 confirmed_preview -> claimed=false, protective backfill, counts=(1,1,1) ---
+	o1, s1 := makeClaimPair(botKeyHash, ownerID, originConf1300, scopeConf1300, "sess_v5_dup_1300")
+	claimed, existing, err := st.TryClaimTelegramOriginReceiptWithLegacyScopes(ctx, o1, s1, []string{"", scopeConf1300})
+	if err != nil || claimed {
+		t.Fatalf("Case 1 (v4 confirmed_preview): claimed=%v err=%v, want false/nil", claimed, err)
+	}
+	if existing.State != TelegramSessionStateConfirmedPreview ||
+		existing.LogicalKeyHash != lkConf1300 ||
+		existing.SessionID != "sess_v4_conf_1300" ||
+		existing.OriginKeyHash != originConf1300 ||
+		existing.ScopeHash != scopeConf1300 ||
+		existing.DeliveryStatus != TelegramDeliverySent {
+		t.Fatalf("Case 1 unexpected existing backfilled origin: %+v", existing)
+	}
+	gotOrig1, found, err := st.GetTelegramOriginReceipt(ctx, botKeyHash, originConf1300)
+	if err != nil || !found || gotOrig1.State != TelegramSessionStateConfirmedPreview || gotOrig1.LogicalKeyHash != lkConf1300 || gotOrig1.SessionID != "sess_v4_conf_1300" {
+		t.Fatalf("Case 1 backfilled origin missing/mismatched: %+v found=%v err=%v", gotOrig1, found, err)
+	}
+	if _, dupSessFound, _ := st.GetTelegramSessionReceipt(ctx, botKeyHash, "sess_v5_dup_1300"); dupSessFound {
+		t.Fatalf("Case 1 leaked duplicate session receipt")
+	}
+	tot1, conf1, lk1, err := st.CountTelegramSessionsByScope(ctx, botKeyHash, scopeConf1300)
+	if err != nil || tot1 != 1 || conf1 != 1 || lk1 != 1 {
+		t.Fatalf("Case 1 CountTelegramSessionsByScope = (%d,%d,%d,err=%v), want (1,1,1,nil)", tot1, conf1, lk1, err)
+	}
+
+	// Case 1b: Backwards-compatible TryClaimTelegramOriginReceipt delegates and protects v4 confirmed_preview too.
+	o1b, s1b := makeClaimPair(botKeyHash, ownerID, originConfCompat, scopeConfCompat, "sess_v5_dup_compat")
+	claimed, existing, err = st.TryClaimTelegramOriginReceipt(ctx, o1b, s1b)
+	if err != nil || claimed || existing.State != TelegramSessionStateConfirmedPreview || existing.LogicalKeyHash != lkConfCompat {
+		t.Fatalf("Case 1b compat TryClaimTelegramOriginReceipt: claimed=%v existing=%+v err=%v", claimed, existing, err)
+	}
+
+	// --- Case 2: Legacy v4 restart_invalidated & terminal states (cancelled/expired/superseded) ---
+	o2, s2 := makeClaimPair(botKeyHash, ownerID, originRestart, scopeRestart, "sess_v5_dup_restart")
+	claimed, existing, err = st.TryClaimTelegramOriginReceiptWithLegacyScopes(ctx, o2, s2, nil)
+	if err != nil || claimed || existing.State != TelegramSessionStateRestartInvalidated || existing.SessionID != "sess_v4_restart_1310" {
+		t.Fatalf("Case 2 (v4 restart_invalidated): claimed=%v existing=%+v err=%v", claimed, existing, err)
+	}
+	for _, tc := range legacyTerminalCases {
+		oT, sT := makeClaimPair(botKeyHash, ownerID, tc.origin, tc.scope, "sess_v5_dup_"+tc.state)
+		cT, exT, errT := st.TryClaimTelegramOriginReceiptWithLegacyScopes(ctx, oT, sT, nil)
+		if errT != nil || cT || exT.State != tc.state || exT.SessionID != tc.sessID {
+			t.Fatalf("Case 2 terminal (%s): claimed=%v existing=%+v err=%v", tc.state, cT, exT, errT)
+		}
+	}
+
+	// Priority ordering P4 and P5 must be checked BEFORE startup invalidation converts active drafts.
+	oP4, sP4 := makeClaimPair(botKeyHash, ownerID, originP4, scopeP4, "sess_v5_p4")
+	claimed, existing, err = st.TryClaimTelegramOriginReceiptWithLegacyScopes(ctx, oP4, sP4, nil)
+	if err != nil || claimed || existing.SessionID != "sess_v4_p4_sent" || existing.DeliveryStatus != TelegramDeliverySent {
+		t.Fatalf("Priority P4 (active sent beats rev-1 failed): claimed=%v existing=%+v err=%v", claimed, existing, err)
+	}
+
+	oP5, sP5 := makeClaimPair(botKeyHash, ownerID, originP5, scopeP5, "sess_v5_p5")
+	claimed, existing, err = st.TryClaimTelegramOriginReceiptWithLegacyScopes(ctx, oP5, sP5, nil)
+	if err != nil || claimed || existing.SessionID != "sess_v4_p5_rev2fail" {
+		t.Fatalf("Priority P5 (active rev-2 failed blocks reclaim over rev-1 failed): claimed=%v existing=%+v err=%v", claimed, existing, err)
+	}
+
+	// Priority P1, P2, P3.
+	oP1, sP1 := makeClaimPair(botKeyHash, ownerID, originP1, scopeP1, "sess_v5_p1")
+	claimed, existing, err = st.TryClaimTelegramOriginReceiptWithLegacyScopes(ctx, oP1, sP1, nil)
+	if err != nil || claimed || existing.SessionID != "sess_v4_p1_conf" || existing.State != TelegramSessionStateConfirmedPreview || existing.LogicalKeyHash != lkP1 {
+		t.Fatalf("Priority P1 (confirmed_preview beats unknown & failed): claimed=%v existing=%+v err=%v", claimed, existing, err)
+	}
+	oP2, sP2 := makeClaimPair(botKeyHash, ownerID, originP2, scopeP2, "sess_v5_p2")
+	claimed, existing, err = st.TryClaimTelegramOriginReceiptWithLegacyScopes(ctx, oP2, sP2, nil)
+	if err != nil || claimed || existing.SessionID != "sess_v4_p2_unk" || existing.DeliveryStatus != TelegramDeliveryUnknown {
+		t.Fatalf("Priority P2 (delivery_unknown beats restart_invalidated & failed): claimed=%v existing=%+v err=%v", claimed, existing, err)
+	}
+	oP3, sP3 := makeClaimPair(botKeyHash, ownerID, originP3, scopeP3, "sess_v5_p3")
+	claimed, existing, err = st.TryClaimTelegramOriginReceiptWithLegacyScopes(ctx, oP3, sP3, nil)
+	if err != nil || claimed || existing.SessionID != "sess_v4_p3_rst" || existing.State != TelegramSessionStateRestartInvalidated {
+		t.Fatalf("Priority P3 (restart_invalidated beats active sent & failed): claimed=%v existing=%+v err=%v", claimed, existing, err)
+	}
+
+	// --- Case 3: Legacy v4 delivery_unknown -> claimed=false, never blind-resends ---
+	o3, s3 := makeClaimPair(botKeyHash, ownerID, originUnknown, scopeUnknown, "sess_v5_dup_unknown")
+	claimed, existing, err = st.TryClaimTelegramOriginReceiptWithLegacyScopes(ctx, o3, s3, nil)
+	if err != nil || claimed || existing.DeliveryStatus != TelegramDeliveryUnknown || existing.SessionID != "sess_v4_unknown_1320" {
+		t.Fatalf("Case 3 (v4 delivery_unknown): claimed=%v existing=%+v err=%v", claimed, existing, err)
+	}
+
+	// --- Case 4: Legacy v4 rev-1 pre-delivery failed -> claimed=true, clean reclaim ---
+	o4, s4 := makeClaimPair(botKeyHash, ownerID, originFailedRev1, scopeFailedRev1, "sess_v5_reclaim_1330")
+	claimed, existing, err = st.TryClaimTelegramOriginReceiptWithLegacyScopes(ctx, o4, s4, nil)
+	if err != nil || !claimed || existing.OriginKeyHash != "" {
+		t.Fatalf("Case 4 (v4 rev-1 failed reclaim): claimed=%v existing=%+v err=%v", claimed, existing, err)
+	}
+	gotOrig4, found, err := st.GetTelegramOriginReceipt(ctx, botKeyHash, originFailedRev1)
+	if err != nil || !found || gotOrig4.SessionID != "sess_v5_reclaim_1330" || gotOrig4.DeliveryStatus != TelegramDeliveryPending {
+		t.Fatalf("Case 4 reclaimed origin mismatch: %+v found=%v err=%v", gotOrig4, found, err)
+	}
+	// Duplicate immediately after reclaim must fail.
+	o4Dup, s4Dup := makeClaimPair(botKeyHash, ownerID, originFailedRev1, scopeFailedRev1, "sess_v5_reclaim_1330_dup")
+	if claimed, existing, err := st.TryClaimTelegramOriginReceiptWithLegacyScopes(ctx, o4Dup, s4Dup, nil); err != nil || claimed || existing.SessionID != "sess_v5_reclaim_1330" {
+		t.Fatalf("Case 4 duplicate after reclaim should fail: claimed=%v existing=%+v err=%v", claimed, existing, err)
+	}
+	tot4, conf4, lk4, err := st.CountTelegramSessionsByScope(ctx, botKeyHash, scopeFailedRev1)
+	if err != nil || tot4 != 1 || conf4 != 0 || lk4 != 0 {
+		t.Fatalf("Case 4 CountTelegramSessionsByScope after clean reclaim = (%d,%d,%d,err=%v), want (1,0,0,nil)", tot4, conf4, lk4, err)
+	}
+
+	// Concurrent 12-way race on legacy v4 confirmed_preview -> 0 winners, all 12 see confirmed_preview!
+	{
+		const racers = 12
+		startCh := make(chan struct{})
+		var wg sync.WaitGroup
+		type resT struct {
+			claimed  bool
+			existing TelegramOriginReceipt
+			err      error
+		}
+		res := make([]resT, racers)
+		for i := 0; i < racers; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				oR, sR := makeClaimPair(botKeyHash, ownerID, originRaceConf, scopeRaceConf, "sess_v5_rc_"+strconv.Itoa(idx))
+				<-startCh
+				c, ex, rErr := st.TryClaimTelegramOriginReceiptWithLegacyScopes(ctx, oR, sR, nil)
+				res[idx] = resT{claimed: c, existing: ex, err: rErr}
+			}(i)
+		}
+		close(startCh)
+		wg.Wait()
+		for i, r := range res {
+			if r.err != nil || r.claimed || r.existing.State != TelegramSessionStateConfirmedPreview || r.existing.LogicalKeyHash != lkRaceConf {
+				t.Fatalf("legacy confirmed race[%d] unexpected: claimed=%v existing=%+v err=%v", i, r.claimed, r.existing, r.err)
+			}
+		}
+		trc, crc, lrc, err := st.CountTelegramSessionsByScope(ctx, botKeyHash, scopeRaceConf)
+		if err != nil || trc != 1 || crc != 1 || lrc != 1 {
+			t.Fatalf("legacy confirmed race scope counts = (%d,%d,%d,err=%v), want (1,1,1,nil)", trc, crc, lrc, err)
+		}
+	}
+
+	// Concurrent 12-way race on legacy v4 rev-1 failed -> strictly 1 winner!
+	{
+		const racers = 12
+		startCh := make(chan struct{})
+		var wg sync.WaitGroup
+		type resT struct {
+			claimed  bool
+			existing TelegramOriginReceipt
+			sessID   string
+			err      error
+		}
+		res := make([]resT, racers)
+		for i := 0; i < racers; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				sid := "sess_v5_rf_" + strconv.Itoa(idx)
+				oR, sR := makeClaimPair(botKeyHash, ownerID, originRaceFail, scopeRaceFail, sid)
+				<-startCh
+				c, ex, rErr := st.TryClaimTelegramOriginReceiptWithLegacyScopes(ctx, oR, sR, nil)
+				res[idx] = resT{claimed: c, existing: ex, sessID: sid, err: rErr}
+			}(i)
+		}
+		close(startCh)
+		wg.Wait()
+		winners := 0
+		var winSess string
+		for i, r := range res {
+			if r.err != nil {
+				t.Fatalf("legacy failed race[%d] err: %v", i, r.err)
+			}
+			if r.claimed {
+				winners++
+				winSess = r.sessID
+			}
+		}
+		if winners != 1 {
+			t.Fatalf("legacy failed race winners = %d, want strictly 1", winners)
+		}
+		for i, r := range res {
+			if !r.claimed && r.existing.SessionID != winSess {
+				t.Fatalf("legacy failed race loser[%d] saw %q, want %q", i, r.existing.SessionID, winSess)
+			}
+		}
+	}
+
+	// Startup invalidation converts remaining active pre-upgrade v4 draft (1311) to restart_invalidated -> never resurrects!
+	if _, err := st.InvalidateActiveTelegramSessionsOnStartup(ctx, botKeyHash, tClaim.Add(time.Minute)); err != nil {
+		t.Fatalf("InvalidateActiveTelegramSessionsOnStartup: %v", err)
+	}
+	o2b, s2b := makeClaimPair(botKeyHash, ownerID, originActivePreUpgrade, scopeActivePreUpgrade, "sess_v5_resurrect_1311")
+	claimed, existing, err = st.TryClaimTelegramOriginReceiptWithLegacyScopes(ctx, o2b, s2b, nil)
+	if err != nil || claimed || existing.State != TelegramSessionStateRestartInvalidated || existing.SessionID != "sess_v4_active_1311" {
+		t.Fatalf("Case 2b (v4 active draft invalidated on startup): claimed=%v existing=%+v err=%v", claimed, existing, err)
+	}
+
+	// --- Case 5: Legacy v4 private chat topic 77 zeroed to 0 + preserved v5 topic isolation ---
+	o5, s5 := makeClaimPair(botKeyHash, ownerID, originPrivV5Topic77, scopePrivV5Topic77, "sess_v5_priv_topic77_dup")
+	claimed, existing, err = st.TryClaimTelegramOriginReceiptWithLegacyScopes(ctx, o5, s5, []string{scopePrivV4Zeroed})
+	if err != nil || claimed {
+		t.Fatalf("Case 5 (v4 zeroed private topic 77): claimed=%v err=%v, want false/nil", claimed, err)
+	}
+	if existing.State != TelegramSessionStateConfirmedPreview ||
+		existing.LogicalKeyHash != lkPrivV4 ||
+		existing.SessionID != "sess_v4_priv_zeroed_1340" ||
+		existing.ScopeHash != scopePrivV4Zeroed ||
+		existing.OriginKeyHash != originPrivV5Topic77 {
+		t.Fatalf("Case 5 unexpected backfilled origin: %+v", existing)
+	}
+	tot5v4, conf5v4, lk5v4, err := st.CountTelegramSessionsByScope(ctx, botKeyHash, scopePrivV4Zeroed)
+	if err != nil || tot5v4 != 1 || conf5v4 != 1 || lk5v4 != 1 {
+		t.Fatalf("Case 5 v4 zeroed scope counts = (%d,%d,%d,err=%v), want (1,1,1,nil)", tot5v4, conf5v4, lk5v4, err)
+	}
+	tot5v5, conf5v5, lk5v5, err := st.CountTelegramSessionsByScope(ctx, botKeyHash, scopePrivV5Topic77)
+	if err != nil || tot5v5 != 0 || conf5v5 != 0 || lk5v5 != 0 {
+		t.Fatalf("Case 5 v5 topic 77 leaked duplicate session: (%d,%d,%d,err=%v), want (0,0,0,nil)", tot5v5, conf5v5, lk5v5, err)
+	}
+
+	// Genuine v5 session in topic 77 (which HAS a telegram_origin_receipts row) MUST NOT block
+	// a distinct v5 origin claim even if its scope_hash is passed in legacyScopeHashes (v5 topic isolation!).
+	scopeV5IsoTopic77 := scopeFor(canaryUID, canaryChatID, "77", "1400")
+	originV5IsoTopic77 := originFor(canaryChatID, "77", "1400")
+	oIso1, sIso1 := makeClaimPair(botKeyHash, ownerID, originV5IsoTopic77, scopeV5IsoTopic77, "sess_v5_iso_topic77")
+	oIso1.State = TelegramSessionStateConfirmedPreview
+	oIso1.LogicalKeyHash = logicalFor("v5_iso_77")
+	oIso1.DeliveryStatus = TelegramDeliverySent
+	sIso1.State = TelegramSessionStateConfirmedPreview
+	sIso1.LogicalKeyHash = logicalFor("v5_iso_77")
+	sIso1.DeliveryStatus = TelegramDeliverySent
+	if claimed, _, err := st.TryClaimTelegramOriginReceiptWithLegacyScopes(ctx, oIso1, sIso1, nil); err != nil || !claimed {
+		t.Fatalf("seed genuine v5 topic 77 session failed: claimed=%v err=%v", claimed, err)
+	}
+
+	scopeV5IsoTopic88 := scopeFor(canaryUID, canaryChatID, "88", "1400")
+	originV5IsoTopic88 := originFor(canaryChatID, "88", "1400")
+	oIso2, sIso2 := makeClaimPair(botKeyHash, ownerID, originV5IsoTopic88, scopeV5IsoTopic88, "sess_v5_iso_topic88")
+	if claimed, existing, err := st.TryClaimTelegramOriginReceiptWithLegacyScopes(ctx, oIso2, sIso2, []string{scopeV5IsoTopic77}); err != nil || !claimed {
+		t.Fatalf("Case 5 v5 topic isolation violated: genuine v5 session blocked distinct v5 origin: claimed=%v existing=%+v err=%v", claimed, existing, err)
+	}
+
+	// --- Case 6: Distinct origin_message_id (1301) claims cleanly & independently ---
+	scopeDistinct1301 := scopeFor(canaryUID, canaryChatID, "0", "1301")
+	originDistinct1301 := originFor(canaryChatID, "0", "1301")
+	o6, s6 := makeClaimPair(botKeyHash, ownerID, originDistinct1301, scopeDistinct1301, "sess_v5_distinct_1301")
+	if claimed, existing, err := st.TryClaimTelegramOriginReceiptWithLegacyScopes(ctx, o6, s6, nil); err != nil || !claimed || existing.OriginKeyHash != "" {
+		t.Fatalf("Case 6 (distinct origin_message_id 1301): claimed=%v existing=%+v err=%v", claimed, existing, err)
+	}
+
+	// Bot & owner isolation: different bot or different owner on same legacy scope_hash must NOT be blocked.
+	oDiffBot, sDiffBot := makeClaimPair(otherBotKeyHash, ownerID, originIsolation, scopeIsolation, "sess_v5_other_bot")
+	if claimed, _, err := st.TryClaimTelegramOriginReceiptWithLegacyScopes(ctx, oDiffBot, sDiffBot, nil); err != nil || !claimed {
+		t.Fatalf("other bot isolation failed: claimed=%v err=%v", claimed, err)
+	}
+	originOtherOwner := kr.IndexHMAC("tg:origin", botKeyHash, canaryOtherUID, "0", "1319")
+	oDiffOwn, sDiffOwn := makeClaimPair(botKeyHash, otherOwnerID, originOtherOwner, scopeIsolation, "sess_v5_other_owner")
+	if claimed, _, err := st.TryClaimTelegramOriginReceiptWithLegacyScopes(ctx, oDiffOwn, sDiffOwn, nil); err != nil || !claimed {
+		t.Fatalf("other owner isolation failed: claimed=%v err=%v", claimed, err)
+	}
+
+	// Scan raw DB + WAL + SHM while open for zero secret/raw UID leakage.
+	forbidden := [][]byte{
+		[]byte(canaryBotToken),
+		[]byte("CANARY_V4_BOT_TOKEN_98765"),
+		[]byte(canaryUID),
+		[]byte(canaryOtherUID),
+		[]byte(canarySubURL),
+		[]byte("CANARY_V4_URL_SECRET"),
+		[]byte(canaryRuleName),
+		[]byte(canaryOriginText),
+		[]byte("CANARY_V4_RAW_CMD_TEXT"),
+	}
+	scanRawFiles := func(stage string) {
+		t.Helper()
+		for _, p := range []string{dbPath, dbPath + "-wal", dbPath + "-shm"} {
+			raw, rErr := os.ReadFile(p)
+			if rErr != nil {
+				continue
+			}
+			for _, marker := range forbidden {
+				if bytes.Contains(raw, marker) {
+					t.Fatalf("[%s] file %s leaked forbidden plaintext marker %q", stage, filepath.Base(p), string(marker))
+				}
+			}
+		}
+	}
+	scanRawFiles("while-open-wal")
+
+	// 3. Close and reopen a second time; verify all protective backfills persist across restart.
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	scanRawFiles("after-first-close")
+
+	st2, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("second Open after v4->v5 upgrade: %v", err)
+	}
+	defer func() { _ = st2.Close() }()
+
+	o1Re, s1Re := makeClaimPair(botKeyHash, ownerID, originConf1300, scopeConf1300, "sess_v5_dup_1300_reopen")
+	if claimed, existing, err := st2.TryClaimTelegramOriginReceiptWithLegacyScopes(ctx, o1Re, s1Re, nil); err != nil || claimed || existing.State != TelegramSessionStateConfirmedPreview || existing.LogicalKeyHash != lkConf1300 {
+		t.Fatalf("Case 1 after second reopen: claimed=%v existing=%+v err=%v", claimed, existing, err)
+	}
+	tot1Re, conf1Re, lk1Re, err := st2.CountTelegramSessionsByScope(ctx, botKeyHash, scopeConf1300)
+	if err != nil || tot1Re != 1 || conf1Re != 1 || lk1Re != 1 {
+		t.Fatalf("Case 1 counts after second reopen = (%d,%d,%d,err=%v), want (1,1,1,nil)", tot1Re, conf1Re, lk1Re, err)
+	}
+
+	o2Re, s2Re := makeClaimPair(botKeyHash, ownerID, originRestart, scopeRestart, "sess_v5_dup_restart_reopen")
+	if claimed, existing, err := st2.TryClaimTelegramOriginReceiptWithLegacyScopes(ctx, o2Re, s2Re, nil); err != nil || claimed || existing.State != TelegramSessionStateRestartInvalidated {
+		t.Fatalf("Case 2 after second reopen: claimed=%v existing=%+v err=%v", claimed, existing, err)
+	}
+
+	o3Re, s3Re := makeClaimPair(botKeyHash, ownerID, originUnknown, scopeUnknown, "sess_v5_dup_unknown_reopen")
+	if claimed, existing, err := st2.TryClaimTelegramOriginReceiptWithLegacyScopes(ctx, o3Re, s3Re, nil); err != nil || claimed || existing.DeliveryStatus != TelegramDeliveryUnknown {
+		t.Fatalf("Case 3 after second reopen: claimed=%v existing=%+v err=%v", claimed, existing, err)
+	}
+
+	o5Re, s5Re := makeClaimPair(botKeyHash, ownerID, originPrivV5Topic77, scopePrivV5Topic77, "sess_v5_priv_topic77_reopen")
+	if claimed, existing, err := st2.TryClaimTelegramOriginReceiptWithLegacyScopes(ctx, o5Re, s5Re, []string{scopePrivV4Zeroed}); err != nil || claimed || existing.State != TelegramSessionStateConfirmedPreview || existing.LogicalKeyHash != lkPrivV4 {
+		t.Fatalf("Case 5 after second reopen: claimed=%v existing=%+v err=%v", claimed, existing, err)
+	}
+
+	if err := st2.Close(); err != nil {
+		t.Fatal(err)
+	}
+	scanRawFiles("after-second-close")
+}

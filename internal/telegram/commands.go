@@ -146,15 +146,15 @@ func isDeferredBuiltinName(normName string) bool {
 	}
 }
 
-func (s *Service) handleMessage(ctx context.Context, msg *Message) (string, bool) {
+func (s *Service) handleMessage(ctx context.Context, msg *Message) (string, bool, time.Duration) {
 	if s.isShuttingDown() {
-		return "", false
+		return "", false, 0
 	}
 	if msg == nil || !msg.IsAccessible() {
-		return store.TelegramUpdateOutcomeIgnored, true
+		return store.TelegramUpdateOutcomeIgnored, true, 0
 	}
 	if msg.Text == "" {
-		return store.TelegramUpdateOutcomeIgnored, true
+		return store.TelegramUpdateOutcomeIgnored, true, 0
 	}
 
 	ext, isCmd := ExtractLeadingCommand(msg.Text, msg.Entities)
@@ -165,7 +165,7 @@ func (s *Service) handleMessage(ctx context.Context, msg *Message) (string, bool
 		if err == nil && actor.Personal && actor.Identity.IsPrivateDM() {
 			return s.handlePendingTextInput(ctx, actor, msg)
 		}
-		return store.TelegramUpdateOutcomeIgnored, true
+		return store.TelegramUpdateOutcomeIgnored, true, 0
 	}
 
 	// Target-bot filtering using verified getMe username (case-insensitive) BEFORE any DB/M07 lookup.
@@ -173,7 +173,7 @@ func (s *Service) handleMessage(ctx context.Context, msg *Message) (string, bool
 		ownBot := strings.TrimPrefix(strings.TrimSpace(s.BotUser().Username), "@")
 		if ownBot == "" || !strings.EqualFold(ext.Head.TargetBot, ownBot) {
 			// Command addressed to another bot -> silently ignore (zero replies, zero M07/DB reads).
-			return store.TelegramUpdateOutcomeIgnored, true
+			return store.TelegramUpdateOutcomeIgnored, true, 0
 		}
 	}
 
@@ -184,16 +184,16 @@ func (s *Service) handleMessage(ctx context.Context, msg *Message) (string, bool
 			return s.handleAnonymousCommandRefusal(ctx, actor, ext.Head.NormName)
 		}
 		// Channel posts, other bots, missing from, or invalid chat bindings are silently ignored.
-		return store.TelegramUpdateOutcomeIgnored, true
+		return store.TelegramUpdateOutcomeIgnored, true, 0
 	}
 
 	// Dispatch built-in basic commands.
 	if isBasicBuiltinCommand(ext.Head.NormName) {
 		if ext.Head.HasTargetWithQuery {
-			_, sendErr := s.sendTextMessage(ctx, actor.Scope,
+			_, sendErr, retryAfter := s.sendTextMessageWithRateLimitRetry(ctx, actor.Scope,
 				"不支持将 @Bot 后缀与查询参数（?k=v）组合使用，请去掉 @Bot 后重试。",
-				nil, true)
-			return s.classifySendOutcome(sendErr, store.TelegramUpdateOutcomeRejected)
+				nil, true, nil)
+			return s.classifySendOutcome(sendErr, store.TelegramUpdateOutcomeRejected, retryAfter)
 		}
 		switch ext.Head.NormName {
 		case "start":
@@ -205,16 +205,16 @@ func (s *Service) handleMessage(ctx context.Context, msg *Message) (string, bool
 		case "version", "about":
 			return s.handleVersionAboutCommand(ctx, actor, ext.Head.NormName)
 		}
-		return store.TelegramUpdateOutcomeIgnored, true
+		return store.TelegramUpdateOutcomeIgnored, true, 0
 	}
 
 	// Route all test, custom catalog, text_only, deferred, and unknown commands via M09 Resolver.
 	return s.handleM09Command(ctx, actor, msg, ext)
 }
 
-func (s *Service) handleAnonymousCommandRefusal(ctx context.Context, actor ExtractedActor, normName string) (string, bool) {
+func (s *Service) handleAnonymousCommandRefusal(ctx context.Context, actor ExtractedActor, normName string) (string, bool, time.Duration) {
 	if !actor.Scope.IsGroup() {
-		return store.TelegramUpdateOutcomeIgnored, true
+		return store.TelegramUpdateOutcomeIgnored, true, 0
 	}
 	var text string
 	if normName == "id" {
@@ -222,27 +222,35 @@ func (s *Service) handleAnonymousCommandRefusal(ctx context.Context, actor Extra
 	} else {
 		text = "匿名管理员或频道代发身份禁止执行指令、读取私人规则或发起测速（管理员身份不构成例外）。\n请切换为真实个人账号后操作。"
 	}
-	_, sendErr := s.sendTextMessage(ctx, actor.Scope, text, nil, true)
-	return s.classifySendOutcome(sendErr, store.TelegramUpdateOutcomeRejected)
+	_, sendErr, retryAfter := s.sendTextMessageWithRateLimitRetry(ctx, actor.Scope, text, nil, true, nil)
+	return s.classifySendOutcome(sendErr, store.TelegramUpdateOutcomeRejected, retryAfter)
 }
 
-func (s *Service) handleStartCommand(ctx context.Context, actor ExtractedActor, ext CommandExtraction) (string, bool) {
+func (s *Service) handleStartCommand(ctx context.Context, actor ExtractedActor, ext CommandExtraction) (string, bool, time.Duration) {
 	if strings.TrimSpace(ext.ArgsText) == "" {
 		return s.handleHelpCommand(ctx, actor)
 	}
 	// Live zero-time M07 subject check even for parameterized /start; NEVER echo raw deep-link args.
 	_, _ = s.authorizer.ResolveSubject(ctx, actor.Identity, time.Time{})
 	text := "当前为 KoiGo M12 基础交互阶段，暂不支持带参数的 /start 深度链接或邀请入口。\n请发送 /help 查看当前可用指令与能力说明。"
-	_, sendErr := s.sendTextMessage(ctx, actor.Scope, text, nil, true)
-	return s.classifySendOutcome(sendErr, store.TelegramUpdateOutcomeCompleted)
+	_, sendErr, retryAfter := s.sendTextMessageWithRateLimitRetry(ctx, actor.Scope, text, nil, true, nil)
+	return s.classifySendOutcome(sendErr, store.TelegramUpdateOutcomeCompleted, retryAfter)
 }
 
-func (s *Service) handleHelpCommand(ctx context.Context, actor ExtractedActor) (string, bool) {
+func (s *Service) handleHelpCommand(ctx context.Context, actor ExtractedActor) (string, bool, time.Duration) {
 	// Live zero-time M07 subject resolution (ALWAYS time.Time{}!).
 	subj, authErr := s.authorizer.ResolveSubject(ctx, actor.Identity, time.Time{})
 	text := s.buildHelpText(actor, subj, authErr)
-	_, sendErr := s.sendTextMessage(ctx, actor.Scope, text, nil, true)
-	return s.classifySendOutcome(sendErr, store.TelegramUpdateOutcomeCompleted)
+	var recheck func(context.Context) bool
+	if authErr == nil && subj.Exists && subj.EffectiveUse {
+		ownerID := subj.OwnerID
+		recheck = func(recheckCtx context.Context) bool {
+			reSubj, rErr := s.authorizer.ResolveSubject(recheckCtx, actor.Identity, time.Time{})
+			return rErr == nil && reSubj.Exists && reSubj.EffectiveUse && reSubj.OwnerID == ownerID
+		}
+	}
+	_, sendErr, retryAfter := s.sendTextMessageWithRateLimitRetry(ctx, actor.Scope, text, nil, true, recheck)
+	return s.classifySendOutcome(sendErr, store.TelegramUpdateOutcomeCompleted, retryAfter)
 }
 
 func (s *Service) buildHelpText(actor ExtractedActor, subj access.ResolvedTelegramSubject, authErr error) string {
@@ -369,7 +377,7 @@ func (s *Service) buildHelpText(actor ExtractedActor, subj access.ResolvedTelegr
 	return truncateRunes(strings.TrimSpace(b.String()), MaxMessageTextRunes)
 }
 
-func (s *Service) handleIDCommand(ctx context.Context, actor ExtractedActor) (string, bool) {
+func (s *Service) handleIDCommand(ctx context.Context, actor ExtractedActor) (string, bool, time.Duration) {
 	// Live zero-time M07 lookup (never fails /id for guests; ensures live consistency).
 	_, _ = s.authorizer.ResolveSubject(ctx, actor.Identity, time.Time{})
 
@@ -381,8 +389,8 @@ func (s *Service) handleIDCommand(ctx context.Context, actor ExtractedActor) (st
 		if threadID := actor.Scope.EffectiveThreadID(); threadID > 0 {
 			fmt.Fprintf(&b, "\n话题 ID：%s", access.FormatTelegramID(threadID))
 		}
-		_, sendErr := s.sendTextMessage(ctx, actor.Scope, b.String(), nil, true)
-		return s.classifySendOutcome(sendErr, store.TelegramUpdateOutcomeCompleted)
+		_, sendErr, retryAfter := s.sendTextMessageWithRateLimitRetry(ctx, actor.Scope, b.String(), nil, true, nil)
+		return s.classifySendOutcome(sendErr, store.TelegramUpdateOutcomeCompleted, retryAfter)
 	}
 
 	if actor.Scope.IsGroup() {
@@ -392,13 +400,13 @@ func (s *Service) handleIDCommand(ctx context.Context, actor ExtractedActor) (st
 			fmt.Fprintf(&b, "话题 ID：%s\n", access.FormatTelegramID(threadID))
 		}
 		b.WriteString("为保护个人隐私，群聊中不公开任何用户的个人 ID。请私聊本机器人发送 /id 查询本人 ID。")
-		_, sendErr := s.sendTextMessage(ctx, actor.Scope, b.String(), nil, true)
-		return s.classifySendOutcome(sendErr, store.TelegramUpdateOutcomeCompleted)
+		_, sendErr, retryAfter := s.sendTextMessageWithRateLimitRetry(ctx, actor.Scope, b.String(), nil, true, nil)
+		return s.classifySendOutcome(sendErr, store.TelegramUpdateOutcomeCompleted, retryAfter)
 	}
-	return store.TelegramUpdateOutcomeIgnored, true
+	return store.TelegramUpdateOutcomeIgnored, true, 0
 }
 
-func (s *Service) handleVersionAboutCommand(ctx context.Context, actor ExtractedActor, normName string) (string, bool) {
+func (s *Service) handleVersionAboutCommand(ctx context.Context, actor ExtractedActor, normName string) (string, bool, time.Duration) {
 	// Live zero-time M07 lookup (available to all personal actors without exposing private info).
 	_, _ = s.authorizer.ResolveSubject(ctx, actor.Identity, time.Time{})
 
@@ -413,8 +421,8 @@ func (s *Service) handleVersionAboutCommand(ctx context.Context, actor Extracted
 		b.WriteString("协议支持：Miaospeed API v1 / v2（正向 WebSocket，默认保护内容，禁止隐式认主与跨用户代操作）。\n")
 		b.WriteString("开源许可摘要：项目依赖 Go 标准库（BSD-3-Clause）、modernc.org/sqlite（BSD-3-Clause）与 gopkg.in/yaml.v3（MIT / Apache-2.0）。")
 	}
-	_, sendErr := s.sendTextMessage(ctx, actor.Scope, b.String(), nil, true)
-	return s.classifySendOutcome(sendErr, store.TelegramUpdateOutcomeCompleted)
+	_, sendErr, retryAfter := s.sendTextMessageWithRateLimitRetry(ctx, actor.Scope, b.String(), nil, true, nil)
+	return s.classifySendOutcome(sendErr, store.TelegramUpdateOutcomeCompleted, retryAfter)
 }
 
 func (s *Service) isEnabledUnboundTextOnlyCommand(normName string) bool {
@@ -436,7 +444,7 @@ func (s *Service) isEnabledUnboundTextOnlyCommand(normName string) bool {
 	return true
 }
 
-func (s *Service) handleM09Command(ctx context.Context, actor ExtractedActor, msg *Message, ext CommandExtraction) (string, bool) {
+func (s *Service) handleM09Command(ctx context.Context, actor ExtractedActor, msg *Message, ext CommandExtraction) (string, bool, time.Duration) {
 	// If `@ownbot?query` was supplied, pass verbatim to M09 Resolver so it rejects cleanly at Step 0
 	// without mis-splitting and without touching M07/private rules.
 	if ext.Head.HasTargetWithQuery {
@@ -455,33 +463,33 @@ func (s *Service) handleM09Command(ctx context.Context, actor ExtractedActor, ms
 		}
 
 		if !s.cfg.IsGroupAllowed(actor.Scope.ChatID) {
-			_, sendErr := s.sendTextMessage(ctx, actor.Scope,
+			_, sendErr, retryAfter := s.sendTextMessageWithRateLimitRetry(ctx, actor.Scope,
 				"群聊测试默认关闭。请切换至本人私聊发送测试指令（本消息内容不会被复制或自动私发）。",
-				nil, true)
-			return s.classifySendOutcome(sendErr, store.TelegramUpdateOutcomeRejected)
+				nil, true, nil)
+			return s.classifySendOutcome(sendErr, store.TelegramUpdateOutcomeRejected, retryAfter)
 		}
 
 		// Allowlisted test group: group allowlist / inviteGroup NEVER grants personal authorization!
 		subj, authErr := s.authorizer.ResolveSubject(ctx, actor.Identity, time.Time{})
 		if authErr != nil {
-			_, sendErr := s.sendTextMessage(ctx, actor.Scope,
+			_, sendErr, retryAfter := s.sendTextMessageWithRateLimitRetry(ctx, actor.Scope,
 				"实时授权校验暂不可用，已按默认拒绝处理。",
-				nil, true)
-			return s.classifySendOutcome(sendErr, store.TelegramUpdateOutcomeRejected)
+				nil, true, nil)
+			return s.classifySendOutcome(sendErr, store.TelegramUpdateOutcomeRejected, retryAfter)
 		}
 		if !subj.Exists || !subj.EffectiveUse {
-			_, sendErr := s.sendTextMessage(ctx, actor.Scope,
+			_, sendErr, retryAfter := s.sendTextMessageWithRateLimitRetry(ctx, actor.Scope,
 				"当前个人账号未获得一般使用授权（测试群白名单与邀请群资格均不授予个人测速权限）。",
-				nil, true)
-			return s.classifySendOutcome(sendErr, store.TelegramUpdateOutcomeRejected)
+				nil, true, nil)
+			return s.classifySendOutcome(sendErr, store.TelegramUpdateOutcomeRejected, retryAfter)
 		}
 
 		// Never touch private rules, reply documents, URLs, or uncertain positional sources in group chats.
 		if len(replyCtx.Candidates) > 0 || len(ext.PositionalArgs) > 0 {
-			_, sendErr := s.sendTextMessage(ctx, actor.Scope,
+			_, sendErr, retryAfter := s.sendTextMessageWithRateLimitRetry(ctx, actor.Scope,
 				"为保护隐私，群聊中不接收私人规则、回复文档、订阅链接或不确定来源的输入，也不展示私人规则列表。请切换至本人私聊重新发送（系统不会复制或自动私发此内容）。",
-				nil, true)
-			return s.classifySendOutcome(sendErr, store.TelegramUpdateOutcomeRejected)
+				nil, true, nil)
+			return s.classifySendOutcome(sendErr, store.TelegramUpdateOutcomeRejected, retryAfter)
 		}
 	}
 
@@ -493,7 +501,7 @@ func (s *Service) resolveAndRespondM09(
 	actor ExtractedActor,
 	rawText string,
 	replyCtx command.ReplyContext,
-) (string, bool) {
+) (string, bool, time.Duration) {
 	// ALWAYS pass zero time.Time{} so M07/SQLite evaluates live UTC time inside transactions.
 	plan := s.resolver.Resolve(ctx, command.ResolveInput{
 		Actor:       actor.Identity,
@@ -506,49 +514,52 @@ func (s *Service) resolveAndRespondM09(
 
 	switch plan.Status() {
 	case command.StatusIgnored:
-		return store.TelegramUpdateOutcomeIgnored, true
+		return store.TelegramUpdateOutcomeIgnored, true, 0
 
 	case command.StatusTextOnly:
 		body, ok := plan.TextReplyContent()
 		plan.ClearSensitive()
 		if !ok || strings.TrimSpace(body) == "" {
-			_, sendErr := s.sendTextMessage(ctx, actor.Scope, "该文本指令未配置回复内容。", nil, true)
-			return s.classifySendOutcome(sendErr, store.TelegramUpdateOutcomeCompleted)
+			_, sendErr, retryAfter := s.sendTextMessageWithRateLimitRetry(ctx, actor.Scope, "该文本指令未配置回复内容。", nil, true, nil)
+			return s.classifySendOutcome(sendErr, store.TelegramUpdateOutcomeCompleted, retryAfter)
 		}
-		_, sendErr := s.sendTextMessage(ctx, actor.Scope, truncateRunes(body, MaxMessageTextRunes), nil, true)
-		return s.classifySendOutcome(sendErr, store.TelegramUpdateOutcomeCompleted)
+		_, sendErr, retryAfter := s.sendTextMessageWithRateLimitRetry(ctx, actor.Scope, truncateRunes(body, MaxMessageTextRunes), nil, true, nil)
+		return s.classifySendOutcome(sendErr, store.TelegramUpdateOutcomeCompleted, retryAfter)
 
 	case command.StatusBlocked, command.StatusUnsupported:
 		preview := plan.Preview()
 		plan.ClearSensitive()
 		text := formatSanitizedPlanRejection(preview)
-		_, sendErr := s.sendTextMessage(ctx, actor.Scope, text, nil, true)
-		return s.classifySendOutcome(sendErr, store.TelegramUpdateOutcomeRejected)
+		_, sendErr, retryAfter := s.sendTextMessageWithRateLimitRetry(ctx, actor.Scope, text, nil, true, nil)
+		return s.classifySendOutcome(sendErr, store.TelegramUpdateOutcomeRejected, retryAfter)
 
 	case command.StatusNeedsSelection, command.StatusCandidateReady:
 		preview := plan.Preview()
 		plan.ClearSensitive()
 		_, _, err := s.createPreviewSession(ctx, actor, preview)
 		if err == nil {
-			return store.TelegramUpdateOutcomeCompleted, true
+			return store.TelegramUpdateOutcomeCompleted, true, 0
+		}
+		if errors.Is(err, errSendSuppressed) {
+			return store.TelegramUpdateOutcomeRejected, true, 0
 		}
 		if errors.Is(err, ErrServiceClosed) || errors.Is(err, context.Canceled) || s.isShuttingDown() {
-			return "", false
+			return "", false, 0
 		}
 		var psErr *panelSendError
 		if errors.As(err, &psErr) && psErr != nil {
 			s.logf("create preview session failed: %s", s.redactErr(psErr.err))
-			return s.classifySendOutcome(psErr.err, store.TelegramUpdateOutcomeCompleted)
+			return s.classifySendOutcome(psErr.err, store.TelegramUpdateOutcomeCompleted, psErr.retryAfter)
 		}
 		// Storage or local failure before send: do not advance cursor prematurely.
 		s.logf("create preview session failed: %s", s.redactErr(err))
-		return "", false
+		return "", false, 0
 
 	default:
 		preview := plan.Preview()
 		plan.ClearSensitive()
-		_, sendErr := s.sendTextMessage(ctx, actor.Scope, formatSanitizedPlanRejection(preview), nil, true)
-		return s.classifySendOutcome(sendErr, store.TelegramUpdateOutcomeRejected)
+		_, sendErr, retryAfter := s.sendTextMessageWithRateLimitRetry(ctx, actor.Scope, formatSanitizedPlanRejection(preview), nil, true, nil)
+		return s.classifySendOutcome(sendErr, store.TelegramUpdateOutcomeRejected, retryAfter)
 	}
 }
 

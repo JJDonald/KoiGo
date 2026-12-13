@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -124,11 +125,8 @@ func IsTerminalTelegramUpdateOutcome(outcome string) bool {
 	}
 }
 
-func isReclaimableTelegramOrigin(existing TelegramOriginReceipt) bool {
-	if existing.DeliveryStatus != TelegramDeliveryFailed {
-		return false
-	}
-	switch existing.State {
+func isActiveTelegramSessionState(state string) bool {
+	switch state {
 	case TelegramSessionStateSelecting,
 		TelegramSessionStateAwaitingConfirm,
 		TelegramSessionStateConfirming:
@@ -136,6 +134,14 @@ func isReclaimableTelegramOrigin(existing TelegramOriginReceipt) bool {
 	default:
 		return false
 	}
+}
+
+func isReclaimableTelegramOrigin(existing TelegramOriginReceipt) bool {
+	return existing.DeliveryStatus == TelegramDeliveryFailed && isActiveTelegramSessionState(existing.State)
+}
+
+func isReclaimableLegacySession(sess TelegramSessionReceipt) bool {
+	return sess.Revision == 1 && isActiveTelegramSessionState(sess.State) && sess.DeliveryStatus == TelegramDeliveryFailed
 }
 
 func isValidTelegramSessionState(state string) bool {
@@ -1124,17 +1130,143 @@ func (s *Store) GetTelegramOriginReceipt(ctx context.Context, botKeyHash, origin
 	return scanOriginReceipt(db, ctx, botKeyHash, originKeyHash)
 }
 
+func buildCandidateScopeHashes(primaryScopeHash string, legacyScopeHashes []string) ([]string, error) {
+	scopes := make([]string, 0, 1+len(legacyScopeHashes))
+	seen := make(map[string]struct{}, 1+len(legacyScopeHashes))
+	scopes = append(scopes, primaryScopeHash)
+	seen[primaryScopeHash] = struct{}{}
+	for _, h := range legacyScopeHashes {
+		if h == "" {
+			continue
+		}
+		if !isSafeSanitizedToken(h, maxTelegramTokenLen) {
+			return nil, fmt.Errorf("%w: legacy_scope_hash is invalid", ErrInvalidTelegramReceipt)
+		}
+		if _, dup := seen[h]; dup {
+			continue
+		}
+		seen[h] = struct{}{}
+		scopes = append(scopes, h)
+	}
+	return scopes, nil
+}
+
+func findLegacyOrphanSessionReceipt(
+	q rowQuerier,
+	ctx context.Context,
+	botKeyHash, ownerID string,
+	scopeHashes []string,
+) (TelegramSessionReceipt, bool, error) {
+	if len(scopeHashes) == 0 {
+		return TelegramSessionReceipt{}, false, nil
+	}
+
+	placeholders := make([]string, len(scopeHashes))
+	args := make([]any, 0, 2+len(scopeHashes)+16)
+	args = append(args, botKeyHash, ownerID)
+	for i, sc := range scopeHashes {
+		placeholders[i] = "?"
+		args = append(args, sc)
+	}
+	args = append(args,
+		TelegramSessionStateConfirmedPreview,
+		TelegramDeliveryUnknown,
+		TelegramSessionStateRestartInvalidated,
+		TelegramSessionStateExpired,
+		TelegramSessionStateCancelled,
+		TelegramSessionStateSuperseded,
+		TelegramSessionStateSelecting,
+		TelegramSessionStateAwaitingConfirm,
+		TelegramSessionStateConfirming,
+		TelegramDeliverySent,
+		TelegramDeliveryPending,
+		TelegramDeliverySuppressed,
+		TelegramSessionStateSelecting,
+		TelegramSessionStateAwaitingConfirm,
+		TelegramSessionStateConfirming,
+		TelegramDeliveryFailed,
+	)
+
+	query := `SELECT s.bot_key_hash, s.session_id, s.owner_id, s.scope_hash, s.revision, s.state,
+	                 s.logical_key_hash, s.delivery_status, s.expires_at, s.created_at, s.updated_at
+	          FROM telegram_session_receipts s
+	          WHERE s.bot_key_hash = ?
+	            AND s.owner_id = ?
+	            AND s.scope_hash IN (` + strings.Join(placeholders, ", ") + `)
+	            AND NOT EXISTS (
+	                SELECT 1
+	                FROM telegram_origin_receipts o
+	                WHERE o.bot_key_hash = s.bot_key_hash
+	                  AND o.session_id = s.session_id
+	            )
+	          ORDER BY
+	              CASE
+	                  WHEN s.state = ? THEN 1
+	                  WHEN s.delivery_status = ? THEN 2
+	                  WHEN s.state IN (?, ?, ?, ?) THEN 3
+	                  WHEN s.state IN (?, ?, ?) AND s.delivery_status IN (?, ?, ?) THEN 4
+	                  WHEN s.revision = 1 AND s.state IN (?, ?, ?) AND s.delivery_status = ? THEN 6
+	                  ELSE 5
+	              END ASC,
+	              s.updated_at DESC,
+	              s.revision DESC,
+	              s.session_id DESC
+	          LIMIT 1`
+
+	var rec TelegramSessionReceipt
+	var expiresAtMs, createdAtMs, updatedAtMs int64
+	err := q.QueryRowContext(ctx, query, args...).Scan(
+		&rec.BotKeyHash, &rec.SessionID, &rec.OwnerID, &rec.ScopeHash,
+		&rec.Revision, &rec.State, &rec.LogicalKeyHash, &rec.DeliveryStatus,
+		&expiresAtMs, &createdAtMs, &updatedAtMs,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return TelegramSessionReceipt{}, false, nil
+	}
+	if err != nil {
+		return TelegramSessionReceipt{}, false, err
+	}
+	rec.ExpiresAt = unixMilliToTime(expiresAtMs)
+	rec.CreatedAt = unixMilliToTime(createdAtMs)
+	rec.UpdatedAt = unixMilliToTime(updatedAtMs)
+	return rec, true, nil
+}
+
 // TryClaimTelegramOriginReceipt atomically claims (bot_key_hash, origin_key_hash) and inserts
 // both the origin receipt and its companion session receipt in a single SQLite write transaction.
+// It is equivalent to TryClaimTelegramOriginReceiptWithLegacyScopes(ctx, origin, session, nil).
+func (s *Store) TryClaimTelegramOriginReceipt(
+	ctx context.Context,
+	origin TelegramOriginReceipt,
+	session TelegramSessionReceipt,
+) (claimed bool, existing TelegramOriginReceipt, err error) {
+	return s.TryClaimTelegramOriginReceiptWithLegacyScopes(ctx, origin, session, nil)
+}
+
+// TryClaimTelegramOriginReceiptWithLegacyScopes atomically claims (bot_key_hash, origin_key_hash)
+// and inserts both the origin receipt and its companion session receipt in a single SQLite write
+// transaction.
+//
+// When no telegram_origin_receipts row exists for (origin.BotKeyHash, origin.OriginKeyHash), it
+// also checks pre-v5 legacy orphan rows in telegram_session_receipts matching
+// (bot_key_hash, owner_id, scope_hash IN {origin.ScopeHash} U legacyScopeHashes) that have no
+// corresponding telegram_origin_receipts row by (bot_key_hash, session_id). If a non-reclaimable
+// legacy session row is found, a protective row is atomically backfilled into
+// telegram_origin_receipts under (origin.BotKeyHash, origin.OriginKeyHash) and returned in
+// existing with claimed=false without inserting a new session receipt. Legacy orphan rows are
+// reclaimable ONLY when every matching legacy row is an explicit revision-1 pre-delivery failure
+// (revision == 1, active draft state, delivery_status == 'failed').
+//
 // If an origin receipt already exists, atomic reclaim is permitted ONLY when the prior attempt
 // recorded an explicit pre-delivery failure (delivery_status='failed') while still in an active
 // draft state (selecting/awaiting_confirm/confirming); confirmed, invalidated, expired, cancelled,
 // superseded, delivery_unknown, pending, and sent rows are never reclaimed and are returned in
 // existing with claimed=false.
-func (s *Store) TryClaimTelegramOriginReceipt(
+func (s *Store) TryClaimTelegramOriginReceiptWithLegacyScopes(
 	ctx context.Context,
 	origin TelegramOriginReceipt,
 	session TelegramSessionReceipt,
+	legacyScopeHashes []string,
 ) (claimed bool, existing TelegramOriginReceipt, err error) {
 	if !isSafeSanitizedToken(origin.BotKeyHash, maxTelegramTokenLen) {
 		return false, TelegramOriginReceipt{}, fmt.Errorf("%w: origin.bot_key_hash is invalid", ErrInvalidTelegramReceipt)
@@ -1193,6 +1325,12 @@ func (s *Store) TryClaimTelegramOriginReceipt(
 	if !isValidTelegramDeliveryStatus(sessionDelivery) {
 		return false, TelegramOriginReceipt{}, fmt.Errorf("%w: unsupported session delivery_status", ErrInvalidTelegramReceipt)
 	}
+
+	candidateScopes, err := buildCandidateScopeHashes(origin.ScopeHash, legacyScopeHashes)
+	if err != nil {
+		return false, TelegramOriginReceipt{}, err
+	}
+
 	if s == nil {
 		return false, TelegramOriginReceipt{}, ErrStoreClosed
 	}
@@ -1230,6 +1368,72 @@ func (s *Store) TryClaimTelegramOriginReceipt(
 	}
 
 	if !found {
+		legacy, legacyFound, err := findLegacyOrphanSessionReceipt(tx, ctx, origin.BotKeyHash, origin.OwnerID, candidateScopes)
+		if err != nil {
+			return false, TelegramOriginReceipt{}, wrapTxErr(ctx, "try_claim_telegram_origin_receipt", err)
+		}
+		if legacyFound {
+			if !isReclaimableLegacySession(legacy) {
+				backfilled := TelegramOriginReceipt{
+					BotKeyHash:     origin.BotKeyHash,
+					OriginKeyHash:  origin.OriginKeyHash,
+					OwnerID:        legacy.OwnerID,
+					ScopeHash:      legacy.ScopeHash,
+					SessionID:      legacy.SessionID,
+					State:          legacy.State,
+					LogicalKeyHash: legacy.LogicalKeyHash,
+					DeliveryStatus: legacy.DeliveryStatus,
+					ExpiresAt:      legacy.ExpiresAt,
+					CreatedAt:      legacy.CreatedAt,
+					UpdatedAt:      legacy.UpdatedAt,
+				}
+				if _, err := tx.ExecContext(ctx,
+					`INSERT INTO telegram_origin_receipts(
+					     bot_key_hash, origin_key_hash, owner_id, scope_hash, session_id, state,
+					     logical_key_hash, delivery_status, expires_at, created_at, updated_at
+					 ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+					backfilled.BotKeyHash, backfilled.OriginKeyHash, backfilled.OwnerID, backfilled.ScopeHash,
+					backfilled.SessionID, backfilled.State, backfilled.LogicalKeyHash, backfilled.DeliveryStatus,
+					timeToUnixMilliOrZero(backfilled.ExpiresAt),
+					timeToUnixMilliOrZero(backfilled.CreatedAt),
+					timeToUnixMilliOrZero(backfilled.UpdatedAt),
+				); err != nil {
+					return false, TelegramOriginReceipt{}, wrapTxErr(ctx, "try_claim_telegram_origin_receipt", err)
+				}
+				if err := tx.Commit(); err != nil {
+					return false, TelegramOriginReceipt{}, wrapCommitErr("try_claim_telegram_origin_receipt", err)
+				}
+				return false, backfilled, nil
+			}
+			// Reclaiming explicit rev-1 pre-delivery failed pre-v5 legacy orphan row(s):
+			// clean up the replaced undelivered legacy rows in this scope so they never
+			// become stale orphans on subsequent startup invalidation or audit counts.
+			if _, err := tx.ExecContext(ctx,
+				`DELETE FROM telegram_session_receipts
+				 WHERE bot_key_hash = ?
+				   AND owner_id = ?
+				   AND scope_hash = ?
+				   AND revision = 1
+				   AND delivery_status = ?
+				   AND state IN (?, ?, ?)
+				   AND NOT EXISTS (
+				       SELECT 1
+				       FROM telegram_origin_receipts o
+				       WHERE o.bot_key_hash = telegram_session_receipts.bot_key_hash
+				         AND o.session_id = telegram_session_receipts.session_id
+				   )`,
+				legacy.BotKeyHash,
+				legacy.OwnerID,
+				legacy.ScopeHash,
+				TelegramDeliveryFailed,
+				TelegramSessionStateSelecting,
+				TelegramSessionStateAwaitingConfirm,
+				TelegramSessionStateConfirming,
+			); err != nil {
+				return false, TelegramOriginReceipt{}, wrapTxErr(ctx, "try_claim_telegram_origin_receipt", err)
+			}
+		}
+
 		if _, err := tx.ExecContext(ctx,
 			`INSERT INTO telegram_origin_receipts(
 			     bot_key_hash, origin_key_hash, owner_id, scope_hash, session_id, state,
@@ -1295,6 +1499,22 @@ func (s *Store) TryClaimTelegramOriginReceipt(
 			return false, TelegramOriginReceipt{}, wrapTxErr(ctx, "try_claim_telegram_origin_receipt", err)
 		}
 	} else {
+		// Clean up the replaced undelivered v5 pre-delivery failed session row so it
+		// never becomes an unreferenced orphan in telegram_session_receipts.
+		if _, err := tx.ExecContext(ctx,
+			`DELETE FROM telegram_session_receipts
+			 WHERE bot_key_hash = ?
+			   AND session_id = ?
+			   AND NOT EXISTS (
+			       SELECT 1
+			       FROM telegram_origin_receipts o
+			       WHERE o.bot_key_hash = telegram_session_receipts.bot_key_hash
+			         AND o.session_id = telegram_session_receipts.session_id
+			   )`,
+			cur.BotKeyHash, cur.SessionID,
+		); err != nil {
+			return false, TelegramOriginReceipt{}, wrapTxErr(ctx, "try_claim_telegram_origin_receipt", err)
+		}
 		if _, err := tx.ExecContext(ctx,
 			`INSERT INTO telegram_session_receipts(
 			     bot_key_hash, session_id, owner_id, scope_hash, revision, state,
