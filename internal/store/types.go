@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
@@ -225,6 +226,34 @@ type EventRecord struct {
 // (as opposed to a zero-value EventRecord returned when a stale/invalid update was ignored).
 func (e EventRecord) Committed() bool {
 	return e.Seq > 0 && e.TaskID != ""
+}
+
+// CommittedUnitFinish inspects the event slice returned by Store.FinishUnit and extracts the
+// persisted terminal status and reason_code for unitID strictly when a real unit.finished event
+// was committed in SQLite. Duplicate or ignored FinishUnit calls emit no unit.finished event and
+// return committed == false (A2-R1).
+func CommittedUnitFinish(evs []EventRecord, unitID string) (status TaskStatus, reasonCode string, committed bool) {
+	for _, ev := range evs {
+		if !ev.Committed() || ev.Kind != "unit.finished" {
+			continue
+		}
+		var delta struct {
+			UnitID     string     `json:"unit_id"`
+			Status     TaskStatus `json:"status"`
+			ReasonCode string     `json:"reason_code"`
+		}
+		if err := json.Unmarshal([]byte(ev.PublicDeltaJSON), &delta); err != nil {
+			continue
+		}
+		if unitID != "" && delta.UnitID != unitID {
+			continue
+		}
+		if !delta.Status.IsTerminal() {
+			continue
+		}
+		return delta.Status, delta.ReasonCode, true
+	}
+	return "", "", false
 }
 
 // QuotaLimits defines principal admission constraints enforced atomically inside AdmitTask.

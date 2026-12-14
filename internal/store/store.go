@@ -1072,8 +1072,14 @@ func (s *Store) FinishUnit(ctx context.Context, in FinishUnitInput) ([]EventReco
 	}
 	nowMs := in.Now.UTC().UnixMilli()
 
+	if s == nil || s.closed.Load() {
+		return nil, false, wrapRollbackErr("finish_unit", ErrStoreClosed)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.db == nil || s.closed.Load() {
+		return nil, false, wrapRollbackErr("finish_unit", ErrStoreClosed)
+	}
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -1081,15 +1087,18 @@ func (s *Store) FinishUnit(ctx context.Context, in FinishUnitInput) ([]EventReco
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	var curUnitStatus, curTaskStatus string
+	var dbTaskID, curUnitStatus, curTaskStatus string
 	var cancelReq int
 	if err := tx.QueryRowContext(ctx,
-		`SELECT u.status, t.status, t.cancel_requested FROM units u JOIN tasks t ON u.task_id = t.id WHERE u.id = ?`,
+		`SELECT u.task_id, u.status, t.status, t.cancel_requested FROM units u JOIN tasks t ON u.task_id = t.id WHERE u.id = ?`,
 		in.UnitID,
-	).Scan(&curUnitStatus, &curTaskStatus, &cancelReq); err != nil {
+	).Scan(&dbTaskID, &curUnitStatus, &curTaskStatus, &cancelReq); err != nil {
 		return nil, false, wrapRollbackErr("finish_unit", err)
 	}
-	if TaskStatus(curUnitStatus).IsTerminal() {
+	if in.TaskID != "" && dbTaskID != in.TaskID {
+		return nil, false, nil
+	}
+	if TaskStatus(curUnitStatus).IsTerminal() || TaskStatus(curTaskStatus).IsTerminal() {
 		return nil, TaskStatus(curTaskStatus).IsTerminal(), nil
 	}
 

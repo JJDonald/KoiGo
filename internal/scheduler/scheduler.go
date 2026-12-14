@@ -1122,11 +1122,27 @@ func (s *Scheduler) failUnavailableQueuedUnit(u *queuedUnit) {
 		s.tripStorageFault("fail_unavailable_unit", err)
 		return
 	}
+	persistedStatus, persistedReason, committed := store.CommittedUnitFinish(evs, u.unitID)
+	if !committed {
+		// Duplicate/already-terminal unit: do NOT overwrite in-memory reason or unlock successor (A2-R1).
+		s.mu.Lock()
+		if st := s.unitStateByID[u.unitID]; st != nil && st.Phase != PhaseTerminal {
+			st.Phase = PhaseTerminal
+		}
+		if taskTerminal {
+			delete(s.payloads, u.taskID)
+			delete(s.cancellingTasks, u.taskID)
+			delete(s.abortedTasks, u.taskID)
+			delete(s.waitingUnits, u.taskID)
+		}
+		s.mu.Unlock()
+		return
+	}
 	s.broker.Publish(evs...)
 	s.mu.Lock()
 	if st := s.unitStateByID[u.unitID]; st != nil {
 		st.Phase = PhaseTerminal
-		st.ReasonCode = "backend_unavailable"
+		st.ReasonCode = persistedReason
 	}
 	if taskTerminal {
 		delete(s.payloads, u.taskID)
@@ -1135,8 +1151,8 @@ func (s *Scheduler) failUnavailableQueuedUnit(u *queuedUnit) {
 		delete(s.waitingUnits, u.taskID)
 	}
 	s.mu.Unlock()
-	// Normal single-unit unavailability does NOT stall successor units in sequential/pipeline mode.
-	if !taskTerminal && (u.dispatchMode == "sequential" || u.dispatchMode == "pipeline") {
+	// Normal single-unit unavailability (when genuinely committed as failed, not cancelled) advances successor.
+	if !taskTerminal && shouldReleaseSuccessorOnCommittedFinish(u, persistedStatus, persistedReason) {
 		s.releaseNextUnit(u.taskID, u.ordinal)
 	}
 }
@@ -1591,6 +1607,27 @@ func (s *Scheduler) executeUnit(unitCtx context.Context, u *queuedUnit, payload 
 	})
 }
 
+// shouldReleaseSuccessorOnCommittedFinish decides whether a genuinely committed unit.finished
+// transition may unlock the immediate sequential/pipeline successor (Spec §5.2, A2-R1).
+// Only committed succeeded, partial, or normal failed transitions (excluding storage_write_failed)
+// may advance the gate; cancelled, interrupted, and duplicate/uncommitted finishes NEVER do.
+func shouldReleaseSuccessorOnCommittedFinish(u *queuedUnit, persistedStatus store.TaskStatus, persistedReason string) bool {
+	if u == nil {
+		return false
+	}
+	if u.dispatchMode != "sequential" && u.dispatchMode != "pipeline" {
+		return false
+	}
+	switch persistedStatus {
+	case store.TaskSucceeded, store.TaskPartial:
+		return true
+	case store.TaskFailed:
+		return persistedReason != "storage_write_failed"
+	default:
+		return false
+	}
+}
+
 func (s *Scheduler) finishUnitSafe(u *queuedUnit, in store.FinishUnitInput) {
 	finishCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -1600,12 +1637,29 @@ func (s *Scheduler) finishUnitSafe(u *queuedUnit, in store.FinishUnitInput) {
 		s.tripStorageFault("finish_unit", err)
 		return
 	}
+	persistedStatus, persistedReason, committed := store.CommittedUnitFinish(evs, in.UnitID)
+	if !committed {
+		// A2-R1: Duplicate/late FinishUnit on an already-terminal unit committed zero state transitions.
+		// Never overwrite in-memory ReasonCode with stale report data, never publish, and never release successor.
+		s.mu.Lock()
+		if st := s.unitStateByID[in.UnitID]; st != nil && st.Phase != PhaseTerminal {
+			st.Phase = PhaseTerminal
+		}
+		if taskTerminal {
+			delete(s.payloads, in.TaskID)
+			delete(s.cancellingTasks, in.TaskID)
+			delete(s.abortedTasks, in.TaskID)
+			delete(s.waitingUnits, in.TaskID)
+		}
+		s.mu.Unlock()
+		return
+	}
 	s.broker.Publish(evs...)
 
 	s.mu.Lock()
 	if st := s.unitStateByID[in.UnitID]; st != nil {
 		st.Phase = PhaseTerminal
-		st.ReasonCode = in.ReasonCode
+		st.ReasonCode = persistedReason
 	}
 	if taskTerminal {
 		delete(s.payloads, in.TaskID)
@@ -1615,13 +1669,11 @@ func (s *Scheduler) finishUnitSafe(u *queuedUnit, in store.FinishUnitInput) {
 	}
 	s.mu.Unlock()
 
-	// Event-driven successor release AFTER FinishUnit commits:
-	//   - sequential: releases immediate successor on committed terminal state (including normal single-unit failure!).
-	//   - pipeline: releases immediate successor if predecessor terminated before producing any slot (no-op if already released!).
-	// NEVER releases on task cancellation, interruption, storage fault, or auth abort!
-	if !taskTerminal && u != nil &&
-		(u.dispatchMode == "sequential" || u.dispatchMode == "pipeline") &&
-		in.Status != store.TaskCancelled && in.Status != store.TaskInterrupted && in.ReasonCode != "storage_write_failed" {
+	// Event-driven successor release AFTER a genuine committed FinishUnit transition:
+	//   - sequential: releases immediate successor on committed normal terminal state (including normal failure!).
+	//   - pipeline: releases immediate successor if predecessor terminated normally before producing any slot (no-op if already released!).
+	// NEVER releases on duplicate/uncommitted finish, persisted cancellation/interruption, storage fault, or auth abort!
+	if !taskTerminal && shouldReleaseSuccessorOnCommittedFinish(u, persistedStatus, persistedReason) {
 		s.releaseNextUnit(in.TaskID, u.ordinal)
 	}
 }

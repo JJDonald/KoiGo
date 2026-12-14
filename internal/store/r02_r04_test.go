@@ -635,4 +635,121 @@ func TestLateProgressUpdatesRejectedAndConflictTransitionPreservedA2(t *testing.
 			t.Fatalf("running conflict transition snapshot mismatch: %+v", snap)
 		}
 	})
+
+	t.Run("duplicate_finish_and_cancel_override_committed_unit_finish_a2_r1", func(t *testing.T) {
+		st, err := Open(ctx, filepath.Join(t.TempDir(), "db", "a2_r1_finish.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = st.Close() }()
+
+		adm, err := st.AdmitTask(ctx, AdmitInput{
+			OwnerID:        "alice",
+			IdemHash:       "a2-r1-fin-1",
+			RequestHash:    "r-a2-r1-fin-1",
+			Mode:           "ping",
+			BackendIDs:     []string{"east", "west"},
+			DisplayAliases: []string{"n0"},
+			PublicOptions:  PublicTaskOptions{BackendIDs: []string{"east", "west"}, NodeCount: 1, SourceKind: "inline"},
+			Limits:         QuotaLimits{MaxQueueDepth: 10, DailyNodeUnitLimit: 100},
+			Now:            now,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.ClaimUnit(ctx, adm.UnitIDs[0], now); err != nil {
+			t.Fatal(err)
+		}
+
+		// Mismatched taskID FinishUnit must be ignored with zero mutations and committed==false.
+		evsMis, termMis, err := st.FinishUnit(ctx, FinishUnitInput{
+			TaskID: "t_wrong_task", UnitID: adm.UnitIDs[0], Status: TaskSucceeded, Now: now.Add(time.Second),
+		})
+		if err != nil || termMis {
+			t.Fatalf("mismatched FinishUnit unexpected result: evs=%+v term=%v err=%v", evsMis, termMis, err)
+		}
+		if _, _, committed := CommittedUnitFinish(evsMis, adm.UnitIDs[0]); committed {
+			t.Fatalf("mismatched FinishUnit must report committed=false, got evs=%+v", evsMis)
+		}
+
+		// First genuine FinishUnit commits cancelled on east while west remains queued.
+		evsFirst, termFirst, err := st.FinishUnit(ctx, FinishUnitInput{
+			TaskID: adm.Task.ID, UnitID: adm.UnitIDs[0], Status: TaskCancelled, ReasonCode: "cancelled", Now: now.Add(2 * time.Second),
+		})
+		if err != nil || termFirst {
+			t.Fatalf("first FinishUnit failed: term=%v err=%v", termFirst, err)
+		}
+		stFirst, reasonFirst, committedFirst := CommittedUnitFinish(evsFirst, adm.UnitIDs[0])
+		if !committedFirst || stFirst != TaskCancelled || reasonFirst != "cancelled" {
+			t.Fatalf("CommittedUnitFinish mismatch on first commit: status=%s reason=%q committed=%v", stFirst, reasonFirst, committedFirst)
+		}
+
+		snapBefore, err := st.GetTaskSnapshot(ctx, "alice", adm.Task.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		evsBefore, _, _, _, err := st.ListEventsAfter(ctx, "alice", adm.Task.ID, 0, 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		day := now.UTC().Format("2006-01-02")
+		qBefore, err := st.GetQuotaDaily(ctx, "alice", day)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Duplicate FinishUnit with conflicting succeeded status + FinalSlots must perform ZERO mutations.
+		evsDup, termDup, err := st.FinishUnit(ctx, FinishUnitInput{
+			TaskID:     adm.Task.ID,
+			UnitID:     adm.UnitIDs[0],
+			Status:     TaskSucceeded,
+			ReasonCode: "late_overwrite",
+			FinalSlots: []task.SlotResult{makeCompletedSlot(adm.UnitIDs[0], 0)},
+			Now:        now.Add(3 * time.Second),
+		})
+		if err != nil || termDup {
+			t.Fatalf("duplicate FinishUnit unexpected result: term=%v err=%v", termDup, err)
+		}
+		if _, _, committedDup := CommittedUnitFinish(evsDup, adm.UnitIDs[0]); committedDup || len(evsDup) != 0 {
+			t.Fatalf("duplicate FinishUnit must return empty events & committed=false, got evs=%+v", evsDup)
+		}
+		assertUnchanged(t, st, "alice", adm.Task.ID, snapBefore, evsBefore)
+		qAfterDup, err := st.GetQuotaDaily(ctx, "alice", day)
+		if err != nil || qAfterDup.NodesUsed != qBefore.NodesUsed || qAfterDup.NodesReserved != qBefore.NodesReserved {
+			t.Fatalf("duplicate FinishUnit mutated quota: before=%+v after=%+v err=%v", qBefore, qAfterDup, err)
+		}
+
+		// Second task: verify persisted cancel_requested=1 override surfaces as TaskCancelled/"cancelled"
+		// in CommittedUnitFinish even when caller passed TaskSucceeded.
+		adm2, err := st.AdmitTask(ctx, AdmitInput{
+			OwnerID:        "alice",
+			IdemHash:       "a2-r1-fin-2",
+			RequestHash:    "r-a2-r1-fin-2",
+			Mode:           "ping",
+			BackendIDs:     []string{"east", "west"},
+			DisplayAliases: []string{"n0"},
+			PublicOptions:  PublicTaskOptions{BackendIDs: []string{"east", "west"}, NodeCount: 1, SourceKind: "inline"},
+			Limits:         QuotaLimits{MaxQueueDepth: 10, DailyNodeUnitLimit: 100},
+			Now:            now.Add(4 * time.Second),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.ClaimUnit(ctx, adm2.UnitIDs[0], now.Add(4*time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.RequestCancel(ctx, "alice", adm2.Task.ID, now.Add(5*time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		evsOverride, termOverride, err := st.FinishUnit(ctx, FinishUnitInput{
+			TaskID: adm2.Task.ID, UnitID: adm2.UnitIDs[0], Status: TaskSucceeded, ReasonCode: "", Now: now.Add(6 * time.Second),
+		})
+		if err != nil || !termOverride {
+			t.Fatalf("FinishUnit under cancel_requested failed: term=%v err=%v", termOverride, err)
+		}
+		stOver, reasonOver, committedOver := CommittedUnitFinish(evsOverride, adm2.UnitIDs[0])
+		if !committedOver || stOver != TaskCancelled || reasonOver != "cancelled" {
+			t.Fatalf("expected cancel_requested override to persist cancelled, got status=%s reason=%q committed=%v", stOver, reasonOver, committedOver)
+		}
+	})
 }

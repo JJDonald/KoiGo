@@ -1288,8 +1288,8 @@ func TestStaleProgressCallbacksDoNotNotifyBrokerUnlockPipelineOrDegradeA2(t *tes
 		}
 		<-eastConnected
 
-		// Finalize east unit out-of-band as cancelled in SQLite while west remains queued & predecessor-gated
-		// (and mark cancellingTasks so finishUnitSafe also honors cancelled without releasing west).
+		// Finalize east unit out-of-band as cancelled in SQLite while west remains queued & predecessor-gated.
+		// Do NOT set sched.cancellingTasks: duplicate FinishUnit must itself refuse to release west (A2-R1).
 		if _, _, err := st.FinishUnit(ctx, store.FinishUnitInput{
 			TaskID:     adm.Task.ID,
 			UnitID:     adm.UnitIDs[0],
@@ -1300,7 +1300,9 @@ func TestStaleProgressCallbacksDoNotNotifyBrokerUnlockPipelineOrDegradeA2(t *tes
 			t.Fatalf("pre-finish east unit: %v", err)
 		}
 		sched.mu.Lock()
-		sched.cancellingTasks[adm.Task.ID] = true
+		if stEast := sched.unitStateByID[adm.UnitIDs[0]]; stEast != nil {
+			stEast.ReasonCode = "prior_cancelled_reason"
+		}
 		sched.mu.Unlock()
 
 		snapBefore, err := st.GetTaskSnapshot(ctx, "alice", adm.Task.ID)
@@ -1311,54 +1313,457 @@ func TestStaleProgressCallbacksDoNotNotifyBrokerUnlockPipelineOrDegradeA2(t *tes
 		if err != nil {
 			t.Fatal(err)
 		}
+		day := time.Now().UTC().Format("2006-01-02")
+		qBefore, err := st.GetQuotaDaily(ctx, "alice", day)
+		if err != nil {
+			t.Fatal(err)
+		}
 
 		sub, unsub := broker.Subscribe(adm.Task.ID)
 		defer unsub()
 
 		close(sendLateFrames)
 		<-eastDone
-		// Wait briefly for executeUnit to finish processing all late callbacks and FinishUnit.
+		// Wait until east worker exits finishUnitSafe and releases its active slot.
 		deadline := time.Now().Add(2 * time.Second)
 		for time.Now().Before(deadline) {
 			sched.mu.Lock()
 			_, running := sched.runningCancels[adm.UnitIDs[0]]
+			active := sched.globalActive
 			sched.mu.Unlock()
-			if !running {
+			if !running && active == 0 {
 				break
 			}
 			time.Sleep(10 * time.Millisecond)
 		}
-		time.Sleep(80 * time.Millisecond)
+		time.Sleep(50 * time.Millisecond)
 
-		// 1. ZERO Broker notifications should have arrived from stale callbacks!
+		// 1. ZERO Broker notifications should have arrived from stale progress or duplicate FinishUnit!
 		select {
 		case seq := <-sub.Notify:
-			t.Fatalf("stale progress callbacks spuriously notified Broker with seq=%d", seq)
+			t.Fatalf("stale progress/duplicate finish spuriously notified Broker with seq=%d", seq)
 		default:
 		}
-		// 2. Pipeline successor west must NOT have been unlocked or dialed!
+		// 2. Pipeline successor west must NOT have been unlocked or dialed, and east's in-memory ReasonCode must NOT be overwritten!
 		if westDials.Load() != 0 {
-			t.Fatalf("stale slot callback erroneously unlocked pipeline successor west! dials=%d", westDials.Load())
+			t.Fatalf("stale callback/duplicate finish erroneously unlocked pipeline successor west! dials=%d", westDials.Load())
 		}
 		states := sched.UnitDispatchStates(adm.Task.ID)
-		if len(states) != 2 || states[1].Phase != PhaseWaitingPredecessor || states[1].GateReleased {
-			t.Fatalf("expected west still waiting_predecessor, got %+v", states)
+		if len(states) != 2 || states[0].Phase != PhaseTerminal || states[0].ReasonCode != "prior_cancelled_reason" ||
+			states[1].Phase != PhaseWaitingPredecessor || states[1].GateReleased {
+			t.Fatalf("unexpected dispatch states after duplicate finish: %+v", states)
 		}
 		// 3. Global storage degradation must NOT be tripped!
 		if sched.IsStorageDegraded() {
-			t.Fatalf("stale progress callback must NOT trip storage degradation: %v", sched.StorageFault())
+			t.Fatalf("stale progress/duplicate finish must NOT trip storage degradation: %v", sched.StorageFault())
 		}
-		// 4. SQLite snapshot, slot status (missing), summary, seq, and events must be completely unchanged!
+		// 4. SQLite snapshot, slot status (missing), summary, seq, events, and quota must be completely unchanged!
 		snapAfter, err := st.GetTaskSnapshot(ctx, "alice", adm.Task.ID)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if snapAfter.Seq != snapBefore.Seq || snapAfter.Units[0].Slots[0].Status != "missing" || snapAfter.Summary.Completed != 0 {
-			t.Fatalf("stale callback mutated SQLite state: before=%+v after=%+v", snapBefore, snapAfter)
+		if snapAfter.Seq != snapBefore.Seq || snapAfter.Status != store.TaskRunning ||
+			snapAfter.Units[0].Status != store.TaskCancelled || snapAfter.Units[1].Status != store.TaskQueued ||
+			snapAfter.Units[0].Slots[0].Status != "missing" || snapAfter.Summary.Completed != 0 {
+			t.Fatalf("stale callback/duplicate finish mutated SQLite state: before=%+v after=%+v", snapBefore, snapAfter)
 		}
 		evsAfter, _, _, _, _ := st.ListEventsAfter(ctx, "alice", adm.Task.ID, 0, 100)
 		if len(evsAfter) != len(evsBefore) {
-			t.Fatalf("stale callback appended unexpected events: before=%d after=%d", len(evsBefore), len(evsAfter))
+			t.Fatalf("stale callback/duplicate finish appended unexpected events: before=%d after=%d", len(evsBefore), len(evsAfter))
+		}
+		qAfter, err := st.GetQuotaDaily(ctx, "alice", day)
+		if err != nil || qAfter.NodesUsed != qBefore.NodesUsed || qAfter.NodesReserved != qBefore.NodesReserved {
+			t.Fatalf("duplicate finish altered quota: before=%+v after=%+v err=%v", qBefore, qAfter, err)
+		}
+		// 5. Explicit authoritative CancelTask (NOT late frames) disposes west and releases its remaining reservation!
+		cRes, err := sched.CancelTask(ctx, "alice", adm.Task.ID)
+		if err != nil || !cRes.TaskNowTerminal || cRes.Task.Status != store.TaskCancelled {
+			t.Fatalf("explicit CancelTask disposal failed: res=%+v err=%v", cRes, err)
+		}
+		qDisposed, err := st.GetQuotaDaily(ctx, "alice", day)
+		if err != nil || qDisposed.NodesUsed != 1 || qDisposed.NodesReserved != 0 || westDials.Load() != 0 {
+			t.Fatalf("explicit CancelTask disposal left reservation or dialed west: q=%+v dials=%d err=%v", qDisposed, westDials.Load(), err)
+		}
+	})
+
+	t.Run("duplicate_finish_final_only_no_progress_and_reconcile_disposal_a2_r1", func(t *testing.T) {
+		eastConnected := make(chan struct{})
+		sendFinalOnly := make(chan struct{})
+		eastDone := make(chan struct{})
+		var westDials atomic.Int32
+
+		upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+		wsEast := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			conn, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			_, raw, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			var req miaospeed.Request
+			_ = json.Unmarshal(raw, &req)
+			close(eastConnected)
+			<-sendFinalOnly
+			slot := miaospeed.SlaveEntrySlot{
+				ProxyInfo:      miaospeed.ProxyInfo{Name: "n0", Address: "198.51.100.1:443", Type: "Trojan"},
+				InvokeDuration: 15,
+				Matrices:       []miaospeed.MatrixResponse{{Type: miaospeed.MatrixRTTPing, Payload: `{"Value":12}`}},
+			}
+			// Send ONLY the final Result frame (zero queue/slot progress frames), matching A2/finalonly.diff.
+			_ = conn.WriteJSON(map[string]any{"ID": req.Basics.ID, "Result": map[string]any{"Results": []miaospeed.SlaveEntrySlot{slot}}})
+			close(eastDone)
+		}))
+		defer wsEast.Close()
+		wsWest := newA1SuccessWS(t, &westDials)
+		defer wsWest.Close()
+
+		dbPath := filepath.Join(t.TempDir(), "db", "a2_r1_finalonly.db")
+		st, err := store.Open(ctx, dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		broker := events.NewBroker(32)
+		tracker := health.NewTracker(3, 2)
+		sched, err := New(st, broker, tracker, 2, []BackendSpec{
+			{
+				ID: "east", Name: "East", AdminEnabled: true, AllowedModes: []string{"ping"},
+				APIVersion: miaospeed.APIV1, Invoker: "1", MaxConcurrency: 1,
+				Endpoint: miaospeed.EndpointConfig{Address: "ws" + strings.TrimPrefix(wsEast.URL, "http"), Token: "tok"},
+			},
+			{
+				ID: "west", Name: "West", AdminEnabled: true, AllowedModes: []string{"ping"},
+				APIVersion: miaospeed.APIV1, Invoker: "1", MaxConcurrency: 1,
+				Endpoint: miaospeed.EndpointConfig{Address: "ws" + strings.TrimPrefix(wsWest.URL, "http"), Token: "tok"},
+			},
+		})
+		if err != nil {
+			_ = st.Close()
+			t.Fatal(err)
+		}
+		sched.Start()
+
+		alice := &access.Principal{
+			ID: "alice", AllowedBackends: map[string]struct{}{"east": {}, "west": {}}, AllowedModes: map[string]struct{}{"ping": {}},
+			MaxConcurrency: 2, MaxQueueDepth: 5, MaxNodesPerTask: 10, DailyNodeUnitLimit: 10,
+		}
+		adm, err := sched.SubmitTask(ctx, SubmitRequest{
+			Principal: alice, IdemHash: "a2-r1-finalonly-1", RequestHash: "r-a2-r1-finalonly-1", Mode: "ping",
+			BackendIDs: []string{"east", "west"}, DispatchMode: "pipeline", SourceKind: "inline",
+			Nodes: []miaospeed.RequestNode{{Name: "n0", Payload: "name: n0\n"}},
+		})
+		if err != nil {
+			_ = sched.Shutdown(ctx)
+			_ = st.Close()
+			t.Fatal(err)
+		}
+		<-eastConnected
+
+		// Isolate durable unit state: finalize east out-of-band as cancelled, with NO task-wide cancel override.
+		if _, _, err := st.FinishUnit(ctx, store.FinishUnitInput{
+			TaskID:     adm.Task.ID,
+			UnitID:     adm.UnitIDs[0],
+			Status:     store.TaskCancelled,
+			ReasonCode: "cancelled",
+			Now:        time.Now().UTC(),
+		}); err != nil {
+			_ = sched.Shutdown(ctx)
+			_ = st.Close()
+			t.Fatalf("pre-finish east unit: %v", err)
+		}
+
+		day := time.Now().UTC().Format("2006-01-02")
+		snapBefore, err := st.GetTaskSnapshot(ctx, "alice", adm.Task.ID)
+		if err != nil {
+			_ = sched.Shutdown(ctx)
+			_ = st.Close()
+			t.Fatal(err)
+		}
+		qBefore, err := st.GetQuotaDaily(ctx, "alice", day)
+		if err != nil {
+			_ = sched.Shutdown(ctx)
+			_ = st.Close()
+			t.Fatal(err)
+		}
+		t.Logf("finalonly before: seq=%d task=%s east=%s west=%s used=%d reserved=%d",
+			snapBefore.Seq, snapBefore.Status, snapBefore.Units[0].Status, snapBefore.Units[1].Status, qBefore.NodesUsed, qBefore.NodesReserved)
+
+		sub, unsub := broker.Subscribe(adm.Task.ID)
+		close(sendFinalOnly)
+		<-eastDone
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			sched.mu.Lock()
+			_, running := sched.runningCancels[adm.UnitIDs[0]]
+			active := sched.globalActive
+			sched.mu.Unlock()
+			if !running && active == 0 {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		time.Sleep(50 * time.Millisecond)
+		unsub()
+
+		select {
+		case seq := <-sub.Notify:
+			_ = sched.Shutdown(ctx)
+			_ = st.Close()
+			t.Fatalf("duplicate final-only finish spuriously notified Broker with seq=%d", seq)
+		default:
+		}
+		snapAfter, err := st.GetTaskSnapshot(ctx, "alice", adm.Task.ID)
+		if err != nil {
+			_ = sched.Shutdown(ctx)
+			_ = st.Close()
+			t.Fatal(err)
+		}
+		qAfter, err := st.GetQuotaDaily(ctx, "alice", day)
+		if err != nil {
+			_ = sched.Shutdown(ctx)
+			_ = st.Close()
+			t.Fatal(err)
+		}
+		states := sched.UnitDispatchStates(adm.Task.ID)
+		evsNew, _, _, _, err := st.ListEventsAfter(ctx, "alice", adm.Task.ID, snapBefore.Seq, 100)
+		if err != nil {
+			_ = sched.Shutdown(ctx)
+			_ = st.Close()
+			t.Fatal(err)
+		}
+		t.Logf("finalonly after: seq=%d task=%s east=%s west=%s westDials=%d gate=%v used=%d reserved=%d newEvents=%d",
+			snapAfter.Seq, snapAfter.Status, snapAfter.Units[0].Status, snapAfter.Units[1].Status,
+			westDials.Load(), states[1].GateReleased, qAfter.NodesUsed, qAfter.NodesReserved, len(evsNew))
+
+		if snapAfter.Seq != snapBefore.Seq || len(evsNew) != 0 ||
+			snapAfter.Status != store.TaskRunning ||
+			snapAfter.Units[0].Status != store.TaskCancelled ||
+			snapAfter.Units[1].Status != store.TaskQueued ||
+			westDials.Load() != 0 ||
+			states[1].GateReleased || states[1].Phase != PhaseWaitingPredecessor ||
+			qAfter.NodesUsed != 1 || qAfter.NodesReserved != 1 ||
+			sched.IsStorageDegraded() {
+			_ = sched.Shutdown(ctx)
+			_ = st.Close()
+			t.Fatalf("A2-R1 duplicate final-only invariant violated: before=%+v after=%+v qAfter=%+v states=%+v westDials=%d newEvs=%+v",
+				snapBefore, snapAfter, qAfter, states, westDials.Load(), evsNew)
+		}
+
+		// Clean shutdown + restart RecoverOnStartup disposes the waiting successor without late frames or hanging quota.
+		_ = sched.Shutdown(ctx)
+		_ = st.Close()
+
+		st2, err := store.Open(ctx, dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = st2.Close() }()
+		if _, err := st2.RecoverOnStartup(ctx, time.Now().UTC()); err != nil {
+			t.Fatalf("RecoverOnStartup failed: %v", err)
+		}
+		snapRec, err := st2.GetTaskSnapshot(ctx, "alice", adm.Task.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		qRec, err := st2.GetQuotaDaily(ctx, "alice", day)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if snapRec.Status != store.TaskInterrupted || snapRec.Units[0].Status != store.TaskCancelled ||
+			snapRec.Units[1].Status != store.TaskInterrupted || qRec.NodesUsed != 1 || qRec.NodesReserved != 0 || westDials.Load() != 0 {
+			t.Fatalf("restart reconcile disposal mismatch: snap=%+v q=%+v westDials=%d", snapRec, qRec, westDials.Load())
+		}
+	})
+
+	t.Run("normal_cancel_task_control_zero_successor_dial_and_zero_reserved", func(t *testing.T) {
+		eastConnected := make(chan struct{})
+		releaseEast := make(chan struct{})
+		var westDials atomic.Int32
+
+		upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+		wsEast := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			conn, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			_, raw, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			var req miaospeed.Request
+			_ = json.Unmarshal(raw, &req)
+			close(eastConnected)
+			<-releaseEast
+			slot := miaospeed.SlaveEntrySlot{
+				ProxyInfo:      miaospeed.ProxyInfo{Name: "n0", Address: "198.51.100.1:443", Type: "Trojan"},
+				InvokeDuration: 15,
+				Matrices:       []miaospeed.MatrixResponse{{Type: miaospeed.MatrixRTTPing, Payload: `{"Value":12}`}},
+			}
+			_ = conn.WriteJSON(map[string]any{"ID": req.Basics.ID, "Result": map[string]any{"Results": []miaospeed.SlaveEntrySlot{slot}}})
+		}))
+		defer wsEast.Close()
+		wsWest := newA1SuccessWS(t, &westDials)
+		defer wsWest.Close()
+
+		st, err := store.Open(ctx, filepath.Join(t.TempDir(), "db", "a2_r1_cancel_ctrl.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = st.Close() }()
+
+		broker := events.NewBroker(32)
+		tracker := health.NewTracker(3, 2)
+		sched, err := New(st, broker, tracker, 2, []BackendSpec{
+			{
+				ID: "east", Name: "East", AdminEnabled: true, AllowedModes: []string{"ping"},
+				APIVersion: miaospeed.APIV1, Invoker: "1", MaxConcurrency: 1,
+				Endpoint: miaospeed.EndpointConfig{Address: "ws" + strings.TrimPrefix(wsEast.URL, "http"), Token: "tok"},
+			},
+			{
+				ID: "west", Name: "West", AdminEnabled: true, AllowedModes: []string{"ping"},
+				APIVersion: miaospeed.APIV1, Invoker: "1", MaxConcurrency: 1,
+				Endpoint: miaospeed.EndpointConfig{Address: "ws" + strings.TrimPrefix(wsWest.URL, "http"), Token: "tok"},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sched.Start()
+		defer func() { _ = sched.Shutdown(ctx) }()
+
+		alice := &access.Principal{
+			ID: "alice", AllowedBackends: map[string]struct{}{"east": {}, "west": {}}, AllowedModes: map[string]struct{}{"ping": {}},
+			MaxConcurrency: 2, MaxQueueDepth: 5, MaxNodesPerTask: 10, DailyNodeUnitLimit: 10,
+		}
+		adm, err := sched.SubmitTask(ctx, SubmitRequest{
+			Principal: alice, IdemHash: "a2-r1-cancel-1", RequestHash: "r-a2-r1-cancel-1", Mode: "ping",
+			BackendIDs: []string{"east", "west"}, DispatchMode: "pipeline", SourceKind: "inline",
+			Nodes: []miaospeed.RequestNode{{Name: "n0", Payload: "name: n0\n"}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		<-eastConnected
+
+		cRes, err := sched.CancelTask(ctx, "alice", adm.Task.ID)
+		if err != nil {
+			t.Fatalf("CancelTask failed: %v", err)
+		}
+		if cRes.TaskNowTerminal {
+			t.Fatalf("expected east still running until worker finishes cancel, got %+v", cRes)
+		}
+		close(releaseEast)
+
+		dl := time.Now().Add(3 * time.Second)
+		var snap *store.TaskSnapshot
+		for time.Now().Before(dl) {
+			s, err := st.GetTaskSnapshot(ctx, "alice", adm.Task.ID)
+			if err == nil && s != nil && s.Status.IsTerminal() {
+				snap = s
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		if snap == nil {
+			t.Fatal("timed out waiting for normal cancelled task terminal")
+		}
+		q, err := st.GetQuotaDaily(ctx, "alice", time.Now().UTC().Format("2006-01-02"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("normal cancel control: task=%s east=%s west=%s westDials=%d used=%d reserved=%d",
+			snap.Status, snap.Units[0].Status, snap.Units[1].Status, westDials.Load(), q.NodesUsed, q.NodesReserved)
+		if snap.Status != store.TaskCancelled || snap.Units[0].Status != store.TaskCancelled ||
+			snap.Units[1].Status != store.TaskCancelled || westDials.Load() != 0 ||
+			q.NodesUsed != 1 || q.NodesReserved != 0 || sched.IsStorageDegraded() {
+			t.Fatalf("normal cancel control mismatch: snap=%+v q=%+v westDials=%d", snap, q, westDials.Load())
+		}
+	})
+
+	t.Run("normal_zero_slot_failure_still_releases_successor_and_settles_quota", func(t *testing.T) {
+		var eastDials, westDials atomic.Int32
+		upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+		wsEastFail := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			eastDials.Add(1)
+			conn, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			// Read request then close without emitting any progress or result slots -> normal zero-slot failure.
+			_, _, _ = conn.ReadMessage()
+			_ = conn.Close()
+		}))
+		defer wsEastFail.Close()
+		wsWest := newA1SuccessWS(t, &westDials)
+		defer wsWest.Close()
+
+		st, err := store.Open(ctx, filepath.Join(t.TempDir(), "db", "a2_r1_fail_ctrl.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = st.Close() }()
+
+		broker := events.NewBroker(32)
+		tracker := health.NewTracker(3, 2)
+		sched, err := New(st, broker, tracker, 2, []BackendSpec{
+			{
+				ID: "east", Name: "East", AdminEnabled: true, AllowedModes: []string{"ping"},
+				APIVersion: miaospeed.APIV1, Invoker: "1", MaxConcurrency: 1,
+				Endpoint: miaospeed.EndpointConfig{Address: "ws" + strings.TrimPrefix(wsEastFail.URL, "http"), Token: "tok"},
+			},
+			{
+				ID: "west", Name: "West", AdminEnabled: true, AllowedModes: []string{"ping"},
+				APIVersion: miaospeed.APIV1, Invoker: "1", MaxConcurrency: 1,
+				Endpoint: miaospeed.EndpointConfig{Address: "ws" + strings.TrimPrefix(wsWest.URL, "http"), Token: "tok"},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sched.Start()
+		defer func() { _ = sched.Shutdown(ctx) }()
+
+		alice := &access.Principal{
+			ID: "alice", AllowedBackends: map[string]struct{}{"east": {}, "west": {}}, AllowedModes: map[string]struct{}{"ping": {}},
+			MaxConcurrency: 2, MaxQueueDepth: 5, MaxNodesPerTask: 10, DailyNodeUnitLimit: 10,
+		}
+		adm, err := sched.SubmitTask(ctx, SubmitRequest{
+			Principal: alice, IdemHash: "a2-r1-fail-1", RequestHash: "r-a2-r1-fail-1", Mode: "ping",
+			BackendIDs: []string{"east", "west"}, DispatchMode: "pipeline", SourceKind: "inline",
+			Nodes: []miaospeed.RequestNode{{Name: "n0", Payload: "name: n0\n"}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		dl := time.Now().Add(4 * time.Second)
+		var snap *store.TaskSnapshot
+		for time.Now().Before(dl) {
+			s, err := st.GetTaskSnapshot(ctx, "alice", adm.Task.ID)
+			if err == nil && s != nil && s.Status.IsTerminal() {
+				snap = s
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		if snap == nil {
+			t.Fatal("timed out waiting for zero-slot failure successor task terminal")
+		}
+		q, err := st.GetQuotaDaily(ctx, "alice", time.Now().UTC().Format("2006-01-02"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("normal failure control: task=%s east=%s west=%s eastDials=%d westDials=%d used=%d reserved=%d",
+			snap.Status, snap.Units[0].Status, snap.Units[1].Status, eastDials.Load(), westDials.Load(), q.NodesUsed, q.NodesReserved)
+		if snap.Status != store.TaskPartial || snap.Units[0].Status != store.TaskFailed ||
+			snap.Units[1].Status != store.TaskSucceeded || eastDials.Load() != 1 || westDials.Load() != 1 ||
+			q.NodesUsed != 2 || q.NodesReserved != 0 || sched.IsStorageDegraded() {
+			t.Fatalf("normal zero-slot failure control mismatch: snap=%+v q=%+v eastDials=%d westDials=%d",
+				snap, q, eastDials.Load(), westDials.Load())
 		}
 	})
 
