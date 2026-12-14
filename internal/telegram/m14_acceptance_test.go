@@ -76,6 +76,8 @@ type m14LoopbackBotServer struct {
 	sendMsgFaults          []m14HTTPFault
 	editFaultsByMsgID      map[int64][]m14HTTPFault
 	postRecordSuccessDelay time.Duration
+	postRecordSendGate     func(SendMessageParams) <-chan struct{}
+	postRecordEditGate     func(EditMessageTextParams) <-chan struct{}
 	getUpdCalls            int
 	notifyCh               chan struct{}
 }
@@ -249,6 +251,10 @@ func (b *m14LoopbackBotServer) serveHTTP(w http.ResponseWriter, r *http.Request)
 			fault = &f
 		}
 		delay := b.postRecordSuccessDelay
+		var gate <-chan struct{}
+		if fault == nil && b.postRecordSendGate != nil {
+			gate = b.postRecordSendGate(p)
+		}
 		b.nextMsgID++
 		id := b.nextMsgID
 		b.sentMsgs = append(b.sentMsgs, p)
@@ -265,6 +271,13 @@ func (b *m14LoopbackBotServer) serveHTTP(w http.ResponseWriter, r *http.Request)
 			}
 			writeM14Fault(w, *fault)
 			return
+		}
+		if gate != nil {
+			select {
+			case <-gate:
+			case <-r.Context().Done():
+				return
+			}
 		}
 		if delay > 0 {
 			select {
@@ -298,6 +311,10 @@ func (b *m14LoopbackBotServer) serveHTTP(w http.ResponseWriter, r *http.Request)
 			st = fault.HTTPStatus
 		}
 		delay := b.postRecordSuccessDelay
+		var gate <-chan struct{}
+		if fault == nil && b.postRecordEditGate != nil {
+			gate = b.postRecordEditGate(p)
+		}
 		b.editedMsgs = append(b.editedMsgs, p)
 		b.editTimes = append(b.editTimes, now)
 		b.editStatuses = append(b.editStatuses, st)
@@ -313,6 +330,13 @@ func (b *m14LoopbackBotServer) serveHTTP(w http.ResponseWriter, r *http.Request)
 			}
 			writeM14Fault(w, *fault)
 			return
+		}
+		if gate != nil {
+			select {
+			case <-gate:
+			case <-r.Context().Done():
+				return
+			}
 		}
 		if delay > 0 {
 			select {

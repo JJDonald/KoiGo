@@ -72,6 +72,8 @@ type m13LoopbackTelegramHTTP struct {
 	answerHolds            map[string]*m13AnswerHold
 	autoDetectNotModified  bool
 	postRecordSuccessDelay time.Duration
+	postRecordSendGate     func(SendMessageParams) <-chan struct{}
+	postRecordEditGate     func(EditMessageTextParams) <-chan struct{}
 	calls                  []m13HTTPBotAudit
 	sent                   []m13HTTPBotAudit
 	edits                  []m13HTTPBotAudit
@@ -223,10 +225,21 @@ func startM13LoopbackTelegramHTTP(t *testing.T, token string) *m13LoopbackTelegr
 				Text: p.Text, ReplyMarkup: p.ReplyMarkup,
 			}
 			delay := h.postRecordSuccessDelay
+			var gate <-chan struct{}
+			if h.postRecordSendGate != nil {
+				gate = h.postRecordSendGate(p)
+			}
 			h.calls = append(h.calls, rec)
 			h.sent = append(h.sent, rec)
 			h.broadcastLocked()
 			h.mu.Unlock()
+			if gate != nil {
+				select {
+				case <-gate:
+				case <-r.Context().Done():
+					return
+				}
+			}
 			if delay > 0 {
 				select {
 				case <-time.After(delay):
@@ -302,10 +315,21 @@ func startM13LoopbackTelegramHTTP(t *testing.T, token string) *m13LoopbackTelegr
 				ChatID: p.ChatID, MessageID: p.MessageID, Text: p.Text, ReplyMarkup: p.ReplyMarkup,
 			}
 			delay := h.postRecordSuccessDelay
+			var gate <-chan struct{}
+			if h.postRecordEditGate != nil {
+				gate = h.postRecordEditGate(p)
+			}
 			h.calls = append(h.calls, rec)
 			h.edits = append(h.edits, rec)
 			h.broadcastLocked()
 			h.mu.Unlock()
+			if gate != nil {
+				select {
+				case <-gate:
+				case <-r.Context().Done():
+					return
+				}
+			}
 			if delay > 0 {
 				select {
 				case <-time.After(delay):

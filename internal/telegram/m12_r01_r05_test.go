@@ -1366,6 +1366,7 @@ func TestM12_R04_PanelEdit429RecoveryAndConsistency(t *testing.T) {
 		panel := snap.SentMessages[0]
 		rev1NextBtn := findButtonData(t, panel.Params.ReplyMarkup, "下一页")
 		rev1CancelBtn := findButtonData(t, panel.Params.ReplyMarkup, "取消")
+		telegram.WaitPanelButtonCommittedForTest(t, svc, panel.MessageID, rev1NextBtn, 5*time.Second)
 
 		// 2. Inject 429 retry_after=1 on first editMessageText -> click Next!
 		h.fakeSrv.EnqueueEditMessageTextFault(fakeapi.FaultRateLimit(1))
@@ -1392,6 +1393,11 @@ func TestM12_R04_PanelEdit429RecoveryAndConsistency(t *testing.T) {
 		if !strings.Contains(page2Edit.Params.Text, "第 2/3 页") {
 			t.Fatalf("expected retried edit to deliver page 2/3, got:\n%s", page2Edit.Params.Text)
 		}
+		rev2NextBtn := findButtonData(t, page2Edit.Params.ReplyMarkup, "下一页")
+		// A4 (OPUS-013): fakeapi records & broadcasts editMessageText BEFORE writing HTTP 200;
+		// wait until Service actually receives HTTP 200 and commits page 2's message ID, exact signed
+		// revision, and action map before verifying that old rev-1 buttons (including old Cancel) are rejected!
+		telegram.WaitPanelButtonCommittedForTest(t, svc, panel.MessageID, rev2NextBtn, 5*time.Second)
 
 		// 4. Clicking OLD rev-1 button (including old Cancel!) AFTER recovery MUST be strictly rejected with 0 edits!
 		h.fakeSrv.EnqueueUpdates(
@@ -1411,7 +1417,6 @@ func TestM12_R04_PanelEdit429RecoveryAndConsistency(t *testing.T) {
 		}
 
 		// 5. User clicks Next on recovered rev-2 -> page 3/3, then Cancel -> succeeds!
-		rev2NextBtn := findButtonData(t, page2Edit.Params.ReplyMarkup, "下一页")
 		h.fakeSrv.EnqueueUpdates(callbackUpdate(nextUpd(), "cb_r04_p3", m12UserBUID, m12UserBUID, "private", 0, panel.MessageID, rev2NextBtn))
 		p3Snap := waitAudit(t, h.fakeSrv, "page 3/3 edit", func(a fakeapi.AuditSnapshot) bool {
 			return a.EditMessageTextCalls == 3
@@ -1421,6 +1426,7 @@ func TestM12_R04_PanelEdit429RecoveryAndConsistency(t *testing.T) {
 		}
 
 		rev3CancelBtn := findButtonData(t, p3Snap.EditedMessages[2].Params.ReplyMarkup, "取消")
+		telegram.WaitPanelButtonCommittedForTest(t, svc, panel.MessageID, rev3CancelBtn, 5*time.Second)
 		h.fakeSrv.EnqueueUpdates(callbackUpdate(nextUpd(), "cb_r04_cancel", m12UserBUID, m12UserBUID, "private", 0, panel.MessageID, rev3CancelBtn))
 		cancSnap := waitAudit(t, h.fakeSrv, "cancel after recovery", func(a fakeapi.AuditSnapshot) bool {
 			return a.AnswerCallbackCalls == 5 && a.EditMessageTextCalls == 4
@@ -1466,6 +1472,7 @@ func TestM12_R04_PanelEdit429RecoveryAndConsistency(t *testing.T) {
 		rev1Next := findButtonData(t, panel.Params.ReplyMarkup, "下一页")
 		rev1Toggle := findButtonData(t, panel.Params.ReplyMarkup, "be01")
 		rev1Cancel := findButtonData(t, panel.Params.ReplyMarkup, "取消")
+		telegram.WaitPanelButtonCommittedForTest(t, svc, panel.MessageID, rev1Next, 5*time.Second)
 
 		// Inject 429 retry_after=1 so session stays in rev=2, deliveredRev=1 during backoff.
 		h.fakeSrv.EnqueueEditMessageTextFault(fakeapi.FaultRateLimit(1))
@@ -1523,6 +1530,7 @@ func TestM12_R04_PanelEdit429RecoveryAndConsistency(t *testing.T) {
 		})
 		panel := snap.SentMessages[0]
 		rev1Next := findButtonData(t, panel.Params.ReplyMarkup, "下一页")
+		telegram.WaitPanelButtonCommittedForTest(t, svc, panel.MessageID, rev1Next, 5*time.Second)
 
 		h.fakeSrv.EnqueueEditMessageTextFault(fakeapi.FaultRateLimit(1))
 		h.fakeSrv.EnqueueUpdates(callbackUpdate(2, "cb_rev_429", m12UserBUID, m12UserBUID, "private", 0, panel.MessageID, rev1Next))
@@ -1582,6 +1590,7 @@ func TestM12_R04_PanelEdit429RecoveryAndConsistency(t *testing.T) {
 		panel := snap.SentMessages[0]
 		rev1Next := findButtonData(t, panel.Params.ReplyMarkup, "下一页")
 		rev1Cancel := findButtonData(t, panel.Params.ReplyMarkup, "取消")
+		telegram.WaitPanelButtonCommittedForTest(t, svc, panel.MessageID, rev1Next, 5*time.Second)
 
 		h.fakeSrv.EnqueueEditMessageTextFault(fakeapi.FaultDropConnection())
 		h.fakeSrv.EnqueueUpdates(callbackUpdate(2, "cb_eof_edit", m12UserBUID, m12UserBUID, "private", 0, panel.MessageID, rev1Next))
@@ -1640,6 +1649,7 @@ func TestM12_R04_PanelEdit429RecoveryAndConsistency(t *testing.T) {
 		panel1 := snap.SentMessages[0]
 		rev1Next := findButtonData(t, panel1.Params.ReplyMarkup, "下一页")
 		rev1Cancel := findButtonData(t, panel1.Params.ReplyMarkup, "取消")
+		telegram.WaitPanelButtonCommittedForTest(t, svc, panel1.MessageID, rev1Next, 5*time.Second)
 		tok1, ok := telegram.VerifyCallbackToken(cbSecret, m12BotID, rev1Next)
 		if !ok {
 			t.Fatal("VerifyCallbackToken(rev1Next) failed")
@@ -1687,6 +1697,7 @@ func TestM12_R04_PanelEdit429RecoveryAndConsistency(t *testing.T) {
 		})
 		panel2 := snap.SentMessages[1]
 		panel2Next := findButtonData(t, panel2.Params.ReplyMarkup, "下一页")
+		telegram.WaitPanelButtonCommittedForTest(t, svc, panel2.MessageID, panel2Next, 5*time.Second)
 		h.fakeSrv.EnqueueUpdates(callbackUpdate(6, "cb_r04_fresh_panel_next", m12UserBUID, m12UserBUID, "private", 0, panel2.MessageID, panel2Next))
 		snap = waitAudit(t, h.fakeSrv, "fresh panel edits normally", func(a fakeapi.AuditSnapshot) bool {
 			return a.EditMessageTextCalls == 2 && a.AnswerCallbackCalls == 4
@@ -1697,6 +1708,7 @@ func TestM12_R04_PanelEdit429RecoveryAndConsistency(t *testing.T) {
 
 		// Case 2: HTTP 502 Bad Gateway on editMessageText -> delivery_unknown, 0 replacement panels!
 		panel2NextP3 := findButtonData(t, snap.EditedMessages[1].Params.ReplyMarkup, "下一页")
+		telegram.WaitPanelButtonCommittedForTest(t, svc, panel2.MessageID, panel2NextP3, 5*time.Second)
 		tok2, _ := telegram.VerifyCallbackToken(cbSecret, m12BotID, panel2NextP3)
 		h.fakeSrv.EnqueueEditMessageTextFault(fakeapi.FaultBadGateway())
 		h.fakeSrv.EnqueueUpdates(callbackUpdate(7, "cb_r04_502_edit", m12UserBUID, m12UserBUID, "private", 0, panel2.MessageID, panel2NextP3))
@@ -1717,6 +1729,7 @@ func TestM12_R04_PanelEdit429RecoveryAndConsistency(t *testing.T) {
 		})
 		panel3 := snap.SentMessages[2]
 		panel3Next := findButtonData(t, panel3.Params.ReplyMarkup, "下一页")
+		telegram.WaitPanelButtonCommittedForTest(t, svc, panel3.MessageID, panel3Next, 5*time.Second)
 		tok3, _ := telegram.VerifyCallbackToken(cbSecret, m12BotID, panel3Next)
 		h.fakeSrv.EnqueueEditMessageTextFault(fakeapi.Fault{
 			HTTPStatus:  http.StatusTooManyRequests,
@@ -1806,6 +1819,7 @@ func TestM12_R04_PanelEdit429RecoveryAndConsistency(t *testing.T) {
 		panelEmpty := snap.SentMessages[2]
 		emptyNext := findButtonData(t, panelEmpty.Params.ReplyMarkup, "下一页")
 		emptyCancel := findButtonData(t, panelEmpty.Params.ReplyMarkup, "取消")
+		telegram.WaitPanelButtonCommittedForTest(t, svc, panelEmpty.MessageID, emptyNext, 5*time.Second)
 		emptyTok, ok := telegram.VerifyCallbackToken(cbSecret, m12BotID, emptyNext)
 		if !ok {
 			t.Fatal("VerifyCallbackToken(emptyNext) failed")
@@ -1845,6 +1859,7 @@ func TestM12_R04_PanelEdit429RecoveryAndConsistency(t *testing.T) {
 		panelBadMsg := snap.SentMessages[3]
 		badMsgNext := findButtonData(t, panelBadMsg.Params.ReplyMarkup, "下一页")
 		badMsgCancel := findButtonData(t, panelBadMsg.Params.ReplyMarkup, "取消")
+		telegram.WaitPanelButtonCommittedForTest(t, svc, panelBadMsg.MessageID, badMsgNext, 5*time.Second)
 		badMsgTok, ok := telegram.VerifyCallbackToken(cbSecret, m12BotID, badMsgNext)
 		if !ok {
 			t.Fatal("VerifyCallbackToken(badMsgNext) failed")
@@ -1883,6 +1898,7 @@ func TestM12_R04_PanelEdit429RecoveryAndConsistency(t *testing.T) {
 		panelBadChat := snap.SentMessages[4]
 		badChatNext := findButtonData(t, panelBadChat.Params.ReplyMarkup, "下一页")
 		badChatCancel := findButtonData(t, panelBadChat.Params.ReplyMarkup, "取消")
+		telegram.WaitPanelButtonCommittedForTest(t, svc, panelBadChat.MessageID, badChatNext, 5*time.Second)
 		badChatTok, ok := telegram.VerifyCallbackToken(cbSecret, m12BotID, badChatNext)
 		if !ok {
 			t.Fatal("VerifyCallbackToken(badChatNext) failed")

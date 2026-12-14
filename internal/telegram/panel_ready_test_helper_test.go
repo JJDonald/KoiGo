@@ -4,9 +4,19 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
+
+// WaitPanelButtonCommittedForTest is a test-only bridge (compiled strictly under `go test`,
+// never exported in production builds) allowing external `telegram_test` suites (e.g. M12)
+// to wait until Service has actually committed the panel message ID, exact signed revision,
+// and action map for btnData (A4 / OPUS-013).
+func WaitPanelButtonCommittedForTest(t *testing.T, svc *Service, expectMsgID int64, btnData string, timeout time.Duration) {
+	t.Helper()
+	waitPanelButtonCommitted(t, svc, expectMsgID, btnData, true, timeout)
+}
 
 // waitPanelButtonCommitted waits (bounded, strictly obeying each panel's lock hierarchy) until
 // Service has actually received and verified the Telegram HTTP 200 response for the message
@@ -19,6 +29,11 @@ import (
 // When waitIdle is true on a resultPager ("pg_"), it also waits until any prior background
 // runResultPagerAction goroutine releases rp.busy.
 func waitPanelButtonCommitted(t *testing.T, svc *Service, expectMsgID int64, btnData string, waitIdle bool, timeout time.Duration) {
+	t.Helper()
+	waitPanelButtonCommittedObserved(t, svc, expectMsgID, btnData, waitIdle, timeout, nil)
+}
+
+func waitPanelButtonCommittedObserved(t *testing.T, svc *Service, expectMsgID int64, btnData string, waitIdle bool, timeout time.Duration, onNotReady func()) {
 	t.Helper()
 	if svc == nil {
 		t.Fatalf("waitPanelButtonCommitted: nil Service")
@@ -39,6 +54,9 @@ func waitPanelButtonCommitted(t *testing.T, svc *Service, expectMsgID int64, btn
 		ready, desc := isPanelButtonCommitted(svc, tok, expectMsgID, waitIdle)
 		if ready {
 			return
+		}
+		if onNotReady != nil {
+			onNotReady()
 		}
 		lastState = desc
 		if !time.Now().Before(deadline) {
@@ -183,21 +201,89 @@ func (h *m13TestHarness) waitButtonReady(t *testing.T, msgID int64, btnData stri
 	waitPanelButtonCommitted(t, h.svc, msgID, btnData, true, 5*time.Second)
 }
 
-// TestV034_R04_PanelReadinessSyncUnderDelayedHTTP200 mirrors Astra's V034-R04 delayed-response
-// overlay: the mock Telegram HTTP server appends audit records and broadcasts BEFORE holding
-// HTTP 200 response delivery for 120ms. Under this intentional delay, waitButtonReady MUST
-// reliably wait until Service actually receives HTTP 200 and commits registration / deliveredRev /
-// deliveredActions / !busy across both statusPanel (M13-R06) and resultPager (M14-R01B/R03C/R08B).
+// assertGatedCommitTransition proves with a deterministic response gate (zero minimum-duration
+// wall-clock assertions; timeouts guard only against deadlock, A4 / N03):
+//  1. While the mock HTTP server has recorded & broadcast the request but held the HTTP 200 response
+//     on gate, isPanelButtonCommitted returns false AND waitPanelButtonCommitted stays blocked.
+//  2. Once close(gate) releases the HTTP 200 response, waitPanelButtonCommitted unblocks and the
+//     exact panel message ID, signed revision, action map, and idle state are committed.
+func assertGatedCommitTransition(t *testing.T, svc *Service, msgID int64, btnData string, gate chan struct{}, label string) CallbackToken {
+	t.Helper()
+	tok, ok := VerifyCallbackToken(svc.callbackSecret, svc.botID, btnData)
+	if !ok {
+		t.Fatalf("%s: invalid callback token %q", label, btnData)
+	}
+	if ready, _ := isPanelButtonCommitted(svc, tok, msgID, true); ready {
+		t.Fatalf("%s: target button was already committed before HTTP 200 response was released", label)
+	}
+
+	firstObservedBlocked := make(chan struct{})
+	waitDone := make(chan struct{})
+	var blockOnce sync.Once
+	go func() {
+		defer close(waitDone)
+		waitPanelButtonCommittedObserved(t, svc, msgID, btnData, true, 5*time.Second, func() {
+			blockOnce.Do(func() { close(firstObservedBlocked) })
+		})
+	}()
+
+	// Prove the waiter actually ran and observed the uncommitted state while HTTP 200 is gated.
+	select {
+	case <-firstObservedBlocked:
+	case <-waitDone:
+		t.Fatalf("%s: waitPanelButtonCommitted returned before HTTP 200 gate was released", label)
+	case <-time.After(3 * time.Second):
+		t.Fatalf("%s: timed out waiting for observer to enter gated wait", label)
+	}
+	if ready, _ := isPanelButtonCommitted(svc, tok, msgID, true); ready {
+		t.Fatalf("%s: target button became committed while HTTP 200 gate was still held", label)
+	}
+	select {
+	case <-waitDone:
+		t.Fatalf("%s: waitPanelButtonCommitted exited while HTTP 200 gate was still held", label)
+	default:
+	}
+
+	// Release the gated HTTP 200 response and confirm the waiter unblocks on real state commit.
+	close(gate)
+	select {
+	case <-waitDone:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("%s: timed out waiting for panel button commit after releasing HTTP 200 gate", label)
+	}
+
+	if ready, desc := isPanelButtonCommitted(svc, tok, msgID, true); !ready {
+		t.Fatalf("%s: expected button committed after gate release, got not ready: %s", label, desc)
+	}
+	return tok
+}
+
+// TestV034_R04_PanelReadinessSyncUnderDelayedHTTP200 verifies V034-R04 / A4 (N03) with deterministic
+// controllable HTTP 200 response gates: the mock Telegram HTTP server appends audit records and
+// broadcasts BEFORE holding the HTTP 200 response on a channel gate. Across both statusPanel
+// (M13-R06) and resultPager (M14-R01B/R03C/R08B), we prove:
+//   - While the response is gated, target registration / deliveredRev / deliveredActions / !busy
+//     are NOT committed and waitPanelButtonCommitted remains blocked.
+//   - Once released, message ID, exact signed revision, and action map commit cleanly, and
+//     subsequent stale/active button interactions behave per contract.
 func TestV034_R04_PanelReadinessSyncUnderDelayedHTTP200(t *testing.T) {
 	t.Run("status_panel_send_and_429_recovery_edit_delayed_200", func(t *testing.T) {
 		h := newM13HTTPHarness(t, m13HTTPHarnessOpts{progressInterval: 20 * time.Millisecond})
+
+		sendGate := make(chan struct{})
+		editGate := make(chan struct{})
 		h.botHTTP.mu.Lock()
-		h.botHTTP.postRecordSuccessDelay = 120 * time.Millisecond
+		h.botHTTP.postRecordSendGate = func(p SendMessageParams) <-chan struct{} {
+			if strings.Contains(p.Text, "【本人近期测速任务 · /status】") {
+				return sendGate
+			}
+			return nil
+		}
 		h.botHTTP.mu.Unlock()
 
 		h.botHTTP.push(m13DMUpdate(h.nextUpd(), h.nextMsg(), m13TestAdminUID, "/status"))
 		var stMsg m13HTTPBotAudit
-		h.botHTTP.waitFor(t, "delayed /status initial send", 4*time.Second, func() bool {
+		h.botHTTP.waitFor(t, "gated /status initial send recorded", 4*time.Second, func() bool {
 			for i := len(h.botHTTP.sent) - 1; i >= 0; i-- {
 				if strings.Contains(h.botHTTP.sent[i].Text, "【本人近期测速任务 · /status】") {
 					stMsg = h.botHTTP.sent[i]
@@ -209,18 +295,35 @@ func TestV034_R04_PanelReadinessSyncUnderDelayedHTTP200(t *testing.T) {
 		stPanelID := stMsg.MessageID
 		refBtnRev1 := m13FindBtn(t, stMsg.ReplyMarkup, "刷新列表")
 
-		// Immediately after broadcastLocked, HTTP 200 is still delayed 120ms so waitButtonReady
-		// MUST block until Service actually receives HTTP 200 and calls statusPanels.put(sp).
-		tWait1 := time.Now()
-		h.waitButtonReady(t, stPanelID, refBtnRev1)
-		if waited := time.Since(tWait1); waited < 50*time.Millisecond {
-			t.Fatalf("expected waitButtonReady to wait through delayed HTTP 200 registration, waited=%v", waited)
+		// Site 1: Prove statusPanel registration is NOT committed while sendGate is held,
+		// and commits exact message ID, signed revision, and action map once sendGate is released.
+		tok1 := assertGatedCommitTransition(t, h.svc, stPanelID, refBtnRev1, sendGate, "status_panel_initial_send")
+		sp := h.svc.statusPanels.get(tok1.SessionID)
+		if sp == nil {
+			t.Fatalf("statusPanel %s missing after sendGate release", tok1.SessionID)
+		}
+		sp.mu.Lock()
+		spMsgID, spRev, spHasAct := sp.panelMessageID, sp.deliveredRev, sp.deliveredActions[tok1.Action] != (statusPanelAction{})
+		sp.mu.Unlock()
+		if spMsgID != stPanelID || spRev != tok1.Revision || !spHasAct {
+			t.Fatalf("statusPanel initial commit mismatch: msgID=%d want=%d rev=%d want=%d hasAct=%t",
+				spMsgID, stPanelID, spRev, tok1.Revision, spHasAct)
 		}
 
-		// Inject 429 retry_after=1 -> recovery HTTP 200 edit is ALSO delayed 120ms after broadcastLocked!
+		// Arm gate for the HTTP 200 recovery edit after 429 retry_after=1.
+		h.botHTTP.mu.Lock()
+		h.botHTTP.postRecordSendGate = nil
+		h.botHTTP.postRecordEditGate = func(p EditMessageTextParams) <-chan struct{} {
+			if p.MessageID == stPanelID {
+				return editGate
+			}
+			return nil
+		}
+		h.botHTTP.mu.Unlock()
+
 		h.botHTTP.enqueueEdit429(1)
 		h.botHTTP.push(m13CallbackUpdate(h.nextUpd(), "cb_v034_r04_st_ref1", m13TestAdminUID, m13TestAdminUID, stPanelID, refBtnRev1))
-		h.botHTTP.waitFor(t, "delayed /status 429 recovery edit recorded", 4*time.Second, func() bool {
+		h.botHTTP.waitFor(t, "gated /status 429 recovery edit recorded", 4*time.Second, func() bool {
 			for _, ed := range h.botHTTP.edits {
 				if ed.MessageID == stPanelID && ed.HTTPStatus == http.StatusOK {
 					return true
@@ -229,6 +332,7 @@ func TestV034_R04_PanelReadinessSyncUnderDelayedHTTP200(t *testing.T) {
 			return false
 		})
 		h.botHTTP.mu.Lock()
+		h.botHTTP.postRecordEditGate = nil
 		var rev2Markup *InlineKeyboardMarkup
 		for _, c := range h.botHTTP.calls {
 			if c.Method == "editMessageText" && c.MessageID == stPanelID && c.HTTPStatus == http.StatusOK {
@@ -239,13 +343,18 @@ func TestV034_R04_PanelReadinessSyncUnderDelayedHTTP200(t *testing.T) {
 		h.botHTTP.mu.Unlock()
 		refBtnRev2 := m13FindBtn(t, rev2Markup, "刷新列表")
 
-		// Wait through the 120ms delayed HTTP 200 edit commit BEFORE clicking stale rev=1!
-		tWait2 := time.Now()
-		h.waitButtonReady(t, stPanelID, refBtnRev2)
-		if waited := time.Since(tWait2); waited < 50*time.Millisecond {
-			t.Fatalf("expected waitButtonReady to wait through delayed HTTP 200 edit commit, waited=%v", waited)
+		// Site 2: Prove recovery rev=2 is NOT committed while editGate is held,
+		// then commits exact message ID, signed rev=2, and action map once editGate is released.
+		tok2 := assertGatedCommitTransition(t, h.svc, stPanelID, refBtnRev2, editGate, "status_panel_429_recovery_edit")
+		sp.mu.Lock()
+		spMsgID, spRev, spHasAct = sp.panelMessageID, sp.deliveredRev, sp.deliveredActions[tok2.Action] != (statusPanelAction{})
+		sp.mu.Unlock()
+		if spMsgID != stPanelID || spRev != tok2.Revision || !spHasAct {
+			t.Fatalf("statusPanel recovery commit mismatch: msgID=%d want=%d rev=%d want=%d hasAct=%t",
+				spMsgID, stPanelID, spRev, tok2.Revision, spHasAct)
 		}
 
+		// Verify stale rev=1 is rejected as expired and active rev=2 succeeds!
 		h.botHTTP.mu.Lock()
 		ansBeforeOld := len(h.botHTTP.answers)
 		h.botHTTP.mu.Unlock()
@@ -257,7 +366,7 @@ func TestV034_R04_PanelReadinessSyncUnderDelayedHTTP200(t *testing.T) {
 		staleAns := h.botHTTP.answers[len(h.botHTTP.answers)-1].Text
 		h.botHTTP.mu.Unlock()
 		if !strings.Contains(staleAns, "已过期") {
-			t.Fatalf("V034-R04 regression: stale rev=1 not rejected as expired after delayed HTTP 200 commit, got %q", staleAns)
+			t.Fatalf("V034-R04 regression: stale rev=1 not rejected as expired after gated HTTP 200 commit, got %q", staleAns)
 		}
 
 		h.botHTTP.mu.Lock()
@@ -271,15 +380,23 @@ func TestV034_R04_PanelReadinessSyncUnderDelayedHTTP200(t *testing.T) {
 
 	t.Run("result_pager_send_edit_and_unknown_under_delayed_200", func(t *testing.T) {
 		h := newM14Harness(t, m14HarnessOpts{fontMode: "cjk", rowsPerPage: 1, maxPagesPerTask: 1})
+
+		pagerSendGate := make(chan struct{})
+		pagerEditGate := make(chan struct{})
 		h.botSrv.mu.Lock()
-		h.botSrv.postRecordSuccessDelay = 120 * time.Millisecond
+		h.botSrv.postRecordSendGate = func(p SendMessageParams) <-chan struct{} {
+			if m14FindButtonByPrefix(p.ReplyMarkup, "加载下一页") != "" {
+				return pagerSendGate
+			}
+			return nil
+		}
 		h.botSrv.mu.Unlock()
 
 		h.sendCmdAndConfirm(m13TestAdminUID, "/ping?s=beA&sort=o&include=HK demo")
 
 		var pagerMsgID int64
 		var p2Btn string
-		h.botSrv.waitFor(t, "delayed pager sendMessage", 8*time.Second, func() bool {
+		h.botSrv.waitFor(t, "gated pager sendMessage recorded", 8*time.Second, func() bool {
 			if len(h.botSrv.uploads) < 1 {
 				return false
 			}
@@ -293,18 +410,38 @@ func TestV034_R04_PanelReadinessSyncUnderDelayedHTTP200(t *testing.T) {
 			return false
 		})
 
-		// Wait through the 120ms delayed HTTP 200 sendMessage commit so resultPagers.put completes!
-		tWaitSend := time.Now()
-		h.waitButtonReady(t, pagerMsgID, p2Btn)
-		if waited := time.Since(tWaitSend); waited < 50*time.Millisecond {
-			t.Fatalf("expected waitButtonReady to wait through delayed pager sendMessage 200, waited=%v", waited)
+		// Site 3: Prove resultPager registration is NOT committed while pagerSendGate is held,
+		// and commits exact message ID, signed revision, action map, and !busy once released.
+		tokP2 := assertGatedCommitTransition(t, h.svc, pagerMsgID, p2Btn, pagerSendGate, "result_pager_initial_send")
+		rp := h.svc.resultPagers.get(tokP2.SessionID)
+		if rp == nil {
+			t.Fatalf("resultPager %s missing after pagerSendGate release", tokP2.SessionID)
+		}
+		rp.mu.Lock()
+		rpMsgID, rpRev, rpBusy := rp.panelMessageID, rp.deliveredRev, rp.busy
+		_, rpHasAct := rp.deliveredActions[tokP2.Action]
+		rp.mu.Unlock()
+		if rpMsgID != pagerMsgID || rpRev != tokP2.Revision || !rpHasAct || rpBusy {
+			t.Fatalf("resultPager initial commit mismatch: msgID=%d want=%d rev=%d want=%d hasAct=%t busy=%t",
+				rpMsgID, pagerMsgID, rpRev, tokP2.Revision, rpHasAct, rpBusy)
 		}
 
-		// Drop connection on Page 2 -> unknown -> advances panel to Page 3 (whose HTTP 200 edit is ALSO delayed 120ms)!
+		// Arm gate for the unknown->page3 editMessageText HTTP 200 response.
+		h.botSrv.mu.Lock()
+		h.botSrv.postRecordSendGate = nil
+		h.botSrv.postRecordEditGate = func(p EditMessageTextParams) <-chan struct{} {
+			if p.MessageID == pagerMsgID && strings.Contains(p.Text, "unknown") && m14FindButtonByPrefix(p.ReplyMarkup, "加载下一页") != "" {
+				return pagerEditGate
+			}
+			return nil
+		}
+		h.botSrv.mu.Unlock()
+
+		// Drop connection on Page 2 -> unknown -> advances panel to Page 3 (HTTP 200 gated on pagerEditGate).
 		h.botSrv.enqueuePhotoFault(m14HTTPFault{DropConn: true})
 		h.botSrv.push(m14DMCallback(h.nextUpd(), "cb_v034_r04_pg_unk", m13TestAdminUID, pagerMsgID, p2Btn))
 		var p3Btn string
-		h.botSrv.waitFor(t, "delayed pager unknown->page3 edit", 8*time.Second, func() bool {
+		h.botSrv.waitFor(t, "gated pager unknown->page3 edit recorded", 8*time.Second, func() bool {
 			for i := len(h.botSrv.editedMsgs) - 1; i >= 0; i-- {
 				em := h.botSrv.editedMsgs[i]
 				if em.MessageID == pagerMsgID && strings.Contains(em.Text, "unknown") {
@@ -316,16 +453,25 @@ func TestV034_R04_PanelReadinessSyncUnderDelayedHTTP200(t *testing.T) {
 			}
 			return false
 		})
+		h.botSrv.mu.Lock()
+		h.botSrv.postRecordEditGate = nil
+		h.botSrv.mu.Unlock()
 
-		// Wait through the 120ms delayed HTTP 200 editMessageText commit + !rp.busy BEFORE clicking Page 3!
-		tWaitEdit := time.Now()
-		h.waitButtonReady(t, pagerMsgID, p3Btn)
-		if waited := time.Since(tWaitEdit); waited < 50*time.Millisecond {
-			t.Fatalf("expected waitButtonReady to wait through delayed pager editMessageText 200, waited=%v", waited)
+		// Site 4: Prove unknown->page3 edit + !rp.busy is NOT committed while pagerEditGate is held,
+		// and commits exact message ID, signed revision, action map, and !busy once released.
+		tokP3 := assertGatedCommitTransition(t, h.svc, pagerMsgID, p3Btn, pagerEditGate, "result_pager_unknown_page3_edit")
+		rp.mu.Lock()
+		rpMsgID, rpRev, rpBusy = rp.panelMessageID, rp.deliveredRev, rp.busy
+		_, rpHasAct = rp.deliveredActions[tokP3.Action]
+		rp.mu.Unlock()
+		if rpMsgID != pagerMsgID || rpRev != tokP3.Revision || !rpHasAct || rpBusy {
+			t.Fatalf("resultPager edit commit mismatch: msgID=%d want=%d rev=%d want=%d hasAct=%t busy=%t",
+				rpMsgID, pagerMsgID, rpRev, tokP3.Revision, rpHasAct, rpBusy)
 		}
 
+		// Verify clicking Page 3 after committed transition uploads Page 3 cleanly!
 		h.botSrv.push(m14DMCallback(h.nextUpd(), "cb_v034_r04_pg_p3", m13TestAdminUID, pagerMsgID, p3Btn))
-		h.botSrv.waitFor(t, "page 3 uploaded cleanly under delayed HTTP 200", 8*time.Second, func() bool {
+		h.botSrv.waitFor(t, "page 3 uploaded cleanly after gated edit commit", 8*time.Second, func() bool {
 			return len(h.botSrv.uploads) >= 3
 		})
 	})
