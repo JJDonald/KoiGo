@@ -283,3 +283,258 @@ slaveConfig:
 		t.Fatalf("duplicate backend IDs should block both entries, got %+v", rep.Counts)
 	}
 }
+
+// TestKoipyDispatchSchedulingUnifiedPreflightAndCatalogA3 verifies A3 (OPUS-009):
+// The exact same synthetic Koipy YAML inputs MUST produce consistent semantics across M03 preflight
+// (Check / analyzeM03), M05 command previews (dispatch_mode_gap_in_v02), and runtime StaticCatalog
+// loading, including case/whitespace normalization and conservative fallback without widening concurrency.
+func TestKoipyDispatchSchedulingUnifiedPreflightAndCatalogA3(t *testing.T) {
+	cases := []struct {
+		name             string
+		speedSchedLine   string // YAML line under slaveConfig (empty means omitted)
+		wantCategory     string // m03.DispatchCategory
+		wantRuntimeMode  string // StaticCatalog.DispatchScheduling
+		wantSource       string // StaticCatalog.DispatchSource
+		wantDefaulted    bool
+		wantUnrecognized bool
+		wantFindingCode  string
+		wantFindingSev   Severity
+		wantM05V02Gap    bool
+	}{
+		{
+			name:             "omitted",
+			speedSchedLine:   "",
+			wantCategory:     "pipeline",
+			wantRuntimeMode:  "pipeline",
+			wantSource:       "omitted",
+			wantDefaulted:    true,
+			wantUnrecognized: false,
+			wantFindingCode:  "dispatch_mode_default_pipeline_v02_gap",
+			wantFindingSev:   SeverityInfo,
+			wantM05V02Gap:    true,
+		},
+		{
+			name:             "null",
+			speedSchedLine:   "  speedScheduling: null",
+			wantCategory:     "pipeline",
+			wantRuntimeMode:  "pipeline",
+			wantSource:       "omitted",
+			wantDefaulted:    true,
+			wantUnrecognized: false,
+			wantFindingCode:  "dispatch_mode_default_pipeline_v02_gap",
+			wantFindingSev:   SeverityInfo,
+			wantM05V02Gap:    true,
+		},
+		{
+			name:             "explicit_empty",
+			speedSchedLine:   `  speedScheduling: ""`,
+			wantCategory:     "pipeline",
+			wantRuntimeMode:  "pipeline",
+			wantSource:       "explicit_empty",
+			wantDefaulted:    false,
+			wantUnrecognized: false,
+			wantFindingCode:  "dispatch_mode_empty_pipeline_v02_gap",
+			wantFindingSev:   SeverityInfo,
+			wantM05V02Gap:    true,
+		},
+		{
+			name:             "explicit_whitespace",
+			speedSchedLine:   `  speedScheduling: "   "`,
+			wantCategory:     "pipeline",
+			wantRuntimeMode:  "pipeline",
+			wantSource:       "explicit_empty",
+			wantDefaulted:    false,
+			wantUnrecognized: false,
+			wantFindingCode:  "dispatch_mode_empty_pipeline_v02_gap",
+			wantFindingSev:   SeverityInfo,
+			wantM05V02Gap:    true,
+		},
+		{
+			name:             "explicit_pipeline_case_whitespace",
+			speedSchedLine:   `  speedScheduling: "  PiPeLiNe  "`,
+			wantCategory:     "pipeline",
+			wantRuntimeMode:  "pipeline",
+			wantSource:       "explicit",
+			wantDefaulted:    false,
+			wantUnrecognized: false,
+			wantFindingCode:  "dispatch_mode_pipeline_v02_gap",
+			wantFindingSev:   SeverityWarning,
+			wantM05V02Gap:    true,
+		},
+		{
+			name:             "explicit_sequential",
+			speedSchedLine:   `  speedScheduling: sequential`,
+			wantCategory:     "sequential",
+			wantRuntimeMode:  "sequential",
+			wantSource:       "explicit",
+			wantDefaulted:    false,
+			wantUnrecognized: false,
+			wantFindingCode:  "dispatch_mode_sequential_v02_gap",
+			wantFindingSev:   SeverityWarning,
+			wantM05V02Gap:    true,
+		},
+		{
+			name:             "explicit_serial_case_whitespace",
+			speedSchedLine:   `  speedScheduling: "  SERIAL "`,
+			wantCategory:     "sequential",
+			wantRuntimeMode:  "sequential",
+			wantSource:       "explicit",
+			wantDefaulted:    false,
+			wantUnrecognized: false,
+			wantFindingCode:  "dispatch_mode_sequential_v02_gap",
+			wantFindingSev:   SeverityWarning,
+			wantM05V02Gap:    true,
+		},
+		{
+			name:             "explicit_concurrent",
+			speedSchedLine:   `  speedScheduling: concurrent`,
+			wantCategory:     "ungated",
+			wantRuntimeMode:  "concurrent",
+			wantSource:       "explicit",
+			wantDefaulted:    false,
+			wantUnrecognized: false,
+			wantFindingCode:  "dispatch_mode_ungated",
+			wantFindingSev:   SeverityInfo,
+			wantM05V02Gap:    false,
+		},
+		{
+			name:             "explicit_parallel_case_whitespace",
+			speedSchedLine:   `  speedScheduling: " Parallel "`,
+			wantCategory:     "ungated",
+			wantRuntimeMode:  "concurrent",
+			wantSource:       "explicit",
+			wantDefaulted:    false,
+			wantUnrecognized: false,
+			wantFindingCode:  "dispatch_mode_ungated",
+			wantFindingSev:   SeverityInfo,
+			wantM05V02Gap:    false,
+		},
+		{
+			name:             "unrecognized_none",
+			speedSchedLine:   `  speedScheduling: "none"`,
+			wantCategory:     "pipeline",
+			wantRuntimeMode:  "pipeline",
+			wantSource:       "unrecognized",
+			wantDefaulted:    false,
+			wantUnrecognized: true,
+			wantFindingCode:  "dispatch_mode_unrecognized_conservative_pipeline",
+			wantFindingSev:   SeverityWarning,
+			wantM05V02Gap:    true,
+		},
+		{
+			name:             "unrecognized_ungated",
+			speedSchedLine:   `  speedScheduling: " UNGATED "`,
+			wantCategory:     "pipeline",
+			wantRuntimeMode:  "pipeline",
+			wantSource:       "unrecognized",
+			wantDefaulted:    false,
+			wantUnrecognized: true,
+			wantFindingCode:  "dispatch_mode_unrecognized_conservative_pipeline",
+			wantFindingSev:   SeverityWarning,
+			wantM05V02Gap:    true,
+		},
+		{
+			name:             "unrecognized_typo",
+			speedSchedLine:   `  speedScheduling: "pipeilne"`,
+			wantCategory:     "pipeline",
+			wantRuntimeMode:  "pipeline",
+			wantSource:       "unrecognized",
+			wantDefaulted:    false,
+			wantUnrecognized: true,
+			wantFindingCode:  "dispatch_mode_unrecognized_conservative_pipeline",
+			wantFindingSev:   SeverityWarning,
+			wantM05V02Gap:    true,
+		},
+		{
+			name:             "unrecognized_non_scalar",
+			speedSchedLine:   `  speedScheduling: [concurrent]`,
+			wantCategory:     "pipeline",
+			wantRuntimeMode:  "pipeline",
+			wantSource:       "unrecognized",
+			wantDefaulted:    false,
+			wantUnrecognized: true,
+			wantFindingCode:  "dispatch_mode_unrecognized_conservative_pipeline",
+			wantFindingSev:   SeverityWarning,
+			wantM05V02Gap:    true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			yamlDoc := "admin: [1001]\nbot:\n  commands:\n    - name: multi\n      enable: true\n      rule: multi_tpl\nrules:\n  - name: multi_tpl\n    slaveid: [be1, be2]\n    script: [TEST_PING_RTT]\nslaveConfig:\n"
+			if tc.speedSchedLine != "" {
+				yamlDoc += tc.speedSchedLine + "\n"
+			}
+			yamlDoc += `  slaves:
+    - id: be1
+      address: wss://b1.example.invalid:443
+      path: /ws
+      apiVersion: 1
+      token: TOK1
+      invoker: "1"
+    - id: be2
+      address: wss://b2.example.invalid:443
+      path: /ws
+      apiVersion: 1
+      token: TOK2
+      invoker: "1"
+`
+			cfgPath := filepath.Join(t.TempDir(), "a3.yaml")
+			if err := os.WriteFile(cfgPath, []byte(yamlDoc), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			// 1. Preflight M03 internal classification + Check report
+			col := NewCollector()
+			root, ok := LoadYAMLRoot(cfgPath, col)
+			if !ok {
+				t.Fatalf("LoadYAMLRoot failed: %+v", col.Findings())
+			}
+			doc := ParseKoipyDoc(root, col)
+			counts := Counts{}
+			m02 := analyzeM02(doc, &counts, col)
+			m03 := analyzeM03(doc, m02, &counts, col)
+			if m03.DispatchCategory != tc.wantCategory {
+				t.Fatalf("m03.DispatchCategory=%q want %q", m03.DispatchCategory, tc.wantCategory)
+			}
+
+			rep, _ := Check(Options{ConfigPath: cfgPath})
+			if !hasFinding(rep.Findings, tc.wantFindingCode, tc.wantFindingSev, "slaveConfig.speedScheduling") {
+				t.Fatalf("missing finding (%s, %s) in %+v", tc.wantFindingCode, tc.wantFindingSev, rep.Findings)
+			}
+			// Never emit misleading old dispatch_mode_unrecognized_ungated!
+			for _, f := range rep.Findings {
+				if f.Code == "dispatch_mode_unrecognized_ungated" {
+					t.Fatalf("unexpected legacy misleading finding dispatch_mode_unrecognized_ungated: %+v", f)
+				}
+			}
+
+			// Verify M05 preview consistency for dispatch_mode_gap_in_v02
+			hasGap := false
+			for _, p := range rep.Previews {
+				for _, u := range p.Unresolved {
+					if u == "dispatch_mode_gap_in_v02" {
+						hasGap = true
+					}
+				}
+			}
+			if hasGap != tc.wantM05V02Gap {
+				t.Fatalf("M05 dispatch_mode_gap_in_v02=%v want %v (previews=%+v)", hasGap, tc.wantM05V02Gap, rep.Previews)
+			}
+
+			// 2. Runtime StaticCatalog loading from exact same YAML bytes
+			cat, err := LoadStaticCatalogBytes([]byte(yamlDoc), "")
+			if err != nil {
+				t.Fatalf("LoadStaticCatalogBytes: %v", err)
+			}
+			if cat.DispatchScheduling != tc.wantRuntimeMode ||
+				cat.DispatchSource != tc.wantSource ||
+				cat.DispatchDefaulted != tc.wantDefaulted ||
+				cat.DispatchUnrecognized != tc.wantUnrecognized {
+				t.Fatalf("StaticCatalog mismatch: got mode=%q src=%q def=%v unrec=%v; want mode=%q src=%q def=%v unrec=%v",
+					cat.DispatchScheduling, cat.DispatchSource, cat.DispatchDefaulted, cat.DispatchUnrecognized,
+					tc.wantRuntimeMode, tc.wantSource, tc.wantDefaulted, tc.wantUnrecognized)
+			}
+		})
+	}
+}

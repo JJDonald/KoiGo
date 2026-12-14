@@ -129,10 +129,89 @@ func hasExplicitSourceLimits(rt RuntimeConfig) bool {
 		(rt.AdminMaxThreads.Present && !rt.AdminMaxThreads.Null)
 }
 
+// DispatchSchedulingResolution captures the unified Koipy `slaveConfig.speedScheduling`
+// interpretation shared by M03 preflight checks and runtime StaticCatalog loading (A3 / OPUS-009).
+type DispatchSchedulingResolution struct {
+	// RuntimeMode is the canonical KoiGo scheduler mode ("sequential", "pipeline", or "concurrent").
+	RuntimeMode string
+	// PreflightCategory is the M03 preflight classification ("sequential", "pipeline", or "ungated").
+	PreflightCategory string
+	// Source distinguishes how the value was provided: "omitted", "explicit_empty", "explicit", or "unrecognized".
+	Source string
+	// Defaulted is true strictly when slaveConfig or speedScheduling was omitted or null.
+	Defaulted bool
+	// Unrecognized is true when an explicit non-empty value (including "none", "ungated", typos, or
+	// invalid YAML types) did not match a recognized Koipy mode and fell back conservatively to "pipeline".
+	Unrecognized bool
+}
+
+// ResolveKoipyDispatchScheduling implements the single shared Koipy `slaveConfig.speedScheduling`
+// interpretation rule per docs/v0.3.3-spec.md §5.2 (A3 / OPUS-009):
+//   - omitted / null               -> pipeline (Defaulted=true, Source="omitted")
+//   - explicit empty / whitespace  -> pipeline (Defaulted=false, Source="explicit_empty")
+//   - pipeline                     -> pipeline (Source="explicit")
+//   - sequential / serial          -> sequential (Source="explicit")
+//   - concurrent / parallel        -> concurrent / ungated (Source="explicit")
+//   - none / ungated / typos / non-scalar -> conservative pipeline (Unrecognized=true, Source="unrecognized")
+func ResolveKoipyDispatchScheduling(slaveCfg SlaveConfigDoc) DispatchSchedulingResolution {
+	if !slaveCfg.Present || slaveCfg.Null || !slaveCfg.SpeedScheduling.Present || slaveCfg.SpeedScheduling.Null {
+		return DispatchSchedulingResolution{
+			RuntimeMode:       "pipeline",
+			PreflightCategory: "pipeline",
+			Source:            "omitted",
+			Defaulted:         true,
+		}
+	}
+	if !slaveCfg.SpeedScheduling.Valid {
+		return DispatchSchedulingResolution{
+			RuntimeMode:       "pipeline",
+			PreflightCategory: "pipeline",
+			Source:            "unrecognized",
+			Unrecognized:      true,
+		}
+	}
+	switch strings.ToLower(strings.TrimSpace(slaveCfg.SpeedScheduling.Value)) {
+	case "":
+		return DispatchSchedulingResolution{
+			RuntimeMode:       "pipeline",
+			PreflightCategory: "pipeline",
+			Source:            "explicit_empty",
+		}
+	case "pipeline":
+		return DispatchSchedulingResolution{
+			RuntimeMode:       "pipeline",
+			PreflightCategory: "pipeline",
+			Source:            "explicit",
+		}
+	case "sequential", "serial":
+		return DispatchSchedulingResolution{
+			RuntimeMode:       "sequential",
+			PreflightCategory: "sequential",
+			Source:            "explicit",
+		}
+	case "concurrent", "parallel":
+		return DispatchSchedulingResolution{
+			RuntimeMode:       "concurrent",
+			PreflightCategory: "ungated",
+			Source:            "explicit",
+		}
+	default:
+		// Conservative fallback: unrecognized values (including "none", "ungated", and typos)
+		// MUST NEVER silently widen concurrency.
+		return DispatchSchedulingResolution{
+			RuntimeMode:       "pipeline",
+			PreflightCategory: "pipeline",
+			Source:            "unrecognized",
+			Unrecognized:      true,
+		}
+	}
+}
+
 func analyzeM03(doc *KoipyDoc, m02 *m02Result, counts *Counts, col *Collector) *m03Result {
+	schedRes := ResolveKoipyDispatchScheduling(doc.SlaveConfig)
 	res := &m03Result{
 		ExactBackendIndex:    make(map[string][]int),
-		DispatchCategory:     "ungated",
+		DispatchCategory:     schedRes.PreflightCategory,
 		SourceLimitsExplicit: hasExplicitSourceLimits(doc.Runtime),
 	}
 
@@ -178,36 +257,37 @@ func analyzeM03(doc *KoipyDoc, m02 *m02Result, counts *Counts, col *Collector) *
 				"已开启拓扑 geoClustering 聚类排序；该绘图聚合能力属后续阶段")
 		}
 
-		if doc.SlaveConfig.SpeedScheduling.Present && !doc.SlaveConfig.SpeedScheduling.Null && doc.SlaveConfig.SpeedScheduling.Valid {
-			dm := strings.ToLower(strings.TrimSpace(doc.SlaveConfig.SpeedScheduling.Value))
-			switch dm {
-			case "sequential", "serial":
-				res.DispatchCategory = "sequential"
+		switch schedRes.Source {
+		case "explicit":
+			switch schedRes.RuntimeMode {
+			case "sequential":
 				col.AddAt("dispatch_mode_sequential_v02_gap", SeverityWarning, "backend", "slaveConfig.speedScheduling",
 					doc.SlaveConfig.SpeedScheduling.Pos.Line, doc.SlaveConfig.SpeedScheduling.Pos.Column,
-					"检测到 sequential 串行门控多后端调度；v0.2 仅提供并发队列限制，sequential 门控编排属后续版本能力")
+					"检测到 sequential 串行门控多后端调度；v0.2 仅提供并发队列限制，v0.3.3+ 调度器已支持 sequential 门控编排")
 			case "pipeline":
-				res.DispatchCategory = "pipeline"
 				col.AddAt("dispatch_mode_pipeline_v02_gap", SeverityWarning, "backend", "slaveConfig.speedScheduling",
 					doc.SlaveConfig.SpeedScheduling.Pos.Line, doc.SlaveConfig.SpeedScheduling.Pos.Column,
-					"检测到 pipeline 流水线门控多后端调度；v0.2 暂不支持等待前序首节点完成的门控机制")
-			case "", "concurrent", "parallel", "none", "ungated":
-				res.DispatchCategory = "ungated"
+					"检测到显式 pipeline 流水线门控多后端调度；v0.2 暂不支持等待前序首节点完成的门控机制（v0.3.3+ 调度器已支持）")
+			case "concurrent":
 				col.AddAt("dispatch_mode_ungated", SeverityInfo, "backend", "slaveConfig.speedScheduling",
 					doc.SlaveConfig.SpeedScheduling.Pos.Line, doc.SlaveConfig.SpeedScheduling.Pos.Column,
-					"检测到无门控（concurrent）多后端调度模式（各后端独立排队执行，不相互门控阻塞）")
-			default:
-				res.DispatchCategory = "ungated"
-				col.AddAt("dispatch_mode_unrecognized_ungated", SeverityWarning, "backend", "slaveConfig.speedScheduling",
-					doc.SlaveConfig.SpeedScheduling.Pos.Line, doc.SlaveConfig.SpeedScheduling.Pos.Column,
-					"多后端调度模式非 sequential/pipeline/concurrent，按无门控语义解释，迁移时请人工核对")
+					"检测到并发/无前序门控（concurrent）多后端调度模式（各后端独立排队执行，不相互门控阻塞）")
 			}
-		} else if len(doc.SlaveConfig.Slaves) > 1 {
-			// Koipy's native default for speedScheduling when omitted is `pipeline`.
-			res.DispatchCategory = "pipeline"
-			col.AddAt("dispatch_mode_default_pipeline_v02_gap", SeverityInfo, "backend", "slaveConfig.speedScheduling",
-				doc.SlaveConfig.Pos.Line, doc.SlaveConfig.Pos.Column,
-				"未显式配置 slaveConfig.speedScheduling；Koipy 原生默认为 pipeline，而 v0.2 仅提供并发队列调度")
+		case "explicit_empty":
+			col.AddAt("dispatch_mode_empty_pipeline_v02_gap", SeverityInfo, "backend", "slaveConfig.speedScheduling",
+				doc.SlaveConfig.SpeedScheduling.Pos.Line, doc.SlaveConfig.SpeedScheduling.Pos.Column,
+				"检测到显式空值 slaveConfig.speedScheduling；与运行时一致按默认 pipeline 流水线门控解释（v0.2 仅提供并发队列调度，v0.3.3+ 调度器已支持 pipeline 门控）")
+		case "unrecognized":
+			col.AddAt("dispatch_mode_unrecognized_conservative_pipeline", SeverityWarning, "backend", "slaveConfig.speedScheduling",
+				doc.SlaveConfig.SpeedScheduling.Pos.Line, doc.SlaveConfig.SpeedScheduling.Pos.Column,
+				"未识别的 slaveConfig.speedScheduling 值；与运行时保持一致，保守按 pipeline 解释，绝不静默扩大并发（v0.2 仅提供并发队列调度，v0.3.3+ 按 pipeline 门控执行）")
+		case "omitted":
+			if len(doc.SlaveConfig.Slaves) > 1 {
+				// Koipy's native default for speedScheduling when omitted is `pipeline`.
+				col.AddAt("dispatch_mode_default_pipeline_v02_gap", SeverityInfo, "backend", "slaveConfig.speedScheduling",
+					doc.SlaveConfig.Pos.Line, doc.SlaveConfig.Pos.Column,
+					"未显式配置 slaveConfig.speedScheduling；Koipy 原生默认为 pipeline，而 v0.2 仅提供并发队列调度（v0.3.3+ 调度器已支持 pipeline 门控）")
+			}
 		}
 
 		if doc.SlaveConfig.HealthPresent {

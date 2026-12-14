@@ -137,6 +137,7 @@ type StaticCatalog struct {
 	ExactBackendIndex map[string][]int
 
 	DispatchScheduling     string // sequential | pipeline | concurrent
+	DispatchSource         string // omitted | explicit_empty | explicit | unrecognized
 	DispatchUnrecognized   bool
 	DispatchDefaulted      bool
 	GeoClusteringEnabled   bool
@@ -230,33 +231,17 @@ func buildStaticCatalogFromRoot(root *yaml.Node, resourcesRoot string, col *Coll
 		}
 	}
 
-	// Dispatch scheduling: Koipy default is `pipeline`; unrecognized spelling NEVER widens concurrency (Spec §5.2).
+	// Dispatch scheduling: share the exact M03 Koipy interpretation rule (Spec §5.2, A3 / OPUS-009).
 	if doc.SlaveConfig.Present && !doc.SlaveConfig.Null {
 		if doc.SlaveConfig.GeoClustering.Present && !doc.SlaveConfig.GeoClustering.Null && doc.SlaveConfig.GeoClustering.Valid && doc.SlaveConfig.GeoClustering.Value {
 			cat.GeoClusteringEnabled = true
 		}
-		if doc.SlaveConfig.SpeedScheduling.Present && !doc.SlaveConfig.SpeedScheduling.Null && doc.SlaveConfig.SpeedScheduling.Valid {
-			dm := strings.ToLower(strings.TrimSpace(doc.SlaveConfig.SpeedScheduling.Value))
-			switch dm {
-			case "sequential", "serial":
-				cat.DispatchScheduling = "sequential"
-			case "pipeline", "":
-				cat.DispatchScheduling = "pipeline"
-			case "concurrent", "parallel":
-				cat.DispatchScheduling = "concurrent"
-			default:
-				// Conservative fallback: do NOT widen concurrency on spelling errors!
-				cat.DispatchScheduling = "pipeline"
-				cat.DispatchUnrecognized = true
-			}
-		} else {
-			cat.DispatchScheduling = "pipeline"
-			cat.DispatchDefaulted = true
-		}
-	} else {
-		cat.DispatchScheduling = "pipeline"
-		cat.DispatchDefaulted = true
 	}
+	schedRes := ResolveKoipyDispatchScheduling(doc.SlaveConfig)
+	cat.DispatchScheduling = schedRes.RuntimeMode
+	cat.DispatchSource = schedRes.Source
+	cat.DispatchDefaulted = schedRes.Defaulted
+	cat.DispatchUnrecognized = schedRes.Unrecognized
 
 	// Static non-URL templates ONLY (URL rules are intentionally excluded from Templates).
 	ruleIdxToTemplateIdx := make(map[int]int)

@@ -1118,6 +1118,114 @@ func TestM11_A12_ThreeDispatchModesSequentialPipelineConcurrentAndCapacity(t *te
 			t.Fatalf("expected concurrent task succeeded: %+v", snap)
 		}
 	})
+
+	// --- 4. A3 (OPUS-009): Unrecognized Koipy values (`none`, `ungated`, typo) MUST warn and
+	//        conservatively gate as `pipeline` (never widen to concurrent), while legacy HTTP API
+	//        omitting DispatchMode ("") preserves its ungated concurrent behavior! ---
+	t.Run("a3_unrecognized_koipy_conservative_pipeline_and_legacy_http_ungated", func(t *testing.T) {
+		for _, badVal := range []string{"none", "ungated", "pipeilne"} {
+			t.Run("koipy_"+badVal, func(t *testing.T) {
+				aStarted := make(chan struct{})
+				releaseA := make(chan struct{})
+				h := newM11Harness(t, badVal, 3, 3,
+					func(conn *websocket.Conn, _ []byte, reqObj map[string]any, _ int) {
+						close(aStarted)
+						<-releaseA
+						standardSuccessBehavior(conn, nil, reqObj, 0)
+					},
+					standardSuccessBehavior,
+					standardSuccessBehavior,
+					nil,
+				)
+
+				pp := prepareDocPlan(t, h, actorA, "/ping_abc ×", docYAML)
+				pv := pp.Preview()
+				if pv.Backends.DispatchMode != "pipeline" {
+					t.Fatalf("unrecognized Koipy speedScheduling=%q must fall back to pipeline, got %q", badVal, pv.Backends.DispatchMode)
+				}
+				foundWarn := false
+				for _, d := range pv.Diagnostics {
+					if d.Code == "dispatch_mode_unrecognized_conservative_pipeline" && d.Severity == "warning" {
+						foundWarn = true
+						break
+					}
+				}
+				if !foundWarn {
+					t.Fatalf("expected dispatch_mode_unrecognized_conservative_pipeline warning for %q, got %+v", badVal, pv.Diagnostics)
+				}
+
+				res, err := h.admitter.Admit(ctx, AdmitPlanInput{Prepared: pp, Actor: actorA, IdempotencyKey: "a3-bad-" + badVal})
+				if err != nil {
+					t.Fatal(err)
+				}
+				<-aStarted
+				time.Sleep(80 * time.Millisecond)
+				if h.beB.dialCount() != 0 || h.beC.dialCount() != 0 {
+					close(releaseA)
+					t.Fatalf("unrecognized Koipy speedScheduling=%q widened concurrency! B=%d C=%d", badVal, h.beB.dialCount(), h.beC.dialCount())
+				}
+				close(releaseA)
+				snap := waitForTaskTerminal(t, h.st, pv.OwnerID, res.Task.ID, 5*time.Second)
+				if snap.Status != store.TaskSucceeded {
+					t.Fatalf("expected task succeeded under conservative pipeline, got %+v", snap)
+				}
+			})
+		}
+
+		// Legacy HTTP API: SubmitRequest with empty DispatchMode ("") MUST stay ungated!
+		t.Run("legacy_http_api_empty_dispatch_mode_stays_ungated", func(t *testing.T) {
+			var arrived atomic.Int32
+			allArrived := make(chan struct{})
+			releaseAll := make(chan struct{})
+			barrier := func(conn *websocket.Conn, _ []byte, reqObj map[string]any, _ int) {
+				if arrived.Add(1) == 3 {
+					close(allArrived)
+				}
+				<-releaseAll
+				standardSuccessBehavior(conn, nil, reqObj, 0)
+			}
+			// Even if the Koipy catalog uses "sequential", direct legacy HTTP API submission with DispatchMode=""
+			// must NOT inherit Koipy's default and must dispatch all 3 backends without predecessor gates!
+			h := newM11Harness(t, "sequential", 3, 3, barrier, barrier, barrier, nil)
+			httpPrincipal := &access.Principal{
+				ID: "legacy-http-alice",
+				AllowedBackends: map[string]struct{}{
+					"beA": {}, "beB": {}, "beC": {},
+				},
+				AllowedModes:       map[string]struct{}{"ping": {}},
+				MaxConcurrency:     3,
+				MaxQueueDepth:      10,
+				MaxNodesPerTask:    10,
+				DailyNodeUnitLimit: 100,
+			}
+			adm, err := h.sched.SubmitTask(ctx, scheduler.SubmitRequest{
+				Principal:    httpPrincipal,
+				IdemHash:     "legacy-http-ungated-1",
+				RequestHash:  "req-legacy-http-1",
+				Mode:         "ping",
+				BackendIDs:   []string{"beA", "beB", "beC"},
+				DispatchMode: "", // Legacy HTTP API omits DispatchMode
+				SourceKind:   "inline",
+				Nodes: []miaospeed.RequestNode{
+					{Name: "HK-01", Payload: "name: HK-01\n"},
+				},
+			})
+			if err != nil {
+				t.Fatalf("legacy SubmitTask failed: %v", err)
+			}
+			select {
+			case <-allArrived:
+			case <-time.After(3 * time.Second):
+				close(releaseAll)
+				t.Fatalf("legacy HTTP API with empty DispatchMode was unexpectedly gated! arrived=%d", arrived.Load())
+			}
+			close(releaseAll)
+			snap := waitForTaskTerminal(t, h.st, httpPrincipal.ID, adm.Task.ID, 5*time.Second)
+			if snap.Status != store.TaskSucceeded {
+				t.Fatalf("expected legacy HTTP task succeeded, got %+v", snap)
+			}
+		})
+	})
 }
 
 func TestM11_A13_LifecycleFailuresCancelContentionRevokeExpiryRestartAndIdempotency(t *testing.T) {
