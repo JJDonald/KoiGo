@@ -101,6 +101,9 @@ func (b *Broker) Publish(records ...store.EventRecord) {
 		return
 	}
 	for _, ev := range records {
+		if !ev.Committed() {
+			continue
+		}
 		b.mu.RLock()
 		m := b.subs[ev.TaskID]
 		if len(m) == 0 {

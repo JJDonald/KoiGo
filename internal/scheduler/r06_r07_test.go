@@ -1200,3 +1200,317 @@ func TestClaimPreTxWaitTimeoutBoundedRecoveryAndR06PreservationA1(t *testing.T) 
 		}
 	})
 }
+
+// TestStaleProgressCallbacksDoNotNotifyBrokerUnlockPipelineOrDegradeA2 verifies A2 (OPUS-008)
+// end-to-end through Scheduler, Executor, Merger, Store, and Broker:
+//  1. If a unit is already terminal in SQLite when late queue/slot progress callbacks fire,
+//     OnQueueUpdated and OnSlotMerged observe ev.Committed()==false and emit ZERO Broker
+//     notifications, do NOT unlock the pipeline successor, do NOT mutate SQLite slots/seq,
+//     and do NOT trip global storage degradation.
+//  2. A genuine running completed -> conflict transition still persists through Executor ->
+//     Scheduler -> Store while preserving first-slot pipeline successor release semantics.
+func TestStaleProgressCallbacksDoNotNotifyBrokerUnlockPipelineOrDegradeA2(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("stale_progress_after_unit_terminal_emits_no_broker_no_unlock_no_fault", func(t *testing.T) {
+		eastConnected := make(chan struct{})
+		sendLateFrames := make(chan struct{})
+		eastDone := make(chan struct{})
+		var westDials atomic.Int32
+
+		upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+		wsEast := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			conn, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			_, raw, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			var req miaospeed.Request
+			_ = json.Unmarshal(raw, &req)
+			close(eastConnected)
+			<-sendLateFrames
+			slot := miaospeed.SlaveEntrySlot{
+				ProxyInfo:      miaospeed.ProxyInfo{Name: "n0", Address: "198.51.100.1:443", Type: "Trojan"},
+				InvokeDuration: 15,
+				Matrices:       []miaospeed.MatrixResponse{{Type: miaospeed.MatrixRTTPing, Payload: `{"Value":12}`}},
+			}
+			// Send late queuing + progress + final frames AFTER unit 0 was already finalized in SQLite.
+			_ = conn.WriteJSON(map[string]any{"ID": req.Basics.ID, "Progress": map[string]any{"Index": 0, "Queuing": 3}})
+			_ = conn.WriteJSON(map[string]any{"ID": req.Basics.ID, "Progress": map[string]any{"Index": 0, "Queuing": 0, "Record": slot}})
+			_ = conn.WriteJSON(map[string]any{"ID": req.Basics.ID, "Result": map[string]any{"Results": []miaospeed.SlaveEntrySlot{slot}}})
+			close(eastDone)
+		}))
+		defer wsEast.Close()
+		wsWest := newA1SuccessWS(t, &westDials)
+		defer wsWest.Close()
+
+		st, err := store.Open(ctx, filepath.Join(t.TempDir(), "db", "a2_sched_stale.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = st.Close() }()
+
+		broker := events.NewBroker(32)
+		tracker := health.NewTracker(3, 2)
+		sched, err := New(st, broker, tracker, 2, []BackendSpec{
+			{
+				ID: "east", Name: "East", AdminEnabled: true, AllowedModes: []string{"ping"},
+				APIVersion: miaospeed.APIV1, Invoker: "1", MaxConcurrency: 1,
+				Endpoint: miaospeed.EndpointConfig{Address: "ws" + strings.TrimPrefix(wsEast.URL, "http"), Token: "tok"},
+			},
+			{
+				ID: "west", Name: "West", AdminEnabled: true, AllowedModes: []string{"ping"},
+				APIVersion: miaospeed.APIV1, Invoker: "1", MaxConcurrency: 1,
+				Endpoint: miaospeed.EndpointConfig{Address: "ws" + strings.TrimPrefix(wsWest.URL, "http"), Token: "tok"},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sched.Start()
+		defer func() { _ = sched.Shutdown(ctx) }()
+
+		alice := &access.Principal{
+			ID: "alice", AllowedBackends: map[string]struct{}{"east": {}, "west": {}}, AllowedModes: map[string]struct{}{"ping": {}},
+			MaxConcurrency: 2, MaxQueueDepth: 5, MaxNodesPerTask: 10, DailyNodeUnitLimit: 10,
+		}
+		adm, err := sched.SubmitTask(ctx, SubmitRequest{
+			Principal: alice, IdemHash: "a2-stale-1", RequestHash: "r-a2-stale-1", Mode: "ping",
+			BackendIDs: []string{"east", "west"}, DispatchMode: "pipeline", SourceKind: "inline",
+			Nodes: []miaospeed.RequestNode{{Name: "n0", Payload: "name: n0\n"}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		<-eastConnected
+
+		// Finalize east unit out-of-band as cancelled in SQLite while west remains queued & predecessor-gated
+		// (and mark cancellingTasks so finishUnitSafe also honors cancelled without releasing west).
+		if _, _, err := st.FinishUnit(ctx, store.FinishUnitInput{
+			TaskID:     adm.Task.ID,
+			UnitID:     adm.UnitIDs[0],
+			Status:     store.TaskCancelled,
+			ReasonCode: "cancelled",
+			Now:        time.Now().UTC(),
+		}); err != nil {
+			t.Fatalf("pre-finish east unit: %v", err)
+		}
+		sched.mu.Lock()
+		sched.cancellingTasks[adm.Task.ID] = true
+		sched.mu.Unlock()
+
+		snapBefore, err := st.GetTaskSnapshot(ctx, "alice", adm.Task.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		evsBefore, _, _, _, err := st.ListEventsAfter(ctx, "alice", adm.Task.ID, 0, 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		sub, unsub := broker.Subscribe(adm.Task.ID)
+		defer unsub()
+
+		close(sendLateFrames)
+		<-eastDone
+		// Wait briefly for executeUnit to finish processing all late callbacks and FinishUnit.
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			sched.mu.Lock()
+			_, running := sched.runningCancels[adm.UnitIDs[0]]
+			sched.mu.Unlock()
+			if !running {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		time.Sleep(80 * time.Millisecond)
+
+		// 1. ZERO Broker notifications should have arrived from stale callbacks!
+		select {
+		case seq := <-sub.Notify:
+			t.Fatalf("stale progress callbacks spuriously notified Broker with seq=%d", seq)
+		default:
+		}
+		// 2. Pipeline successor west must NOT have been unlocked or dialed!
+		if westDials.Load() != 0 {
+			t.Fatalf("stale slot callback erroneously unlocked pipeline successor west! dials=%d", westDials.Load())
+		}
+		states := sched.UnitDispatchStates(adm.Task.ID)
+		if len(states) != 2 || states[1].Phase != PhaseWaitingPredecessor || states[1].GateReleased {
+			t.Fatalf("expected west still waiting_predecessor, got %+v", states)
+		}
+		// 3. Global storage degradation must NOT be tripped!
+		if sched.IsStorageDegraded() {
+			t.Fatalf("stale progress callback must NOT trip storage degradation: %v", sched.StorageFault())
+		}
+		// 4. SQLite snapshot, slot status (missing), summary, seq, and events must be completely unchanged!
+		snapAfter, err := st.GetTaskSnapshot(ctx, "alice", adm.Task.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if snapAfter.Seq != snapBefore.Seq || snapAfter.Units[0].Slots[0].Status != "missing" || snapAfter.Summary.Completed != 0 {
+			t.Fatalf("stale callback mutated SQLite state: before=%+v after=%+v", snapBefore, snapAfter)
+		}
+		evsAfter, _, _, _, _ := st.ListEventsAfter(ctx, "alice", adm.Task.ID, 0, 100)
+		if len(evsAfter) != len(evsBefore) {
+			t.Fatalf("stale callback appended unexpected events: before=%d after=%d", len(evsBefore), len(evsAfter))
+		}
+	})
+
+	t.Run("running_completed_to_conflict_and_pipeline_release_preserved", func(t *testing.T) {
+		var westDials atomic.Int32
+		westStarted := make(chan struct{})
+		releaseEastConflict := make(chan struct{})
+		var westOnce sync.Once
+
+		upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+		wsEast := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			conn, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			_, raw, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			var req miaospeed.Request
+			_ = json.Unmarshal(raw, &req)
+			slot0A := miaospeed.SlaveEntrySlot{
+				ProxyInfo:      miaospeed.ProxyInfo{Name: "n0", Address: "198.51.100.1:443", Type: "Trojan"},
+				InvokeDuration: 15,
+				Matrices:       []miaospeed.MatrixResponse{{Type: miaospeed.MatrixRTTPing, Payload: `{"Value":15}`}},
+			}
+			slot0Conflict := miaospeed.SlaveEntrySlot{
+				ProxyInfo:      miaospeed.ProxyInfo{Name: "n0", Address: "198.51.100.1:443", Type: "Trojan"},
+				InvokeDuration: 95,
+				Matrices:       []miaospeed.MatrixResponse{{Type: miaospeed.MatrixRTTPing, Payload: `{"Value":95}`}},
+			}
+			slot1 := miaospeed.SlaveEntrySlot{
+				ProxyInfo:      miaospeed.ProxyInfo{Name: "n1", Address: "198.51.100.2:443", Type: "Trojan"},
+				InvokeDuration: 20,
+				Matrices:       []miaospeed.MatrixResponse{{Type: miaospeed.MatrixRTTPing, Payload: `{"Value":20}`}},
+			}
+			// First real node completes -> should commit and unlock pipeline successor west!
+			_ = conn.WriteJSON(map[string]any{"ID": req.Basics.ID, "Progress": map[string]any{"Index": 0, "Queuing": 0, "Record": slot0A}})
+			<-releaseEastConflict
+			// Conflicting record for already-completed slot 0 while east is STILL running -> MUST transition completed -> conflict!
+			_ = conn.WriteJSON(map[string]any{"ID": req.Basics.ID, "Progress": map[string]any{"Index": 0, "Queuing": 0, "Record": slot0Conflict}})
+			_ = conn.WriteJSON(map[string]any{"ID": req.Basics.ID, "Progress": map[string]any{"Index": 1, "Queuing": 0, "Record": slot1}})
+			_ = conn.WriteJSON(map[string]any{"ID": req.Basics.ID, "Result": map[string]any{"Results": []miaospeed.SlaveEntrySlot{slot0A, slot1}}})
+		}))
+		defer wsEast.Close()
+
+		wsWest := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			westDials.Add(1)
+			westOnce.Do(func() { close(westStarted) })
+			conn, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			_, raw, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			var req miaospeed.Request
+			_ = json.Unmarshal(raw, &req)
+			s0 := miaospeed.SlaveEntrySlot{
+				ProxyInfo:      miaospeed.ProxyInfo{Name: "n0", Address: "198.51.100.1:443", Type: "Trojan"},
+				InvokeDuration: 11,
+				Matrices:       []miaospeed.MatrixResponse{{Type: miaospeed.MatrixRTTPing, Payload: `{"Value":11}`}},
+			}
+			s1 := miaospeed.SlaveEntrySlot{
+				ProxyInfo:      miaospeed.ProxyInfo{Name: "n1", Address: "198.51.100.2:443", Type: "Trojan"},
+				InvokeDuration: 12,
+				Matrices:       []miaospeed.MatrixResponse{{Type: miaospeed.MatrixRTTPing, Payload: `{"Value":12}`}},
+			}
+			_ = conn.WriteJSON(map[string]any{"ID": req.Basics.ID, "Progress": map[string]any{"Index": 0, "Queuing": 0, "Record": s0}})
+			_ = conn.WriteJSON(map[string]any{"ID": req.Basics.ID, "Progress": map[string]any{"Index": 1, "Queuing": 0, "Record": s1}})
+			_ = conn.WriteJSON(map[string]any{"ID": req.Basics.ID, "Result": map[string]any{"Results": []miaospeed.SlaveEntrySlot{s0, s1}}})
+		}))
+		defer wsWest.Close()
+
+		st, err := store.Open(ctx, filepath.Join(t.TempDir(), "db", "a2_sched_conflict.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = st.Close() }()
+
+		broker := events.NewBroker(32)
+		tracker := health.NewTracker(3, 2)
+		sched, err := New(st, broker, tracker, 2, []BackendSpec{
+			{
+				ID: "east", Name: "East", AdminEnabled: true, AllowedModes: []string{"ping"},
+				APIVersion: miaospeed.APIV1, Invoker: "1", MaxConcurrency: 1,
+				Endpoint: miaospeed.EndpointConfig{Address: "ws" + strings.TrimPrefix(wsEast.URL, "http"), Token: "tok"},
+			},
+			{
+				ID: "west", Name: "West", AdminEnabled: true, AllowedModes: []string{"ping"},
+				APIVersion: miaospeed.APIV1, Invoker: "1", MaxConcurrency: 1,
+				Endpoint: miaospeed.EndpointConfig{Address: "ws" + strings.TrimPrefix(wsWest.URL, "http"), Token: "tok"},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sched.Start()
+		defer func() { _ = sched.Shutdown(ctx) }()
+
+		alice := &access.Principal{
+			ID: "alice", AllowedBackends: map[string]struct{}{"east": {}, "west": {}}, AllowedModes: map[string]struct{}{"ping": {}},
+			MaxConcurrency: 2, MaxQueueDepth: 5, MaxNodesPerTask: 10, DailyNodeUnitLimit: 10,
+		}
+		adm, err := sched.SubmitTask(ctx, SubmitRequest{
+			Principal: alice, IdemHash: "a2-conf-pipe-1", RequestHash: "r-a2-conf-pipe-1", Mode: "ping",
+			BackendIDs: []string{"east", "west"}, DispatchMode: "pipeline", SourceKind: "inline",
+			Nodes: []miaospeed.RequestNode{
+				{Name: "n0", Payload: "name: n0\n"},
+				{Name: "n1", Payload: "name: n1\n"},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Wait until east's first real slot commit releases west (pipeline semantics preserved!).
+		select {
+		case <-westStarted:
+		case <-time.After(3 * time.Second):
+			t.Fatal("pipeline successor west was not released after east's first committed slot")
+		}
+		close(releaseEastConflict)
+
+		dl := time.Now().Add(4 * time.Second)
+		var snap *store.TaskSnapshot
+		for time.Now().Before(dl) {
+			s, err := st.GetTaskSnapshot(ctx, "alice", adm.Task.ID)
+			if err == nil && s != nil && s.Status.IsTerminal() {
+				snap = s
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		if snap == nil {
+			t.Fatal("timed out waiting for pipeline conflict task terminal")
+		}
+		if snap.Status != store.TaskPartial {
+			t.Fatalf("expected task partial (east partial with conflict + west succeeded), got %+v", snap)
+		}
+		if snap.Units[0].Status != store.TaskPartial || snap.Units[0].Slots[0].Status != "conflict" || snap.Units[0].Slots[0].Usable ||
+			snap.Units[0].Stats.ConflictSlots != 1 || snap.Units[0].Slots[1].Status != "completed" {
+			t.Fatalf("running completed->conflict on east not persisted accurately: %+v", snap.Units[0])
+		}
+		if snap.Units[1].Status != store.TaskSucceeded || westDials.Load() != 1 {
+			t.Fatalf("pipeline successor west should succeed once, got unit=%+v dials=%d", snap.Units[1], westDials.Load())
+		}
+		if sched.IsStorageDegraded() {
+			t.Fatalf("scheduler must stay healthy, got fault=%v", sched.StorageFault())
+		}
+	})
+}

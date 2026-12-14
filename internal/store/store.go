@@ -863,21 +863,64 @@ func (s *Store) AbortQueuedUnitsForAuth(ctx context.Context, taskID, reasonCode 
 	return emitted, taskTerminal, nil
 }
 
-// RecordQueueUpdate persists a sanitized unit.queue event.
+// isAllowedSlotProgressTransition reports whether a running unit may transition a slot row
+// from curStatus to nextStatus via RecordSlotUpdate (A2 / OPUS-008).
+// Notably, running nodes may legitimately transition from completed/node_failed/conflict -> conflict
+// (internal/task/merger.go:266-300), while missing or invalid target states are never permitted.
+func isAllowedSlotProgressTransition(curStatus string, nextStatus task.SlotStatus) bool {
+	switch nextStatus {
+	case task.SlotCompleted, task.SlotNodeFailed:
+		return curStatus == string(task.SlotPending)
+	case task.SlotConflict:
+		return curStatus == string(task.SlotPending) ||
+			curStatus == string(task.SlotCompleted) ||
+			curStatus == string(task.SlotNodeFailed) ||
+			curStatus == string(task.SlotConflict)
+	default:
+		return false
+	}
+}
+
+// RecordQueueUpdate persists a sanitized unit.queue event strictly when unitID belongs to taskID,
+// the task is non-terminal, and the unit is currently running. Late or mismatched updates make
+// zero database mutations and return (EventRecord{}, nil) with ev.Committed() == false (A2 / OPUS-008).
 func (s *Store) RecordQueueUpdate(ctx context.Context, taskID, unitID string, queuing int, now time.Time) (EventRecord, error) {
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
 	nowMs := now.UTC().UnixMilli()
 
+	if s == nil || s.closed.Load() {
+		return EventRecord{}, wrapRollbackErr("record_queue_update", ErrStoreClosed)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.db == nil || s.closed.Load() {
+		return EventRecord{}, wrapRollbackErr("record_queue_update", ErrStoreClosed)
+	}
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return EventRecord{}, wrapRollbackErr("record_queue_update", err)
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	var dbTaskID, unitStatus, taskStatus string
+	err = tx.QueryRowContext(ctx,
+		`SELECT u.task_id, u.status, t.status
+		 FROM units u JOIN tasks t ON u.task_id = t.id
+		 WHERE u.id = ?`,
+		unitID,
+	).Scan(&dbTaskID, &unitStatus, &taskStatus)
+	if errors.Is(err, sql.ErrNoRows) {
+		return EventRecord{}, nil
+	}
+	if err != nil {
+		return EventRecord{}, wrapRollbackErr("record_queue_update", err)
+	}
+	if dbTaskID != taskID || TaskStatus(taskStatus).IsTerminal() || TaskStatus(unitStatus) != TaskRunning {
+		return EventRecord{}, nil
+	}
 
 	ev, err := appendEventTx(ctx, tx, taskID, "unit.queue", nowMs, func(seq int64) map[string]any {
 		return map[string]any{
@@ -896,7 +939,11 @@ func (s *Store) RecordQueueUpdate(ctx context.Context, taskID, unitID string, qu
 	return ev, nil
 }
 
-// RecordSlotUpdate atomically updates one slot row, unit stats, task summary, seq, and appends slot.updated.
+// RecordSlotUpdate atomically updates one slot row, unit stats, task summary, seq, and appends
+// slot.updated strictly when unitID belongs to taskID, the task is non-terminal, the unit is
+// running, and the slot transition is permitted (including running completed/node_failed -> conflict).
+// Late or invalid updates perform zero mutations and return (EventRecord{}, nil) with
+// ev.Committed() == false (A2 / OPUS-008).
 func (s *Store) RecordSlotUpdate(ctx context.Context, taskID, unitID string, slot task.SlotResult, stats task.Stats, now time.Time) (EventRecord, error) {
 	if now.IsZero() {
 		now = time.Now().UTC()
@@ -913,8 +960,14 @@ func (s *Store) RecordSlotUpdate(ctx context.Context, taskID, unitID string, slo
 		usableInt = 1
 	}
 
+	if s == nil || s.closed.Load() {
+		return EventRecord{}, wrapRollbackErr("record_slot_update", ErrStoreClosed)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.db == nil || s.closed.Load() {
+		return EventRecord{}, wrapRollbackErr("record_slot_update", ErrStoreClosed)
+	}
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -922,13 +975,54 @@ func (s *Store) RecordSlotUpdate(ctx context.Context, taskID, unitID string, slo
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if _, err := tx.ExecContext(ctx,
-		`UPDATE slots SET status = ?, usable = ?, metrics_json = ?, reason_code = ?, updated_at = ?
-		 WHERE unit_id = ? AND input_index = ?`,
-		string(slot.Status), usableInt, string(metricsJSON), slot.ReasonCode, nowMs, unitID, slot.InputIndex,
-	); err != nil {
+	var dbTaskID, unitStatus, taskStatus string
+	err = tx.QueryRowContext(ctx,
+		`SELECT u.task_id, u.status, t.status
+		 FROM units u JOIN tasks t ON u.task_id = t.id
+		 WHERE u.id = ?`,
+		unitID,
+	).Scan(&dbTaskID, &unitStatus, &taskStatus)
+	if errors.Is(err, sql.ErrNoRows) {
+		return EventRecord{}, nil
+	}
+	if err != nil {
 		return EventRecord{}, wrapRollbackErr("record_slot_update", err)
 	}
+	if dbTaskID != taskID || TaskStatus(taskStatus).IsTerminal() || TaskStatus(unitStatus) != TaskRunning {
+		return EventRecord{}, nil
+	}
+
+	var curSlotStatus string
+	err = tx.QueryRowContext(ctx,
+		`SELECT status FROM slots WHERE unit_id = ? AND input_index = ?`,
+		unitID, slot.InputIndex,
+	).Scan(&curSlotStatus)
+	if errors.Is(err, sql.ErrNoRows) {
+		return EventRecord{}, nil
+	}
+	if err != nil {
+		return EventRecord{}, wrapRollbackErr("record_slot_update", err)
+	}
+	if !isAllowedSlotProgressTransition(curSlotStatus, slot.Status) {
+		return EventRecord{}, nil
+	}
+
+	res, err := tx.ExecContext(ctx,
+		`UPDATE slots SET status = ?, usable = ?, metrics_json = ?, reason_code = ?, updated_at = ?
+		 WHERE unit_id = ? AND input_index = ? AND status = ?`,
+		string(slot.Status), usableInt, string(metricsJSON), slot.ReasonCode, nowMs, unitID, slot.InputIndex, curSlotStatus,
+	)
+	if err != nil {
+		return EventRecord{}, wrapRollbackErr("record_slot_update", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return EventRecord{}, wrapRollbackErr("record_slot_update", err)
+	}
+	if affected != 1 {
+		return EventRecord{}, nil
+	}
+
 	baseStats := StatsToPublic(stats)
 	unitStats, err := recomputeUnitStatsTx(ctx, tx, unitID, &baseStats)
 	if err != nil {

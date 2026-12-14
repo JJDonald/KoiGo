@@ -1520,6 +1520,10 @@ func (s *Scheduler) executeUnit(unitCtx context.Context, u *queuedUnit, payload 
 				s.tripStorageFault("record_queue_update", err)
 				return err
 			}
+			if !ev.Committed() {
+				// Late/stale update after unit or task left running state: zero Broker publish, zero fault (A2 / OPUS-008).
+				return nil
+			}
 			s.broker.Publish(ev)
 			return nil
 		},
@@ -1531,6 +1535,10 @@ func (s *Scheduler) executeUnit(unitCtx context.Context, u *queuedUnit, payload 
 				progressStoreErr.Store(err)
 				s.tripStorageFault("record_slot_update", err)
 				return err
+			}
+			if !ev.Committed() {
+				// Late/stale update ignored by store: MUST NOT publish to Broker, unlock pipeline successor, or trip storage fault (A2 / OPUS-008).
+				return nil
 			}
 			s.broker.Publish(ev)
 			// Pipeline mode: release immediate successor ONLY AFTER the first genuine completed/failed/conflict

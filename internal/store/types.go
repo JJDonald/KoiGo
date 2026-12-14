@@ -221,6 +221,12 @@ type EventRecord struct {
 	CreatedAtMs     int64
 }
 
+// Committed reports whether e represents a real committed event row persisted in SQLite
+// (as opposed to a zero-value EventRecord returned when a stale/invalid update was ignored).
+func (e EventRecord) Committed() bool {
+	return e.Seq > 0 && e.TaskID != ""
+}
+
 // QuotaLimits defines principal admission constraints enforced atomically inside AdmitTask.
 type QuotaLimits struct {
 	MaxQueueDepth      int
