@@ -29,6 +29,12 @@ const (
 	DefaultGlobalConcurrency    = 2
 	DefaultBackendConcurrency   = 1
 	DefaultPrincipalConcurrency = 1
+
+	// Bounded pre-transaction claim wait timeout retry policy (A1 / OPUS-006).
+	DefaultClaimTimeout         = 5 * time.Second
+	DefaultClaimWaitMaxRetries  = 3
+	DefaultClaimWaitBaseBackoff = 100 * time.Millisecond
+	DefaultClaimWaitMaxBackoff  = 1 * time.Second
 )
 
 // DispatchPhase describes the observable scheduling phase of one unit without modifying
@@ -152,6 +158,8 @@ type queuedUnit struct {
 	ordinal           int
 	dispatchMode      string
 	predecessorUnitID string
+	claimWaitRetries  int
+	notBefore         time.Time
 }
 
 // Scheduler coordinates multi-backend task execution with shared global, per-backend,
@@ -191,6 +199,13 @@ type Scheduler struct {
 	workerWG   sync.WaitGroup
 	startOnce  sync.Once
 	stopOnce   sync.Once
+
+	// Package-internal claim wait retry parameters (defaults keep 5s timeout & bounded backoff).
+	claimTimeout         time.Duration
+	claimWaitMaxRetries  int
+	claimWaitBaseBackoff time.Duration
+	claimWaitMaxBackoff  time.Duration
+	beforeClaimHook      func(u *queuedUnit)
 }
 
 // New validates all backend specifications (unique IDs, forward API 1/2 only, valid WS/TLS/proxy)
@@ -290,25 +305,29 @@ func New(st *store.Store, broker *events.Broker, tracker *health.Tracker, global
 
 	runCtx, runCancel := context.WithCancel(context.Background())
 	return &Scheduler{
-		store:           st,
-		broker:          broker,
-		health:          tracker,
-		globalMax:       globalMax,
-		backends:        backends,
-		backendOrder:    order,
-		backendActive:   make(map[string]int),
-		principalActive: make(map[string]int),
-		queues:          make(map[string][]*queuedUnit),
-		waitingUnits:    make(map[string][]*queuedUnit),
-		payloads:        make(map[string]*taskPayload),
-		cancellingTasks: make(map[string]bool),
-		abortedTasks:    make(map[string]string),
-		runningCancels:  make(map[string]context.CancelFunc),
-		taskUnits:       make(map[string][]*UnitDispatchState),
-		unitStateByID:   make(map[string]*UnitDispatchState),
-		runCtx:          runCtx,
-		runCancel:       runCancel,
-		wakeCh:          make(chan struct{}, 1),
+		store:                st,
+		broker:               broker,
+		health:               tracker,
+		globalMax:            globalMax,
+		backends:             backends,
+		backendOrder:         order,
+		backendActive:        make(map[string]int),
+		principalActive:      make(map[string]int),
+		queues:               make(map[string][]*queuedUnit),
+		waitingUnits:         make(map[string][]*queuedUnit),
+		payloads:             make(map[string]*taskPayload),
+		cancellingTasks:      make(map[string]bool),
+		abortedTasks:         make(map[string]string),
+		runningCancels:       make(map[string]context.CancelFunc),
+		taskUnits:            make(map[string][]*UnitDispatchState),
+		unitStateByID:        make(map[string]*UnitDispatchState),
+		runCtx:               runCtx,
+		runCancel:            runCancel,
+		wakeCh:               make(chan struct{}, 1),
+		claimTimeout:         DefaultClaimTimeout,
+		claimWaitMaxRetries:  DefaultClaimWaitMaxRetries,
+		claimWaitBaseBackoff: DefaultClaimWaitBaseBackoff,
+		claimWaitMaxBackoff:  DefaultClaimWaitMaxBackoff,
 	}, nil
 }
 
@@ -833,16 +852,35 @@ func (s *Scheduler) wake() {
 
 func (s *Scheduler) dispatchLoop() {
 	for {
+		var nextRetryAt time.Time
 		for {
-			u, unavailable := s.nextSchedulableLocked()
+			u, unavailable, earliestRetry := s.nextSchedulableWithRetryLocked()
 			if unavailable != nil {
 				s.failUnavailableQueuedUnit(unavailable)
 				continue
 			}
 			if u == nil {
+				nextRetryAt = earliestRetry
 				break
 			}
 			s.claimAndLaunch(u)
+		}
+
+		if !nextRetryAt.IsZero() {
+			wait := time.Until(nextRetryAt)
+			if wait <= 0 {
+				continue
+			}
+			timer := time.NewTimer(wait)
+			select {
+			case <-s.runCtx.Done():
+				timer.Stop()
+				return
+			case <-s.wakeCh:
+				timer.Stop()
+			case <-timer.C:
+			}
+			continue
 		}
 
 		select {
@@ -858,11 +896,16 @@ func (s *Scheduler) dispatchLoop() {
 //   - Busy backends never block other schedulable units.
 //   - Queued units whose backend became unavailable are returned via unavailable (never rerouted).
 func (s *Scheduler) nextSchedulableLocked() (runnable *queuedUnit, unavailable *queuedUnit) {
+	u, unavail, _ := s.nextSchedulableWithRetryLocked()
+	return u, unavail
+}
+
+func (s *Scheduler) nextSchedulableWithRetryLocked() (runnable *queuedUnit, unavailable *queuedUnit, earliestNotBefore time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	if s.shuttingDown || s.storageFault || len(s.principalOrder) == 0 {
-		return nil, nil
+		return nil, nil, time.Time{}
 	}
 
 	// First check for any queued unit whose backend became unavailable/disabled so it fails promptly without occupying a slot.
@@ -871,15 +914,16 @@ func (s *Scheduler) nextSchedulableLocked() (runnable *queuedUnit, unavailable *
 		for idx, u := range q {
 			if !s.health.IsSchedulable(u.backendID) {
 				s.removeQueuedUnitLocked(pid, idx)
-				return nil, u
+				return nil, u, time.Time{}
 			}
 		}
 	}
 
 	if s.globalActive >= s.globalMax {
-		return nil, nil
+		return nil, nil, time.Time{}
 	}
 
+	now := time.Now()
 	n := len(s.principalOrder)
 	if s.rrIdx >= n {
 		s.rrIdx = 0
@@ -900,29 +944,37 @@ func (s *Scheduler) nextSchedulableLocked() (runnable *queuedUnit, unavailable *
 			if b == nil {
 				continue
 			}
-			if s.backendActive[u.backendID] < b.Spec.MaxConcurrency {
-				// Reserve concurrency slots atomically with dequeue decision.
-				prevPrincipals := len(s.principalOrder)
-				s.removeQueuedUnitLocked(pid, uIdx)
-				s.globalActive++
-				s.backendActive[u.backendID]++
-				s.principalActive[pid]++
-				if len(s.principalOrder) > 0 {
-					if len(s.principalOrder) < prevPrincipals {
-						// R08: Current principal was removed when its queue emptied, so pIdx already
-						// points to the immediately following principal in principalOrder.
-						s.rrIdx = pIdx % len(s.principalOrder)
-					} else {
-						s.rrIdx = (pIdx + 1) % len(s.principalOrder)
-					}
-				} else {
-					s.rrIdx = 0
-				}
-				return u, nil
+			if s.backendActive[u.backendID] >= b.Spec.MaxConcurrency {
+				continue
 			}
+			if !u.notBefore.IsZero() && now.Before(u.notBefore) {
+				if earliestNotBefore.IsZero() || u.notBefore.Before(earliestNotBefore) {
+					earliestNotBefore = u.notBefore
+				}
+				continue
+			}
+			// Reserve concurrency slots atomically with dequeue decision.
+			prevPrincipals := len(s.principalOrder)
+			s.removeQueuedUnitLocked(pid, uIdx)
+			u.notBefore = time.Time{}
+			s.globalActive++
+			s.backendActive[u.backendID]++
+			s.principalActive[pid]++
+			if len(s.principalOrder) > 0 {
+				if len(s.principalOrder) < prevPrincipals {
+					// R08: Current principal was removed when its queue emptied, so pIdx already
+					// points to the immediately following principal in principalOrder.
+					s.rrIdx = pIdx % len(s.principalOrder)
+				} else {
+					s.rrIdx = (pIdx + 1) % len(s.principalOrder)
+				}
+			} else {
+				s.rrIdx = 0
+			}
+			return u, nil, time.Time{}
 		}
 	}
-	return nil, nil
+	return nil, nil, earliestNotBefore
 }
 
 func (s *Scheduler) removeQueuedUnitLocked(pid string, idx int) {
@@ -951,8 +1003,7 @@ func (s *Scheduler) removePrincipalOrderLocked(pid string) {
 	}
 }
 
-func (s *Scheduler) releaseSlots(ownerID, backendID string) {
-	s.mu.Lock()
+func (s *Scheduler) releaseSlotsLocked(ownerID, backendID string) {
 	s.globalActive--
 	s.backendActive[backendID]--
 	if s.backendActive[backendID] <= 0 {
@@ -962,8 +1013,99 @@ func (s *Scheduler) releaseSlots(ownerID, backendID string) {
 	if s.principalActive[ownerID] <= 0 {
 		delete(s.principalActive, ownerID)
 	}
+}
+
+func (s *Scheduler) releaseSlots(ownerID, backendID string) {
+	s.mu.Lock()
+	s.releaseSlotsLocked(ownerID, backendID)
 	s.mu.Unlock()
 	s.wake()
+}
+
+func (s *Scheduler) effectiveClaimTimeout() time.Duration {
+	if s.claimTimeout > 0 {
+		return s.claimTimeout
+	}
+	return DefaultClaimTimeout
+}
+
+func (s *Scheduler) effectiveClaimWaitMaxRetries() int {
+	if s.claimWaitMaxRetries > 0 {
+		return s.claimWaitMaxRetries
+	}
+	return DefaultClaimWaitMaxRetries
+}
+
+func (s *Scheduler) claimWaitBackoff(attempt int) time.Duration {
+	base := s.claimWaitBaseBackoff
+	if base <= 0 {
+		base = DefaultClaimWaitBaseBackoff
+	}
+	maxB := s.claimWaitMaxBackoff
+	if maxB <= 0 {
+		maxB = DefaultClaimWaitMaxBackoff
+	}
+	d := base
+	for i := 1; i < attempt && d < maxB; i++ {
+		d *= 2
+	}
+	if d > maxB {
+		d = maxB
+	}
+	return d
+}
+
+// handleClaimWaitTimeout performs bounded requeue-with-backoff when ClaimUnitWithAuth timed out
+// strictly before beginning a SQLite transaction (store.ErrClaimWaitTimeout).
+// It atomically releases all concurrency slots and returns the unit to the tail of its principal
+// queue (unless shutdown/cancel/abort/storageFault already occurred). Returns false when the
+// retry budget is exhausted so the caller enters explicit recoverable R06 storage degradation.
+func (s *Scheduler) handleClaimWaitTimeout(u *queuedUnit, releaseLocked func()) bool {
+	maxRetries := s.effectiveClaimWaitMaxRetries()
+
+	s.mu.Lock()
+	active := !s.shuttingDown && !s.storageFault &&
+		!s.cancellingTasks[u.taskID] &&
+		s.abortedTasks[u.taskID] == "" &&
+		s.payloads[u.taskID] != nil
+	if !active {
+		if st := s.unitStateByID[u.unitID]; st != nil && st.Phase != PhaseTerminal {
+			if s.cancellingTasks[u.taskID] || s.payloads[u.taskID] == nil {
+				st.Phase = PhaseTerminal
+				if st.ReasonCode == "" {
+					st.ReasonCode = "cancelled_while_queued"
+				}
+			} else if reason := s.abortedTasks[u.taskID]; reason != "" {
+				st.Phase = PhaseTerminal
+				if st.ReasonCode == "" {
+					st.ReasonCode = reason
+				}
+			}
+		}
+		releaseLocked()
+		s.mu.Unlock()
+		s.wake()
+		return true
+	}
+
+	if u.claimWaitRetries >= maxRetries {
+		s.mu.Unlock()
+		return false
+	}
+
+	u.claimWaitRetries++
+	u.notBefore = time.Now().Add(s.claimWaitBackoff(u.claimWaitRetries))
+	if _, exists := s.queues[u.ownerID]; !exists {
+		s.principalOrder = append(s.principalOrder, u.ownerID)
+	}
+	s.queues[u.ownerID] = append(s.queues[u.ownerID], u)
+	if st := s.unitStateByID[u.unitID]; st != nil {
+		st.Phase = PhaseQueued
+	}
+	releaseLocked()
+	s.mu.Unlock()
+	s.wake()
+	return true
 }
 
 func (s *Scheduler) failUnavailableQueuedUnit(u *queuedUnit) {
@@ -1099,6 +1241,11 @@ func (s *Scheduler) abortTaskForAuthFailure(u *queuedUnit, authReason string) {
 
 func (s *Scheduler) claimAndLaunch(u *queuedUnit) {
 	var releaseOnce sync.Once
+	releaseLocked := func() {
+		releaseOnce.Do(func() {
+			s.releaseSlotsLocked(u.ownerID, u.backendID)
+		})
+	}
 	release := func() {
 		releaseOnce.Do(func() {
 			s.releaseSlots(u.ownerID, u.backendID)
@@ -1116,15 +1263,32 @@ func (s *Scheduler) claimAndLaunch(u *queuedUnit) {
 	if payload != nil {
 		claimAuth = payload.telegramAuth
 	}
-	alreadyAborted := s.abortedTasks[u.taskID] != "" || s.cancellingTasks[u.taskID]
+	alreadyAborted := s.abortedTasks[u.taskID] != "" || s.cancellingTasks[u.taskID] || payload == nil
+	if alreadyAborted {
+		if st := s.unitStateByID[u.unitID]; st != nil && st.Phase != PhaseTerminal {
+			st.Phase = PhaseTerminal
+			if st.ReasonCode == "" {
+				if reason := s.abortedTasks[u.taskID]; reason != "" {
+					st.ReasonCode = reason
+				} else {
+					st.ReasonCode = "cancelled_while_queued"
+				}
+			}
+		}
+	}
+	hook := s.beforeClaimHook
 	s.mu.Unlock()
 	if alreadyAborted {
 		release()
 		return
 	}
 
+	if hook != nil {
+		hook(u)
+	}
+
 	var startGen uint64
-	claimCtx, cancelClaim := context.WithTimeout(context.Background(), 5*time.Second)
+	claimCtx, cancelClaim := context.WithTimeout(s.runCtx, s.effectiveClaimTimeout())
 	// Pass zero Now when TelegramAuth is attached so SQLite evaluates live UTC time INSIDE the claim tx!
 	var claimNow time.Time
 	if claimAuth == nil {
@@ -1145,7 +1309,23 @@ func (s *Scheduler) claimAndLaunch(u *queuedUnit) {
 	})
 	cancelClaim()
 	if err != nil {
-		// R06: Storage error during claim halts new dispatch, releases local slot, and NEVER dials.
+		if errors.Is(err, context.Canceled) && s.isDispatchHalted() {
+			// Shutdown or storage fault cancelled s.runCtx strictly before claim tx began.
+			release()
+			return
+		}
+		if store.IsClaimWaitTimeout(err) {
+			// A1 (OPUS-006): Confirmed pre-transaction wait timeout (no SQL executed, zero commit side effects).
+			// Requeue with bounded backoff and immediately release concurrency slots; trip R06 only if exhausted.
+			if s.handleClaimWaitTimeout(u, releaseLocked) {
+				return
+			}
+			s.tripStorageFault("claim_unit_wait_exhausted", err)
+			release()
+			return
+		}
+		// R06: Real storage write fault, in-tx failure, or commit-unknown error halts new dispatch,
+		// releases local slot, and NEVER dials or retries.
 		s.tripStorageFault("claim_unit", err)
 		release()
 		return
@@ -1157,6 +1337,15 @@ func (s *Scheduler) claimAndLaunch(u *queuedUnit) {
 		} else if claimRes.RejectedUnavailable && !s.isDispatchHalted() {
 			// Backend became unavailable after dequeue and before claim: fail queued unit, release reserved quota, zero dials, never reroute.
 			s.failUnavailableQueuedUnit(u)
+		} else if !s.isDispatchHalted() {
+			s.mu.Lock()
+			if st := s.unitStateByID[u.unitID]; st != nil && st.Phase != PhaseTerminal {
+				st.Phase = PhaseTerminal
+				if st.ReasonCode == "" && (s.cancellingTasks[u.taskID] || s.payloads[u.taskID] == nil) {
+					st.ReasonCode = "cancelled_while_queued"
+				}
+			}
+			s.mu.Unlock()
 		}
 		release()
 		return

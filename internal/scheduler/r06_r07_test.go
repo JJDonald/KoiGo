@@ -2,13 +2,16 @@ package scheduler
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -471,4 +474,729 @@ func TestThreePrincipalRoundRobinDoesNotSkipNextPrincipalR08(t *testing.T) {
 		t.Fatalf("busy east blocked schedulable west unit for B: got %+v", u)
 	}
 	sched.releaseSlots(u.ownerID, u.backendID)
+}
+
+func openA1StoreWithKeys(t *testing.T, dbPath string) (*store.Store, *store.CryptoKeyRing) {
+	t.Helper()
+	ctx := context.Background()
+	dk := make([]byte, 32)
+	ik := make([]byte, 32)
+	if _, err := rand.Read(dk); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rand.Read(ik); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("A1_TEST_DATA_KEY", base64.StdEncoding.EncodeToString(dk))
+	t.Setenv("A1_TEST_INDEX_KEY", base64.StdEncoding.EncodeToString(ik))
+	keys, err := store.LoadCryptoKeyRingFromEnv("A1_TEST_DATA_KEY", "A1_TEST_INDEX_KEY")
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.EnsureIdentityKeyMetadata(ctx, keys, store.DBPurposeTrialMigration); err != nil {
+		_ = st.Close()
+		t.Fatal(err)
+	}
+	return st, keys
+}
+
+func holdStoreLockForA1(t *testing.T, st *store.Store, keys *store.CryptoKeyRing, blockerUID int64, idem string) (release func()) {
+	t.Helper()
+	held := make(chan struct{})
+	rel := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		_, err := st.ChangeTelegramGrant(context.Background(), keys, store.GrantChangeInput{
+			CallerID:         "a1-blocker",
+			IdempotencyKey:   idem,
+			TelegramUID:      blockerUID,
+			Permission:       store.PermissionUse,
+			Enabled:          true,
+			ExpectedRevision: 0,
+			CommitHook: func(tx *sql.Tx) error {
+				close(held)
+				<-rel
+				return tx.Commit()
+			},
+		})
+		done <- err
+	}()
+	<-held
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			close(rel)
+			if err := <-done; err != nil {
+				t.Fatalf("a1 blocker tx failed: %v", err)
+			}
+		})
+	}
+}
+
+func newA1SuccessWS(t *testing.T, dialCounter *atomic.Int32) *httptest.Server {
+	t.Helper()
+	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		dialCounter.Add(1)
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, raw, err := conn.ReadMessage()
+		if err != nil {
+			return
+		}
+		var req miaospeed.Request
+		_ = json.Unmarshal(raw, &req)
+		slot := miaospeed.SlaveEntrySlot{
+			ProxyInfo:      miaospeed.ProxyInfo{Name: "n0", Address: "198.51.100.1:443", Type: "Trojan"},
+			InvokeDuration: 15,
+			Matrices:       []miaospeed.MatrixResponse{{Type: miaospeed.MatrixRTTPing, Payload: `{"Value":12}`}},
+		}
+		_ = conn.WriteJSON(map[string]any{"ID": req.Basics.ID, "Progress": map[string]any{"Index": 0, "Queuing": 0, "Record": slot}})
+		_ = conn.WriteJSON(map[string]any{"ID": req.Basics.ID, "Result": map[string]any{"Results": []miaospeed.SlaveEntrySlot{slot}}})
+	}))
+}
+
+// TestClaimPreTxWaitTimeoutBoundedRecoveryAndR06PreservationA1 verifies A1 (OPUS-006) directly on Scheduler:
+//  1. Controllable pre-tx wait timeout AFTER dequeue and BEFORE BeginTx: releases slots immediately,
+//     does NOT trip global storage degradation, allows independent tasks to proceed, retries boundedly,
+//     completes cleanly with zero lost tasks, zero double slots, zero duplicate dials, and zero hanging quota.
+//  2. Cancel or Telegram auth revocation during wait/backoff: zero dials, successor gate never opens,
+//     reserved quota released once.
+//  3. Transient wait timeout on pipeline predecessor preserves gate until slot commits, then advances normally.
+//  4. Persistent pre-tx wait timeout exhausts bounded retries, enters explicit R06 degraded fault state
+//     (zero infinite loop, zero dials, slots released), and recovers cleanly on restart.
+func TestClaimPreTxWaitTimeoutBoundedRecoveryAndR06PreservationA1(t *testing.T) {
+	ctx := context.Background()
+	today := time.Now().UTC().Format("2006-01-02")
+
+	t.Run("transient_pre_tx_timeout_after_dequeue_recovers_and_independent_task_proceeds", func(t *testing.T) {
+		var eastDials, westDials atomic.Int32
+		wsEast := newA1SuccessWS(t, &eastDials)
+		defer wsEast.Close()
+		wsWest := newA1SuccessWS(t, &westDials)
+		defer wsWest.Close()
+
+		dbPath := filepath.Join(t.TempDir(), "db", "a1_transient.db")
+		st, keys := openA1StoreWithKeys(t, dbPath)
+		defer func() { _ = st.Close() }()
+
+		broker := events.NewBroker(32)
+		tracker := health.NewTracker(3, 2)
+		sched, err := New(st, broker, tracker, 2, []BackendSpec{
+			{
+				ID: "east", Name: "East", AdminEnabled: true, AllowedModes: []string{"ping"},
+				APIVersion: miaospeed.APIV1, Invoker: "1", MaxConcurrency: 1,
+				Endpoint: miaospeed.EndpointConfig{Address: "ws" + strings.TrimPrefix(wsEast.URL, "http"), Token: "tok"},
+			},
+			{
+				ID: "west", Name: "West", AdminEnabled: true, AllowedModes: []string{"ping"},
+				APIVersion: miaospeed.APIV1, Invoker: "1", MaxConcurrency: 1,
+				Endpoint: miaospeed.EndpointConfig{Address: "ws" + strings.TrimPrefix(wsWest.URL, "http"), Token: "tok"},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sched.claimTimeout = 120 * time.Millisecond
+		sched.claimWaitMaxRetries = 3
+		sched.claimWaitBaseBackoff = 120 * time.Millisecond
+		sched.claimWaitMaxBackoff = 500 * time.Millisecond
+
+		var targetAttempts atomic.Int32
+		firstAttemptEntered := make(chan struct{})
+		releaseBlockerCh := make(chan func(), 1)
+		sched.beforeClaimHook = func(u *queuedUnit) {
+			if u.ownerID == "alice" && targetAttempts.Add(1) == 1 {
+				// Confirm unit is already dequeued and holding 1 slot BEFORE we inject the wait timeout.
+				sched.mu.Lock()
+				ga := sched.globalActive
+				ba := sched.backendActive["east"]
+				pa := sched.principalActive["alice"]
+				sched.mu.Unlock()
+				if ga != 1 || ba != 1 || pa != 1 {
+					t.Errorf("expected dequeued unit to hold (1,1,1) slots before claim, got (%d,%d,%d)", ga, ba, pa)
+				}
+				rel := holdStoreLockForA1(t, st, keys, 91000001, "a1-trans-blocker")
+				releaseBlockerCh <- rel
+				close(firstAttemptEntered)
+			}
+		}
+		sched.Start()
+		defer func() { _ = sched.Shutdown(ctx) }()
+
+		alice := &access.Principal{
+			ID: "alice", AllowedBackends: map[string]struct{}{"east": {}}, AllowedModes: map[string]struct{}{"ping": {}},
+			MaxConcurrency: 1, MaxQueueDepth: 5, MaxNodesPerTask: 10, DailyNodeUnitLimit: 10,
+		}
+		bob := &access.Principal{
+			ID: "bob", AllowedBackends: map[string]struct{}{"west": {}}, AllowedModes: map[string]struct{}{"ping": {}},
+			MaxConcurrency: 1, MaxQueueDepth: 5, MaxNodesPerTask: 10, DailyNodeUnitLimit: 10,
+		}
+
+		admAlice, err := sched.SubmitTask(ctx, SubmitRequest{
+			Principal: alice, IdemHash: "a1-alice-1", RequestHash: "r-a1-1", Mode: "ping",
+			BackendIDs: []string{"east"}, SourceKind: "inline",
+			Nodes: []miaospeed.RequestNode{{Name: "n0", Payload: "name: n0\n"}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		<-firstAttemptEntered
+		releaseBlocker := <-releaseBlockerCh
+
+		// Wait until attempt 1 hits ErrClaimWaitTimeout, releases its slots, and re-enqueues alice's unit.
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			sched.mu.Lock()
+			q := sched.queues["alice"]
+			requeued := len(q) == 1 && q[0].claimWaitRetries == 1
+			ga := sched.globalActive
+			sched.mu.Unlock()
+			if requeued && ga == 0 {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		sched.mu.Lock()
+		qLen := len(sched.queues["alice"])
+		gaMid := sched.globalActive
+		baMid := sched.backendActive["east"]
+		paMid := sched.principalActive["alice"]
+		sched.mu.Unlock()
+		if qLen != 1 || gaMid != 0 || baMid != 0 || paMid != 0 {
+			releaseBlocker()
+			t.Fatalf("after pre-tx wait timeout expected requeued=1 and slots=(0,0,0), got q=%d slots=(%d,%d,%d)", qLen, gaMid, baMid, paMid)
+		}
+		if sched.IsStorageDegraded() {
+			releaseBlocker()
+			t.Fatalf("single transient pre-tx wait timeout must NOT trip global storage degradation")
+		}
+		if eastDials.Load() != 0 {
+			releaseBlocker()
+			t.Fatalf("expected 0 dials during pre-tx wait timeout, got %d", eastDials.Load())
+		}
+
+		// Clear blocker and immediately submit independent task for bob -> bob proceeds without waiting for alice!
+		releaseBlocker()
+		admBob, err := sched.SubmitTask(ctx, SubmitRequest{
+			Principal: bob, IdemHash: "a1-bob-1", RequestHash: "r-b1-1", Mode: "ping",
+			BackendIDs: []string{"west"}, SourceKind: "inline",
+			Nodes: []miaospeed.RequestNode{{Name: "n0", Payload: "name: n0\n"}},
+		})
+		if err != nil {
+			t.Fatalf("independent bob SubmitTask failed: %v", err)
+		}
+
+		waitTerminal := func(owner, taskID string) *store.TaskSnapshot {
+			t.Helper()
+			dl := time.Now().Add(4 * time.Second)
+			for time.Now().Before(dl) {
+				snap, err := st.GetTaskSnapshot(ctx, owner, taskID)
+				if err == nil && snap != nil && snap.Status.IsTerminal() {
+					return snap
+				}
+				time.Sleep(15 * time.Millisecond)
+			}
+			t.Fatalf("timed out waiting for %s/%s terminal", owner, taskID)
+			return nil
+		}
+
+		snapBob := waitTerminal("bob", admBob.Task.ID)
+		snapAlice := waitTerminal("alice", admAlice.Task.ID)
+		if snapBob.Status != store.TaskSucceeded || snapAlice.Status != store.TaskSucceeded {
+			t.Fatalf("expected both tasks succeeded, got alice=%s bob=%s", snapAlice.Status, snapBob.Status)
+		}
+		if eastDials.Load() != 1 || westDials.Load() != 1 {
+			t.Fatalf("expected exactly 1 dial per backend (zero duplicate dials), got east=%d west=%d", eastDials.Load(), westDials.Load())
+		}
+		if targetAttempts.Load() != 2 {
+			t.Fatalf("expected exactly 2 claim attempts for alice (1 timeout + 1 success), got %d", targetAttempts.Load())
+		}
+
+		qAlice, _ := st.GetQuotaDaily(ctx, "alice", today)
+		qBob, _ := st.GetQuotaDaily(ctx, "bob", today)
+		if qAlice.NodesReserved != 0 || qAlice.NodesUsed != 1 || qBob.NodesReserved != 0 || qBob.NodesUsed != 1 {
+			t.Fatalf("unexpected quota settlement: alice=%+v bob=%+v", qAlice, qBob)
+		}
+
+		// Wait briefly for worker defers to finish releasing slots.
+		dlSlots := time.Now().Add(2 * time.Second)
+		for time.Now().Before(dlSlots) {
+			sched.mu.Lock()
+			active := sched.globalActive
+			sched.mu.Unlock()
+			if active == 0 {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		sched.mu.Lock()
+		if sched.globalActive != 0 || len(sched.backendActive) != 0 || len(sched.principalActive) != 0 {
+			t.Fatalf("leaked concurrency slots: global=%d backend=%v principal=%v", sched.globalActive, sched.backendActive, sched.principalActive)
+		}
+		sched.mu.Unlock()
+		if sched.IsStorageDegraded() {
+			t.Fatalf("scheduler must remain healthy after transient claim wait recovery")
+		}
+	})
+
+	t.Run("cancel_during_backoff_zero_dials_and_successor_gate_terminated", func(t *testing.T) {
+		var eastDials, westDials atomic.Int32
+		wsEast := newA1SuccessWS(t, &eastDials)
+		defer wsEast.Close()
+		wsWest := newA1SuccessWS(t, &westDials)
+		defer wsWest.Close()
+
+		dbPath := filepath.Join(t.TempDir(), "db", "a1_cancel.db")
+		st, keys := openA1StoreWithKeys(t, dbPath)
+		defer func() { _ = st.Close() }()
+
+		broker := events.NewBroker(32)
+		tracker := health.NewTracker(3, 2)
+		sched, err := New(st, broker, tracker, 2, []BackendSpec{
+			{
+				ID: "east", Name: "East", AdminEnabled: true, AllowedModes: []string{"ping"},
+				APIVersion: miaospeed.APIV1, Invoker: "1", MaxConcurrency: 1,
+				Endpoint: miaospeed.EndpointConfig{Address: "ws" + strings.TrimPrefix(wsEast.URL, "http"), Token: "tok"},
+			},
+			{
+				ID: "west", Name: "West", AdminEnabled: true, AllowedModes: []string{"ping"},
+				APIVersion: miaospeed.APIV1, Invoker: "1", MaxConcurrency: 1,
+				Endpoint: miaospeed.EndpointConfig{Address: "ws" + strings.TrimPrefix(wsWest.URL, "http"), Token: "tok"},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sched.claimTimeout = 100 * time.Millisecond
+		sched.claimWaitMaxRetries = 3
+		sched.claimWaitBaseBackoff = 500 * time.Millisecond
+		sched.claimWaitMaxBackoff = time.Second
+
+		var attempts atomic.Int32
+		blockerCh := make(chan func(), 1)
+		sched.beforeClaimHook = func(u *queuedUnit) {
+			if attempts.Add(1) == 1 {
+				blockerCh <- holdStoreLockForA1(t, st, keys, 91000002, "a1-cancel-blocker")
+			}
+		}
+		sched.Start()
+		defer func() { _ = sched.Shutdown(ctx) }()
+
+		alice := &access.Principal{
+			ID: "alice", AllowedBackends: map[string]struct{}{"east": {}, "west": {}}, AllowedModes: map[string]struct{}{"ping": {}},
+			MaxConcurrency: 2, MaxQueueDepth: 5, MaxNodesPerTask: 10, DailyNodeUnitLimit: 10,
+		}
+		adm, err := sched.SubmitTask(ctx, SubmitRequest{
+			Principal: alice, IdemHash: "a1-canc-1", RequestHash: "r-canc-1", Mode: "ping",
+			BackendIDs: []string{"east", "west"}, DispatchMode: "pipeline", SourceKind: "inline",
+			Nodes: []miaospeed.RequestNode{{Name: "n0", Payload: "name: n0\n"}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		releaseBlocker := <-blockerCh
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			sched.mu.Lock()
+			q := sched.queues["alice"]
+			ok := len(q) == 1 && q[0].claimWaitRetries == 1 && sched.globalActive == 0
+			sched.mu.Unlock()
+			if ok {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+
+		// Verify successor west is still strictly waiting_predecessor (not prematurely released).
+		states := sched.UnitDispatchStates(adm.Task.ID)
+		if len(states) != 2 || states[1].Phase != PhaseWaitingPredecessor || states[1].GateReleased {
+			releaseBlocker()
+			t.Fatalf("expected successor unit 1 still waiting_predecessor, got %+v", states)
+		}
+
+		// Release DB blocker and cancel task BEFORE backoff retry fires!
+		releaseBlocker()
+		cRes, err := sched.CancelTask(ctx, "alice", adm.Task.ID)
+		if err != nil || !cRes.TaskNowTerminal || cRes.Task.Status != store.TaskCancelled {
+			t.Fatalf("expected immediate cancel of queued task during backoff, got res=%+v err=%v", cRes, err)
+		}
+
+		// Wait past backoff window to prove zero retry dials ever happen!
+		time.Sleep(600 * time.Millisecond)
+		if eastDials.Load() != 0 || westDials.Load() != 0 {
+			t.Fatalf("cancelled task dialed backend after backoff! east=%d west=%d", eastDials.Load(), westDials.Load())
+		}
+		q, _ := st.GetQuotaDaily(ctx, "alice", today)
+		if q.NodesReserved != 0 || q.NodesUsed != 0 {
+			t.Fatalf("cancelled task must release all reserved quota once, got %+v", q)
+		}
+		if sched.IsStorageDegraded() {
+			t.Fatalf("cancel during claim-wait backoff must not degrade scheduler")
+		}
+	})
+
+	t.Run("auth_revocation_during_backoff_zero_dials_and_successor_gate_terminated", func(t *testing.T) {
+		var eastDials, westDials atomic.Int32
+		wsEast := newA1SuccessWS(t, &eastDials)
+		defer wsEast.Close()
+		wsWest := newA1SuccessWS(t, &westDials)
+		defer wsWest.Close()
+
+		dbPath := filepath.Join(t.TempDir(), "db", "a1_revoke.db")
+		st, keys := openA1StoreWithKeys(t, dbPath)
+		defer func() { _ = st.Close() }()
+
+		const tgUID int64 = 91000010
+		gr, err := st.ChangeTelegramGrant(ctx, keys, store.GrantChangeInput{
+			CallerID: "portal", IdempotencyKey: "a1-rev-grant",
+			TelegramUID: tgUID, Permission: store.PermissionUse, Enabled: true, ExpectedRevision: 0,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		tgState, err := st.LookupTelegramGrantStateWithClock(ctx, keys, tgUID, nil)
+		if err != nil || !tgState.Exists {
+			t.Fatalf("LookupTelegramGrantStateWithClock: state=%+v err=%v", tgState, err)
+		}
+		ownerID := tgState.OwnerNamespaceID
+
+		broker := events.NewBroker(32)
+		tracker := health.NewTracker(3, 2)
+		sched, err := New(st, broker, tracker, 2, []BackendSpec{
+			{
+				ID: "east", Name: "East", AdminEnabled: true, AllowedModes: []string{"ping"},
+				APIVersion: miaospeed.APIV1, Invoker: "1", MaxConcurrency: 1,
+				Endpoint: miaospeed.EndpointConfig{Address: "ws" + strings.TrimPrefix(wsEast.URL, "http"), Token: "tok"},
+			},
+			{
+				ID: "west", Name: "West", AdminEnabled: true, AllowedModes: []string{"ping"},
+				APIVersion: miaospeed.APIV1, Invoker: "1", MaxConcurrency: 1,
+				Endpoint: miaospeed.EndpointConfig{Address: "ws" + strings.TrimPrefix(wsWest.URL, "http"), Token: "tok"},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sched.claimTimeout = 100 * time.Millisecond
+		sched.claimWaitMaxRetries = 3
+		sched.claimWaitBaseBackoff = 300 * time.Millisecond
+		sched.claimWaitMaxBackoff = time.Second
+
+		var attempts atomic.Int32
+		blockerCh := make(chan func(), 1)
+		sched.beforeClaimHook = func(u *queuedUnit) {
+			if attempts.Add(1) == 1 {
+				blockerCh <- holdStoreLockForA1(t, st, keys, 91000003, "a1-revoke-blocker")
+			}
+		}
+		sched.Start()
+		defer func() { _ = sched.Shutdown(ctx) }()
+
+		tgPrincipal := &access.Principal{
+			ID: ownerID, AllowedBackends: map[string]struct{}{"east": {}, "west": {}}, AllowedModes: map[string]struct{}{"ping": {}},
+			MaxConcurrency: 2, MaxQueueDepth: 5, MaxNodesPerTask: 10, DailyNodeUnitLimit: 10,
+		}
+		adm, err := sched.SubmitTask(ctx, SubmitRequest{
+			Principal: tgPrincipal, IdemHash: "a1-rev-1", RequestHash: "r-rev-1", Mode: "ping",
+			BackendIDs: []string{"east", "west"}, DispatchMode: "pipeline", SourceKind: "inline",
+			TelegramAuth: &store.TelegramAuthCheck{
+				Keys:            keys,
+				TelegramUID:     tgUID,
+				ExpectedOwnerID: ownerID,
+			},
+			Nodes: []miaospeed.RequestNode{{Name: "n0", Payload: "name: n0\n"}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		releaseBlocker := <-blockerCh
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			sched.mu.Lock()
+			q := sched.queues[ownerID]
+			ok := len(q) == 1 && q[0].claimWaitRetries == 1 && sched.globalActive == 0
+			sched.mu.Unlock()
+			if ok {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+
+		// Release blocker and immediately revoke user's permission BEFORE backoff retry runs!
+		releaseBlocker()
+		if _, err := st.ChangeTelegramGrant(ctx, keys, store.GrantChangeInput{
+			CallerID: "portal", IdempotencyKey: "a1-rev-revoke",
+			TelegramUID: tgUID, Permission: store.PermissionUse, Enabled: false, ExpectedRevision: gr.Revision,
+		}); err != nil {
+			t.Fatalf("revoke use grant: %v", err)
+		}
+
+		dl := time.Now().Add(3 * time.Second)
+		var finalSnap *store.TaskSnapshot
+		for time.Now().Before(dl) {
+			snap, err := st.GetTaskSnapshot(ctx, ownerID, adm.Task.ID)
+			if err == nil && snap != nil && snap.Status.IsTerminal() {
+				finalSnap = snap
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		if finalSnap == nil || finalSnap.Status != store.TaskFailed {
+			t.Fatalf("expected task failed after auth revocation during backoff, got %+v", finalSnap)
+		}
+		for _, u := range finalSnap.Units {
+			if u.Status != store.TaskFailed || u.ReasonCode != "actor_use_revoked" {
+				t.Fatalf("expected all units failed(actor_use_revoked), got %+v", u)
+			}
+		}
+		if eastDials.Load() != 0 || westDials.Load() != 0 {
+			t.Fatalf("revoked user task must have ZERO dials! east=%d west=%d", eastDials.Load(), westDials.Load())
+		}
+		q, _ := st.GetQuotaDaily(ctx, ownerID, today)
+		if q.NodesReserved != 0 || q.NodesUsed != 0 {
+			t.Fatalf("revoked task must release reserved quota once, got %+v", q)
+		}
+		if sched.IsStorageDegraded() {
+			t.Fatalf("auth revocation during claim retry must not degrade scheduler")
+		}
+	})
+
+	t.Run("pipeline_successor_gate_advances_normally_after_transient_recovery", func(t *testing.T) {
+		var eastDials, westDials atomic.Int32
+		wsEast := newA1SuccessWS(t, &eastDials)
+		defer wsEast.Close()
+		wsWest := newA1SuccessWS(t, &westDials)
+		defer wsWest.Close()
+
+		dbPath := filepath.Join(t.TempDir(), "db", "a1_pipe.db")
+		st, keys := openA1StoreWithKeys(t, dbPath)
+		defer func() { _ = st.Close() }()
+
+		broker := events.NewBroker(32)
+		tracker := health.NewTracker(3, 2)
+		sched, err := New(st, broker, tracker, 2, []BackendSpec{
+			{
+				ID: "east", Name: "East", AdminEnabled: true, AllowedModes: []string{"ping"},
+				APIVersion: miaospeed.APIV1, Invoker: "1", MaxConcurrency: 1,
+				Endpoint: miaospeed.EndpointConfig{Address: "ws" + strings.TrimPrefix(wsEast.URL, "http"), Token: "tok"},
+			},
+			{
+				ID: "west", Name: "West", AdminEnabled: true, AllowedModes: []string{"ping"},
+				APIVersion: miaospeed.APIV1, Invoker: "1", MaxConcurrency: 1,
+				Endpoint: miaospeed.EndpointConfig{Address: "ws" + strings.TrimPrefix(wsWest.URL, "http"), Token: "tok"},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sched.claimTimeout = 100 * time.Millisecond
+		sched.claimWaitMaxRetries = 3
+		sched.claimWaitBaseBackoff = 60 * time.Millisecond
+
+		var eastAttempts atomic.Int32
+		blockerCh := make(chan func(), 1)
+		sched.beforeClaimHook = func(u *queuedUnit) {
+			if u.backendID == "east" && eastAttempts.Add(1) == 1 {
+				blockerCh <- holdStoreLockForA1(t, st, keys, 91000004, "a1-pipe-blocker")
+			}
+		}
+		sched.Start()
+		defer func() { _ = sched.Shutdown(ctx) }()
+
+		alice := &access.Principal{
+			ID: "alice", AllowedBackends: map[string]struct{}{"east": {}, "west": {}}, AllowedModes: map[string]struct{}{"ping": {}},
+			MaxConcurrency: 2, MaxQueueDepth: 5, MaxNodesPerTask: 10, DailyNodeUnitLimit: 10,
+		}
+		adm, err := sched.SubmitTask(ctx, SubmitRequest{
+			Principal: alice, IdemHash: "a1-pipe-1", RequestHash: "r-pipe-1", Mode: "ping",
+			BackendIDs: []string{"east", "west"}, DispatchMode: "pipeline", SourceKind: "inline",
+			Nodes: []miaospeed.RequestNode{{Name: "n0", Payload: "name: n0\n"}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		releaseBlocker := <-blockerCh
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			sched.mu.Lock()
+			q := sched.queues["alice"]
+			ok := len(q) == 1 && q[0].claimWaitRetries == 1 && sched.globalActive == 0
+			sched.mu.Unlock()
+			if ok {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		statesMid := sched.UnitDispatchStates(adm.Task.ID)
+		if len(statesMid) != 2 || statesMid[1].Phase != PhaseWaitingPredecessor || statesMid[1].GateReleased {
+			releaseBlocker()
+			t.Fatalf("pipeline gate must stay closed during predecessor claim-wait timeout, got %+v", statesMid)
+		}
+		releaseBlocker()
+
+		dl := time.Now().Add(4 * time.Second)
+		var snap *store.TaskSnapshot
+		for time.Now().Before(dl) {
+			s, err := st.GetTaskSnapshot(ctx, "alice", adm.Task.ID)
+			if err == nil && s != nil && s.Status.IsTerminal() {
+				snap = s
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		if snap == nil || snap.Status != store.TaskSucceeded {
+			t.Fatalf("expected pipeline task succeeded after transient recovery, got %+v", snap)
+		}
+		if eastDials.Load() != 1 || westDials.Load() != 1 {
+			t.Fatalf("expected 1 dial per backend, got east=%d west=%d", eastDials.Load(), westDials.Load())
+		}
+		q, _ := st.GetQuotaDaily(ctx, "alice", today)
+		if q.NodesReserved != 0 || q.NodesUsed != 2 {
+			t.Fatalf("expected reserved=0 used=2, got %+v", q)
+		}
+	})
+
+	t.Run("persistent_timeout_exhausts_bounded_retries_trips_r06_and_recovers", func(t *testing.T) {
+		var eastDials, westDials atomic.Int32
+		wsEast := newA1SuccessWS(t, &eastDials)
+		defer wsEast.Close()
+		wsWest := newA1SuccessWS(t, &westDials)
+		defer wsWest.Close()
+
+		dbPath := filepath.Join(t.TempDir(), "db", "a1_exhaust.db")
+		st, keys := openA1StoreWithKeys(t, dbPath)
+
+		broker := events.NewBroker(32)
+		tracker := health.NewTracker(3, 2)
+		sched, err := New(st, broker, tracker, 2, []BackendSpec{
+			{
+				ID: "east", Name: "East", AdminEnabled: true, AllowedModes: []string{"ping"},
+				APIVersion: miaospeed.APIV1, Invoker: "1", MaxConcurrency: 1,
+				Endpoint: miaospeed.EndpointConfig{Address: "ws" + strings.TrimPrefix(wsEast.URL, "http"), Token: "tok"},
+			},
+			{
+				ID: "west", Name: "West", AdminEnabled: true, AllowedModes: []string{"ping"},
+				APIVersion: miaospeed.APIV1, Invoker: "1", MaxConcurrency: 1,
+				Endpoint: miaospeed.EndpointConfig{Address: "ws" + strings.TrimPrefix(wsWest.URL, "http"), Token: "tok"},
+			},
+		})
+		if err != nil {
+			_ = st.Close()
+			t.Fatal(err)
+		}
+		sched.claimTimeout = 60 * time.Millisecond
+		sched.claimWaitMaxRetries = 2
+		sched.claimWaitBaseBackoff = 25 * time.Millisecond
+		sched.claimWaitMaxBackoff = 50 * time.Millisecond
+
+		var attempts atomic.Int32
+		blockerCh := make(chan func(), 1)
+		sched.beforeClaimHook = func(u *queuedUnit) {
+			if attempts.Add(1) == 1 {
+				blockerCh <- holdStoreLockForA1(t, st, keys, 91000005, "a1-exhaust-blocker")
+			}
+		}
+		sched.Start()
+
+		alice := &access.Principal{
+			ID: "alice", AllowedBackends: map[string]struct{}{"east": {}, "west": {}}, AllowedModes: map[string]struct{}{"ping": {}},
+			MaxConcurrency: 2, MaxQueueDepth: 5, MaxNodesPerTask: 10, DailyNodeUnitLimit: 10,
+		}
+		adm, err := sched.SubmitTask(ctx, SubmitRequest{
+			Principal: alice, IdemHash: "a1-exh-1", RequestHash: "r-exh-1", Mode: "ping",
+			BackendIDs: []string{"east", "west"}, DispatchMode: "pipeline", SourceKind: "inline",
+			Nodes: []miaospeed.RequestNode{{Name: "n0", Payload: "name: n0\n"}},
+		})
+		if err != nil {
+			_ = sched.Shutdown(ctx)
+			_ = st.Close()
+			t.Fatal(err)
+		}
+
+		releaseBlocker := <-blockerCh
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) && !sched.IsStorageDegraded() {
+			time.Sleep(15 * time.Millisecond)
+		}
+		if !sched.IsStorageDegraded() {
+			releaseBlocker()
+			_ = sched.Shutdown(ctx)
+			_ = st.Close()
+			t.Fatalf("expected persistent pre-tx wait timeout to exhaust bounded retries and trip R06 storage degradation")
+		}
+		if got := attempts.Load(); got != 3 {
+			releaseBlocker()
+			_ = sched.Shutdown(ctx)
+			_ = st.Close()
+			t.Fatalf("expected exactly 1+2=3 bounded claim attempts, got %d", got)
+		}
+		if !store.IsClaimWaitTimeout(sched.StorageFault()) {
+			releaseBlocker()
+			_ = sched.Shutdown(ctx)
+			_ = st.Close()
+			t.Fatalf("expected StorageFault to wrap ErrClaimWaitTimeout, got %v", sched.StorageFault())
+		}
+		sched.mu.Lock()
+		ga := sched.globalActive
+		sched.mu.Unlock()
+		if ga != 0 {
+			releaseBlocker()
+			_ = sched.Shutdown(ctx)
+			_ = st.Close()
+			t.Fatalf("expected all concurrency slots released on exhaustion, got globalActive=%d", ga)
+		}
+		if eastDials.Load() != 0 || westDials.Load() != 0 {
+			releaseBlocker()
+			_ = sched.Shutdown(ctx)
+			_ = st.Close()
+			t.Fatalf("exhausted claim wait must have ZERO dials, got east=%d west=%d", eastDials.Load(), westDials.Load())
+		}
+		if _, err := sched.SubmitTask(ctx, SubmitRequest{
+			Principal: alice, IdemHash: "a1-exh-2", RequestHash: "r-exh-2", Mode: "ping",
+			BackendIDs: []string{"east"}, SourceKind: "inline",
+			Nodes: []miaospeed.RequestNode{{Name: "n0", Payload: "name: n0\n"}},
+		}); !errors.Is(err, ErrStorageDegraded) {
+			releaseBlocker()
+			_ = sched.Shutdown(ctx)
+			_ = st.Close()
+			t.Fatalf("expected ErrStorageDegraded after exhaustion, got %v", err)
+		}
+
+		// Clear persistent blocker, restart, and verify clean RecoverOnStartup (no hanging quota, zero dials).
+		releaseBlocker()
+		_ = sched.Shutdown(ctx)
+		_ = st.Close()
+
+		st2, err := store.Open(ctx, dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = st2.Close() }()
+		if _, err := st2.RecoverOnStartup(ctx, time.Now().UTC()); err != nil {
+			t.Fatal(err)
+		}
+		snap, err := st2.GetTaskSnapshot(ctx, "alice", adm.Task.ID)
+		if err != nil || snap.Status != store.TaskInterrupted {
+			t.Fatalf("expected interrupted after recovery, got snap=%+v err=%v", snap, err)
+		}
+		q, err := st2.GetQuotaDaily(ctx, "alice", today)
+		if err != nil || q.NodesReserved != 0 || q.NodesUsed != 0 {
+			t.Fatalf("expected zero hanging reserved quota after recovery, got %+v err=%v", q, err)
+		}
+		if eastDials.Load() != 0 || westDials.Load() != 0 {
+			t.Fatalf("recovery must produce zero re-dials, got east=%d west=%d", eastDials.Load(), westDials.Load())
+		}
+	})
 }

@@ -23,6 +23,7 @@ var (
 	ErrAuthDenied          = errors.New("store: live telegram authorization denied")
 	ErrAuthExpired         = errors.New("store: live telegram authorization expired")
 	ErrPlanStale           = errors.New("store: plan is stale because subject revision changed")
+	ErrClaimWaitTimeout    = errors.New("store: claim wait timed out before transaction start")
 )
 
 // WriteError classifies SQLite write failures into explicit rollbacks (CommitUnknown=false)
@@ -67,6 +68,19 @@ func wrapTxErr(ctx context.Context, op string, err error) error {
 func IsWriteError(err error) bool {
 	var we *WriteError
 	return errors.As(err, &we)
+}
+
+// IsClaimWaitTimeout reports whether err is a confirmed pre-transaction claim wait timeout
+// (no SQLite claim transaction began, no SQL executed, and zero commit side effects occurred).
+func IsClaimWaitTimeout(err error) bool {
+	return errors.Is(err, ErrClaimWaitTimeout)
+}
+
+func wrapClaimWaitTimeout(err error) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("%w: %w", ErrClaimWaitTimeout, err)
 }
 
 func wrapCommitErr(op string, err error) error {

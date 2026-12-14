@@ -13,19 +13,58 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/JJDonald/KoiGo/internal/task"
 	_ "modernc.org/sqlite"
 )
 
+// ctxMutex is a non-reentrant 1-slot semaphore lock that supports context-aware acquisition
+// (LockContext) while keeping standard Lock/Unlock semantics for write serialization.
+type ctxMutex struct {
+	ch chan struct{}
+}
+
+func newCtxMutex() ctxMutex {
+	return ctxMutex{ch: make(chan struct{}, 1)}
+}
+
+func (m *ctxMutex) Lock() {
+	m.ch <- struct{}{}
+}
+
+func (m *ctxMutex) Unlock() {
+	<-m.ch
+}
+
+func (m *ctxMutex) LockContext(ctx context.Context) error {
+	if ctx == nil {
+		m.ch <- struct{}{}
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case m.ch <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			<-m.ch
+			return err
+		}
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 // Store manages the dedicated single-instance v0.2 SQLite database.
 type Store struct {
 	db     *sql.DB
 	dbPath string
 	lock   *fileLock
-	mu     sync.Mutex // serializes write transactions in-process on top of MaxOpenConns(1)
+	mu     ctxMutex // serializes write transactions in-process on top of MaxOpenConns(1)
+	closed atomic.Bool
 }
 
 // Open initializes a dedicated SQLite database at dbPath with 0700 data dir, exclusive process lock,
@@ -92,6 +131,7 @@ func Open(ctx context.Context, dbPath string) (*Store, error) {
 		db:     db,
 		dbPath: absPath,
 		lock:   lock,
+		mu:     newCtxMutex(),
 	}, nil
 }
 
@@ -102,6 +142,7 @@ func (s *Store) Close() error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.closed.Store(true)
 	var firstErr error
 	if s.db != nil {
 		if err := s.db.Close(); err != nil {
@@ -565,12 +606,41 @@ func (s *Store) ClaimUnitIf(ctx context.Context, unitID string, now time.Time, e
 // ClaimUnitWithAuth atomically verifies live Telegram authorization (on the SAME SQLite write
 // transaction without re-locking Store.mu) and backend eligibility BEFORE transitioning a queued
 // unit to running or converting its reserved quota to used (M11 Spec §5.2.3).
+//
+// Error classification (A1 / OPUS-006):
+//   - Waiting for Store.mu or the single SQLite connection in BeginTx hitting ctx.DeadlineExceeded
+//     strictly BEFORE any transaction begins returns ErrClaimWaitTimeout (IsWriteError == false).
+//   - Waiting hitting ctx.Canceled strictly BEFORE any transaction begins returns context.Canceled.
+//   - Any non-context error in BeginTx, or ANY error AFTER BeginTx succeeds (including in-tx
+//     DeadlineExceeded), returns *WriteError{CommitUnknown: false}.
+//   - Any error from tx.Commit() returns *WriteError{CommitUnknown: true}.
 func (s *Store) ClaimUnitWithAuth(ctx context.Context, unitID string, now time.Time, authCheck *TelegramAuthCheck, eligible func(backendID string) bool) (ClaimResult, error) {
-	s.mu.Lock()
+	if s == nil || s.closed.Load() {
+		return ClaimResult{}, wrapRollbackErr("claim_unit", ErrStoreClosed)
+	}
+	if err := s.mu.LockContext(ctx); err != nil {
+		if ctx != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) && errors.Is(err, context.DeadlineExceeded) {
+			return ClaimResult{}, wrapClaimWaitTimeout(err)
+		}
+		if ctx != nil && errors.Is(ctx.Err(), context.Canceled) && errors.Is(err, context.Canceled) {
+			return ClaimResult{}, err
+		}
+		return ClaimResult{}, wrapRollbackErr("claim_unit", err)
+	}
 	defer s.mu.Unlock()
+
+	if s.db == nil || s.closed.Load() {
+		return ClaimResult{}, wrapRollbackErr("claim_unit", ErrStoreClosed)
+	}
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
+		if ctx != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) && errors.Is(err, context.DeadlineExceeded) {
+			return ClaimResult{}, wrapClaimWaitTimeout(err)
+		}
+		if ctx != nil && errors.Is(ctx.Err(), context.Canceled) && errors.Is(err, context.Canceled) {
+			return ClaimResult{}, err
+		}
 		return ClaimResult{}, wrapRollbackErr("claim_unit", err)
 	}
 	defer func() { _ = tx.Rollback() }()
