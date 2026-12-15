@@ -116,9 +116,21 @@ func ValidateRequest(req Request, token string, policy PreflightPolicy) Prefligh
 		res.Errors = append(res.Errors, "Options.Matrices must contain at least one matrix")
 	}
 	scriptIndex := make(map[string]Script, len(req.Configs.Scripts))
-	for _, s := range req.Configs.Scripts {
+	for i, s := range req.Configs.Scripts {
 		if strings.TrimSpace(s.ID) == "" {
-			res.Errors = append(res.Errors, "Configs.Scripts entry has empty ID")
+			res.Errors = append(res.Errors, fmt.Sprintf("Configs.Scripts[%d] has empty ID", i))
+			continue
+		}
+		if _, dup := scriptIndex[s.ID]; dup {
+			res.Errors = append(res.Errors, fmt.Sprintf("Configs.Scripts[%d]: duplicate script ID %q", i, s.ID))
+			continue
+		}
+		if s.Type != ScriptTypeMedia && s.Type != ScriptTypeIP {
+			res.Errors = append(res.Errors, fmt.Sprintf("Configs.Scripts[%d] (%q): unsupported script type %q (expected media or ip)", i, s.ID, s.Type))
+			continue
+		}
+		if strings.TrimSpace(s.Content) == "" {
+			res.Errors = append(res.Errors, fmt.Sprintf("Configs.Scripts[%d] (%q): script Content must be non-empty", i, s.ID))
 			continue
 		}
 		scriptIndex[s.ID] = s
@@ -151,8 +163,10 @@ func ValidateRequest(req Request, token string, policy PreflightPolicy) Prefligh
 		if m.Type == MatrixScriptTest {
 			if strings.TrimSpace(m.Params) == "" {
 				res.Errors = append(res.Errors, fmt.Sprintf("Options.Matrices[%d]: TEST_SCRIPT requires non-empty Params referencing Configs.Scripts[].ID", i))
-			} else if _, ok := scriptIndex[m.Params]; !ok {
+			} else if sc, ok := scriptIndex[m.Params]; !ok {
 				res.Errors = append(res.Errors, fmt.Sprintf("Options.Matrices[%d]: TEST_SCRIPT Params %q not found in Configs.Scripts", i, m.Params))
+			} else if sc.Type != ScriptTypeMedia {
+				res.Errors = append(res.Errors, fmt.Sprintf("Options.Matrices[%d]: TEST_SCRIPT Params %q references non-media script type %q", i, m.Params, sc.Type))
 			}
 		}
 	}

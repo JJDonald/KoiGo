@@ -34,15 +34,32 @@ type BackendRegistry interface {
 	Backend(id string) (*scheduler.BackendRuntime, bool)
 }
 
-// AdmitPolicy holds server-approved candidate allowlists for Ping URLs, STUN URLs, and Download
-// targets so rules/templates can only select from admin-approved endpoints (Spec §5.1).
+// AdmitPolicy holds server-approved candidate allowlists for Ping URLs, STUN URLs, Download
+// targets, and controlled gojajs script loading boundaries (Spec §5.1, v0.3.5 §2.1).
 type AdmitPolicy struct {
-	ApprovedPingURLs     []string
-	ApprovedSTUNURLs     []string
-	ApprovedDownloadURLs []string
-	AllowDynamicAll      bool // only permitted on API v1 when candidates exist; ALWAYS forbidden on API v2
-	DefaultPingURL       string
-	DefaultDownloadURL   string
+	ApprovedPingURLs       []string
+	ApprovedSTUNURLs       []string
+	ApprovedDownloadURLs   []string
+	AllowDynamicAll        bool // only permitted on API v1 when candidates exist; ALWAYS forbidden on API v2
+	DefaultPingURL         string
+	DefaultDownloadURL     string
+	ResourcesRoot          string // explicit local read-only root for verified gojajs file scripts
+	MaxSingleScriptBytes   int64  // default 256 KiB when <= 0
+	MaxTotalScriptBytes    int64  // default 1 MiB when <= 0
+	DefaultScriptTimeoutMs uint64 // default 10000ms when 0
+}
+
+func scriptLoadPolicyFromAdmit(catalog *migrate.StaticCatalog, policy AdmitPolicy) migrate.ScriptLoadPolicy {
+	root := strings.TrimSpace(policy.ResourcesRoot)
+	if root == "" && catalog != nil {
+		root = strings.TrimSpace(catalog.ResourcesRoot)
+	}
+	return migrate.ScriptLoadPolicy{
+		ResourcesRoot:        root,
+		MaxSingleScriptBytes: policy.MaxSingleScriptBytes,
+		MaxTotalScriptBytes:  policy.MaxTotalScriptBytes,
+		DefaultTimeoutMs:     policy.DefaultScriptTimeoutMs,
+	}
 }
 
 func cloneAdmitPolicy(p AdmitPolicy) AdmitPolicy {
@@ -294,8 +311,15 @@ func compilePlanUnits(
 		diags = append(diags, Diagnostic{Code: code, Severity: sev, Scope: scope, Message: msg})
 	}
 
-	// Compile ordered executable Miaospeed matrices once (identical across all backends, preserving rank order!).
-	matrices, hasDownload, hasUDP, err := compileExecutableMatrices(priv.resolvedChecks)
+	// Compile ordered executable Miaospeed matrices and verified gojajs scripts once
+	// (identical across all backends, preserving unified rank order!).
+	matrices, wireScripts, scriptManifests, hasDownload, hasUDP, scriptErr, err := compileExecutableMatrices(
+		catalog, priv.resolvedChecks, priv.loadedScripts, policy,
+	)
+	if scriptErr != nil {
+		addDiag(scriptErr.Code, "blocker", "checks", scriptErr.Message)
+		return nil, nil, nil, diags, fmt.Errorf("%w: %v", ErrUnitPlanRejected, scriptErr)
+	}
 	if err != nil {
 		addDiag("unit_matrix_not_executable", "blocker", "checks", "计划包含当前阶段不可执行的检测项，拒绝删项冒充成功")
 		return nil, nil, nil, diags, fmt.Errorf("%w: %v", ErrUnitPlanRejected, err)
@@ -306,7 +330,11 @@ func compilePlanUnits(
 	}
 	matrixNames := make([]string, len(matrices))
 	for i, m := range matrices {
-		matrixNames[i] = string(m.Type)
+		if m.Type == miaospeed.MatrixScriptTest && m.Params != "" {
+			matrixNames[i] = string(m.Type) + ":" + m.Params
+		} else {
+			matrixNames[i] = string(m.Type)
+		}
 	}
 
 	var tplRT, ruleRT, globalRT *store.PrivateRuleRuntime
@@ -497,6 +525,8 @@ func compilePlanUnits(
 			BackendID:        sb.ID,
 			Mode:             unitMode,
 			Matrices:         append([]miaospeed.MatrixEntry(nil), matrices...),
+			Scripts:          append([]miaospeed.Script(nil), wireScripts...),
+			ScriptManifests:  append([]store.TaskScriptManifest(nil), scriptManifests...),
 			DownloadURL:      dlURL,
 			DownloadDuration: effDur,
 			DownloadThreads:  effThr,
@@ -1151,91 +1181,99 @@ func backendConfigFingerprint(spec scheduler.BackendSpec, policy AdmitPolicy) st
 	}
 
 	payload := struct {
-		ID                   string                    `json:"id"`
-		Name                 string                    `json:"name"`
-		Invoker              string                    `json:"invoker"`
-		APIVersion           int                       `json:"api_version"`
-		Modes                []string                  `json:"modes"`
-		SupportsUDP          bool                      `json:"supports_udp"`
-		EndpointURLDigest    string                    `json:"endpoint_url_digest"`
-		EndpointAddrDigest   string                    `json:"endpoint_addr_digest"`
-		EndpointPath         string                    `json:"endpoint_path"`
-		EndpointTLS          bool                      `json:"endpoint_tls"`
-		TLSServerName        string                    `json:"tls_server_name"`
-		TLSCACertPath        string                    `json:"tls_ca_cert_path"`
-		TLSClientCertPath    string                    `json:"tls_client_cert_path"`
-		TLSClientKeyPath     string                    `json:"tls_client_key_path"`
-		TLSInsecureSkip      bool                      `json:"tls_insecure_skip"`
-		HTTPProxyDigest      string                    `json:"http_proxy_digest"`
-		TokenDigest          string                    `json:"token_digest"`
-		BuildTokenDigest     string                    `json:"build_token_digest"`
-		HeadersDigest        string                    `json:"headers_digest"`
-		MarshalOpts          miaospeed.MarshalOptions  `json:"marshal_opts"`
-		Preflight            miaospeed.PreflightPolicy `json:"preflight"`
-		DialTimeoutNs        int64                     `json:"dial_timeout_ns"`
-		WriteTimeoutNs       int64                     `json:"write_timeout_ns"`
-		IdleTimeoutNs        int64                     `json:"idle_timeout_ns"`
-		TotalTimeoutNs       int64                     `json:"total_timeout_ns"`
-		PingAddress          string                    `json:"ping_address"`
-		PingAverageOver      uint16                    `json:"ping_average_over"`
-		STUNURL              string                    `json:"stun_url"`
-		DownloadURL          string                    `json:"download_url"`
-		HasFixedDownloadURL  bool                      `json:"has_fixed_download_url"`
-		DNSServers           []string                  `json:"dns_servers"`
-		HasExplicitDNS       bool                      `json:"has_explicit_dns"`
-		MaxDownloadDurationS int64                     `json:"max_download_duration_s"`
-		MaxDownloadThreads   uint                      `json:"max_download_threads"`
-		TaskRetry            uint                      `json:"task_retry"`
-		TaskTimeoutMs        uint                      `json:"task_timeout_ms"`
-		ApprovedPing         []string                  `json:"approved_ping"`
-		ApprovedSTUN         []string                  `json:"approved_stun"`
-		ApprovedDL           []string                  `json:"approved_dl"`
-		AllowDynamicAll      bool                      `json:"allow_dynamic_all"`
-		DefaultPing          string                    `json:"default_ping"`
-		DefaultDL            string                    `json:"default_dl"`
+		ID                     string                    `json:"id"`
+		Name                   string                    `json:"name"`
+		Invoker                string                    `json:"invoker"`
+		APIVersion             int                       `json:"api_version"`
+		Modes                  []string                  `json:"modes"`
+		SupportsUDP            bool                      `json:"supports_udp"`
+		EndpointURLDigest      string                    `json:"endpoint_url_digest"`
+		EndpointAddrDigest     string                    `json:"endpoint_addr_digest"`
+		EndpointPath           string                    `json:"endpoint_path"`
+		EndpointTLS            bool                      `json:"endpoint_tls"`
+		TLSServerName          string                    `json:"tls_server_name"`
+		TLSCACertPath          string                    `json:"tls_ca_cert_path"`
+		TLSClientCertPath      string                    `json:"tls_client_cert_path"`
+		TLSClientKeyPath       string                    `json:"tls_client_key_path"`
+		TLSInsecureSkip        bool                      `json:"tls_insecure_skip"`
+		HTTPProxyDigest        string                    `json:"http_proxy_digest"`
+		TokenDigest            string                    `json:"token_digest"`
+		BuildTokenDigest       string                    `json:"build_token_digest"`
+		HeadersDigest          string                    `json:"headers_digest"`
+		MarshalOpts            miaospeed.MarshalOptions  `json:"marshal_opts"`
+		Preflight              miaospeed.PreflightPolicy `json:"preflight"`
+		DialTimeoutNs          int64                     `json:"dial_timeout_ns"`
+		WriteTimeoutNs         int64                     `json:"write_timeout_ns"`
+		IdleTimeoutNs          int64                     `json:"idle_timeout_ns"`
+		TotalTimeoutNs         int64                     `json:"total_timeout_ns"`
+		PingAddress            string                    `json:"ping_address"`
+		PingAverageOver        uint16                    `json:"ping_average_over"`
+		STUNURL                string                    `json:"stun_url"`
+		DownloadURL            string                    `json:"download_url"`
+		HasFixedDownloadURL    bool                      `json:"has_fixed_download_url"`
+		DNSServers             []string                  `json:"dns_servers"`
+		HasExplicitDNS         bool                      `json:"has_explicit_dns"`
+		MaxDownloadDurationS   int64                     `json:"max_download_duration_s"`
+		MaxDownloadThreads     uint                      `json:"max_download_threads"`
+		TaskRetry              uint                      `json:"task_retry"`
+		TaskTimeoutMs          uint                      `json:"task_timeout_ms"`
+		ApprovedPing           []string                  `json:"approved_ping"`
+		ApprovedSTUN           []string                  `json:"approved_stun"`
+		ApprovedDL             []string                  `json:"approved_dl"`
+		AllowDynamicAll        bool                      `json:"allow_dynamic_all"`
+		DefaultPing            string                    `json:"default_ping"`
+		DefaultDL              string                    `json:"default_dl"`
+		ResourcesRootDigest    string                    `json:"resources_root_digest"`
+		MaxSingleScriptBytes   int64                     `json:"max_single_script_bytes"`
+		MaxTotalScriptBytes    int64                     `json:"max_total_script_bytes"`
+		DefaultScriptTimeoutMs uint64                    `json:"default_script_timeout_ms"`
 	}{
-		ID:                   spec.ID,
-		Name:                 strings.TrimSpace(spec.Name),
-		Invoker:              strings.TrimSpace(spec.Invoker),
-		APIVersion:           int(spec.APIVersion),
-		Modes:                modes,
-		SupportsUDP:          spec.SupportsUDP,
-		EndpointURLDigest:    sha256HexString(resolvedWSURL),
-		EndpointAddrDigest:   sha256HexString(strings.TrimSpace(spec.Endpoint.Address)),
-		EndpointPath:         strings.TrimSpace(spec.Endpoint.Path),
-		EndpointTLS:          spec.Endpoint.TLS,
-		TLSServerName:        strings.TrimSpace(spec.Endpoint.ServerName),
-		TLSCACertPath:        strings.TrimSpace(spec.Endpoint.CACertPath),
-		TLSClientCertPath:    strings.TrimSpace(spec.Endpoint.ClientCertPath),
-		TLSClientKeyPath:     strings.TrimSpace(spec.Endpoint.ClientKeyPath),
-		TLSInsecureSkip:      spec.Endpoint.InsecureSkipVerify,
-		HTTPProxyDigest:      sha256HexString(strings.TrimSpace(spec.Endpoint.HTTPProxy)),
-		TokenDigest:          sha256HexString(spec.Endpoint.Token),
-		BuildTokenDigest:     sha256HexString(spec.Endpoint.BuildToken),
-		HeadersDigest:        hashEndpointHeaders(spec.Endpoint.Headers),
-		MarshalOpts:          spec.Endpoint.MarshalOptions,
-		Preflight:            spec.Endpoint.Preflight,
-		DialTimeoutNs:        int64(spec.Endpoint.DialTimeout),
-		WriteTimeoutNs:       int64(spec.Endpoint.WriteTimeout),
-		IdleTimeoutNs:        int64(spec.Endpoint.IdleTimeout),
-		TotalTimeoutNs:       int64(spec.Endpoint.TotalTimeout),
-		PingAddress:          strings.TrimSpace(spec.PingAddress),
-		PingAverageOver:      spec.PingAverageOver,
-		STUNURL:              strings.TrimSpace(spec.STUNURL),
-		DownloadURL:          strings.TrimSpace(spec.DownloadURL),
-		HasFixedDownloadURL:  spec.HasFixedDownloadURL,
-		DNSServers:           cleanDNSList(spec.DNSServers),
-		HasExplicitDNS:       spec.HasExplicitDNS,
-		MaxDownloadDurationS: spec.MaxDownloadDurationS,
-		MaxDownloadThreads:   spec.MaxDownloadThreads,
-		TaskRetry:            spec.TaskRetry,
-		TaskTimeoutMs:        spec.TaskTimeoutMs,
-		ApprovedPing:         pingList,
-		ApprovedSTUN:         stunList,
-		ApprovedDL:           dlList,
-		AllowDynamicAll:      policy.AllowDynamicAll,
-		DefaultPing:          strings.TrimSpace(policy.DefaultPingURL),
-		DefaultDL:            strings.TrimSpace(policy.DefaultDownloadURL),
+		ID:                     spec.ID,
+		Name:                   strings.TrimSpace(spec.Name),
+		Invoker:                strings.TrimSpace(spec.Invoker),
+		APIVersion:             int(spec.APIVersion),
+		Modes:                  modes,
+		SupportsUDP:            spec.SupportsUDP,
+		EndpointURLDigest:      sha256HexString(resolvedWSURL),
+		EndpointAddrDigest:     sha256HexString(strings.TrimSpace(spec.Endpoint.Address)),
+		EndpointPath:           strings.TrimSpace(spec.Endpoint.Path),
+		EndpointTLS:            spec.Endpoint.TLS,
+		TLSServerName:          strings.TrimSpace(spec.Endpoint.ServerName),
+		TLSCACertPath:          strings.TrimSpace(spec.Endpoint.CACertPath),
+		TLSClientCertPath:      strings.TrimSpace(spec.Endpoint.ClientCertPath),
+		TLSClientKeyPath:       strings.TrimSpace(spec.Endpoint.ClientKeyPath),
+		TLSInsecureSkip:        spec.Endpoint.InsecureSkipVerify,
+		HTTPProxyDigest:        sha256HexString(strings.TrimSpace(spec.Endpoint.HTTPProxy)),
+		TokenDigest:            sha256HexString(spec.Endpoint.Token),
+		BuildTokenDigest:       sha256HexString(spec.Endpoint.BuildToken),
+		HeadersDigest:          hashEndpointHeaders(spec.Endpoint.Headers),
+		MarshalOpts:            spec.Endpoint.MarshalOptions,
+		Preflight:              spec.Endpoint.Preflight,
+		DialTimeoutNs:          int64(spec.Endpoint.DialTimeout),
+		WriteTimeoutNs:         int64(spec.Endpoint.WriteTimeout),
+		IdleTimeoutNs:          int64(spec.Endpoint.IdleTimeout),
+		TotalTimeoutNs:         int64(spec.Endpoint.TotalTimeout),
+		PingAddress:            strings.TrimSpace(spec.PingAddress),
+		PingAverageOver:        spec.PingAverageOver,
+		STUNURL:                strings.TrimSpace(spec.STUNURL),
+		DownloadURL:            strings.TrimSpace(spec.DownloadURL),
+		HasFixedDownloadURL:    spec.HasFixedDownloadURL,
+		DNSServers:             cleanDNSList(spec.DNSServers),
+		HasExplicitDNS:         spec.HasExplicitDNS,
+		MaxDownloadDurationS:   spec.MaxDownloadDurationS,
+		MaxDownloadThreads:     spec.MaxDownloadThreads,
+		TaskRetry:              spec.TaskRetry,
+		TaskTimeoutMs:          spec.TaskTimeoutMs,
+		ApprovedPing:           pingList,
+		ApprovedSTUN:           stunList,
+		ApprovedDL:             dlList,
+		AllowDynamicAll:        policy.AllowDynamicAll,
+		DefaultPing:            strings.TrimSpace(policy.DefaultPingURL),
+		DefaultDL:              strings.TrimSpace(policy.DefaultDownloadURL),
+		ResourcesRootDigest:    sha256HexString(strings.TrimSpace(policy.ResourcesRoot)),
+		MaxSingleScriptBytes:   policy.MaxSingleScriptBytes,
+		MaxTotalScriptBytes:    policy.MaxTotalScriptBytes,
+		DefaultScriptTimeoutMs: policy.DefaultScriptTimeoutMs,
 	}
 	b, _ := json.Marshal(payload)
 	sum := sha256.Sum256(b)
@@ -1261,6 +1299,12 @@ func cloneUnitExecSpecs(in []scheduler.UnitExecutionSpec) []scheduler.UnitExecut
 		if s.Matrices != nil {
 			cp.Matrices = append([]miaospeed.MatrixEntry(nil), s.Matrices...)
 		}
+		if s.Scripts != nil {
+			cp.Scripts = append([]miaospeed.Script(nil), s.Scripts...)
+		}
+		if s.ScriptManifests != nil {
+			cp.ScriptManifests = append([]store.TaskScriptManifest(nil), s.ScriptManifests...)
+		}
 		if s.DNSServers != nil {
 			cp.DNSServers = append([]string(nil), s.DNSServers...)
 		}
@@ -1269,16 +1313,61 @@ func cloneUnitExecSpecs(in []scheduler.UnitExecutionSpec) []scheduler.UnitExecut
 	return out
 }
 
-func compileExecutableMatrices(items []migrate.ResolvedCheckItem) ([]miaospeed.MatrixEntry, bool, bool, error) {
+func compileExecutableMatrices(
+	catalog *migrate.StaticCatalog,
+	items []migrate.ResolvedCheckItem,
+	preloaded []migrate.LoadedScript,
+	policy AdmitPolicy,
+) ([]miaospeed.MatrixEntry, []miaospeed.Script, []store.TaskScriptManifest, bool, bool, *migrate.ScriptLoadError, error) {
 	if len(items) == 0 {
-		return nil, false, false, errors.New("empty check list")
+		return nil, nil, nil, false, false, nil, errors.New("empty check list")
 	}
+
+	loaded := preloaded
+	needsGoja := false
+	for _, it := range items {
+		if it.Engine == "gojajs" {
+			needsGoja = true
+			break
+		}
+	}
+	if needsGoja && len(loaded) == 0 {
+		var sErr *migrate.ScriptLoadError
+		loaded, sErr = migrate.LoadTaskScripts(catalog, items, scriptLoadPolicyFromAdmit(catalog, policy))
+		if sErr != nil {
+			return nil, nil, nil, false, false, sErr, nil
+		}
+	}
+
+	loadedByID := make(map[string]migrate.LoadedScript, len(loaded))
+	for _, ls := range loaded {
+		loadedByID[ls.ScriptID] = ls
+	}
+
 	out := make([]miaospeed.MatrixEntry, 0, len(items))
 	hasDownload := false
 	hasUDP := false
 	for _, it := range items {
-		if it.Blocked || it.ExecutionStatus != "supported" || it.CanonicalName == "" {
-			return nil, false, false, fmt.Errorf("check %s is not executable (%s)", it.Identifier, it.ExecutionStatus)
+		if it.Blocked || it.ExecutionStatus != "supported" {
+			return nil, nil, nil, false, false, nil, fmt.Errorf("check %s is not executable (%s)", it.Identifier, it.ExecutionStatus)
+		}
+		if it.Category == "script" && it.Engine == "gojajs" {
+			ls, ok := loadedByID[it.Identifier]
+			if !ok || ls.ScriptType != string(miaospeed.ScriptTypeMedia) {
+				return nil, nil, nil, false, false, &migrate.ScriptLoadError{
+					Code:      "script_not_loaded",
+					Message:   "所选 gojajs 脚本未能完成受控装载，已阻断",
+					ScriptRef: it.Identifier,
+				}, nil
+			}
+			out = append(out, miaospeed.MatrixEntry{
+				Type:   miaospeed.MatrixScriptTest,
+				Params: ls.ScriptID,
+			})
+			continue
+		}
+		if it.CanonicalName == "" {
+			return nil, nil, nil, false, false, nil, fmt.Errorf("check %s is not executable (%s)", it.Identifier, it.ExecutionStatus)
 		}
 		mt := miaospeed.MatrixType(it.CanonicalName)
 		switch mt {
@@ -1292,11 +1381,45 @@ func compileExecutableMatrices(items []migrate.ResolvedCheckItem) ([]miaospeed.M
 		case miaospeed.MatrixUDPType:
 			hasUDP = true
 			out = append(out, miaospeed.MatrixEntry{Type: mt})
+		case miaospeed.MatrixInboundGeoIP, miaospeed.MatrixOutboundGeoIP:
+			if it.Engine == "gojajs" {
+				ls, ok := loadedByID[it.CanonicalName]
+				if !ok || ls.ScriptType != string(miaospeed.ScriptTypeIP) {
+					return nil, nil, nil, false, false, &migrate.ScriptLoadError{
+						Code:      "script_geo_direction_mismatch",
+						Message:   "所选 GEO 覆写脚本未能按方向受控装载，已阻断",
+						ScriptRef: it.Identifier,
+					}, nil
+				}
+			}
+			out = append(out, miaospeed.MatrixEntry{Type: mt})
 		default:
-			return nil, false, false, fmt.Errorf("matrix %s is preview-only in M11", it.Identifier)
+			return nil, nil, nil, false, false, nil, fmt.Errorf("matrix %s is preview-only", it.Identifier)
 		}
 	}
-	return out, hasDownload, hasUDP, nil
+
+	wireScripts := make([]miaospeed.Script, 0, len(loaded))
+	manifests := make([]store.TaskScriptManifest, 0, len(loaded))
+	for ord, ls := range loaded {
+		wireScripts = append(wireScripts, miaospeed.Script{
+			ID:            ls.ScriptID,
+			Type:          miaospeed.ScriptType(ls.ScriptType),
+			Content:       ls.Content,
+			TimeoutMillis: ls.TimeoutMillis,
+		})
+		manifests = append(manifests, store.TaskScriptManifest{
+			ScriptID:      ls.ScriptID,
+			ScriptType:    ls.ScriptType,
+			DisplayName:   ls.DisplayName,
+			SourceKind:    ls.SourceKind,
+			ContentSHA256: ls.ContentSHA256,
+			ContentBytes:  ls.ContentBytes,
+			TimeoutMs:     ls.TimeoutMillis,
+			Rank:          ls.Rank,
+			Ordinal:       ord,
+		})
+	}
+	return out, wireScripts, manifests, hasDownload, hasUDP, nil, nil
 }
 
 func resolveApprovedURLWithPolicy(

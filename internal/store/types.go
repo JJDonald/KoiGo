@@ -159,21 +159,36 @@ type SlotSnapshot struct {
 	Metrics    []PublicMetric `json:"metrics"`
 }
 
+// TaskScriptManifest stores one deduplicated, sanitized script manifest entry persisted per task/unit (schema v9).
+// It NEVER stores raw JavaScript source code, host filesystem paths, URLs, or credentials.
+type TaskScriptManifest struct {
+	ScriptID      string `json:"script_id"`
+	ScriptType    string `json:"script_type"` // "media" | "ip"
+	DisplayName   string `json:"display_name"`
+	SourceKind    string `json:"source_kind"` // "inline" | "file"
+	ContentSHA256 string `json:"content_sha256"`
+	ContentBytes  int    `json:"content_bytes"`
+	TimeoutMs     uint64 `json:"timeout_ms"`
+	Rank          int64  `json:"rank"`
+	Ordinal       int    `json:"ordinal"`
+}
+
 // UnitSnapshot is the public whitelisted view of one backend execution unit.
 type UnitSnapshot struct {
-	ID                    string          `json:"id"`
-	BackendID             string          `json:"backend_id"`
-	Ordinal               int             `json:"ordinal,omitempty"`
-	Status                TaskStatus      `json:"status"`
-	ProtocolStatus        *string         `json:"protocol_status"`
-	FinalFrameReceived    bool            `json:"final_frame_received"`
-	FinalFrameIncomplete  bool            `json:"final_frame_incomplete"`
-	RemoteCancelConfirmed bool            `json:"remote_cancel_confirmed"`
-	ReasonCode            string          `json:"reason_code,omitempty"`
-	StartedAt             *time.Time      `json:"started_at,omitempty"`
-	FinishedAt            *time.Time      `json:"finished_at,omitempty"`
-	Stats                 UnitPublicStats `json:"stats,omitempty"`
-	Slots                 []SlotSnapshot  `json:"slots"`
+	ID                    string               `json:"id"`
+	BackendID             string               `json:"backend_id"`
+	Ordinal               int                  `json:"ordinal,omitempty"`
+	Status                TaskStatus           `json:"status"`
+	ProtocolStatus        *string              `json:"protocol_status"`
+	FinalFrameReceived    bool                 `json:"final_frame_received"`
+	FinalFrameIncomplete  bool                 `json:"final_frame_incomplete"`
+	RemoteCancelConfirmed bool                 `json:"remote_cancel_confirmed"`
+	ReasonCode            string               `json:"reason_code,omitempty"`
+	StartedAt             *time.Time           `json:"started_at,omitempty"`
+	FinishedAt            *time.Time           `json:"finished_at,omitempty"`
+	Stats                 UnitPublicStats      `json:"stats,omitempty"`
+	Scripts               []TaskScriptManifest `json:"scripts,omitempty"`
+	Slots                 []SlotSnapshot       `json:"slots"`
 }
 
 // TaskSnapshot is the consistent single-read-transaction detail view returned by GET /v1/tasks/{id}.
@@ -350,6 +365,7 @@ type AdmitUnitSpec struct {
 	WorkCost         int
 	DownloadDuration int64
 	DownloadThreads  uint
+	Scripts          []TaskScriptManifest // optional M15 deduplicated unit script manifests (zero raw JS source)
 }
 
 // AdmitInput carries all validated parameters for atomic task admission.
@@ -645,12 +661,25 @@ func SanitizeSlotMetrics(slot task.SlotResult) []PublicMetric {
 				}
 			case miaospeed.MatrixScriptTest:
 				if m.Script != nil {
-					pm.Value = map[string]any{
+					val := map[string]any{
 						"key":          m.Script.Key,
 						"text":         m.Script.Text,
 						"time_elapsed": m.Script.TimeElapsed,
 					}
+					if m.Script.Color != "" {
+						val["color"] = m.Script.Color
+					}
+					if m.Script.Background != "" {
+						val["background"] = m.Script.Background
+					}
+					pm.Value = val
 				}
+			}
+		} else if m.Type == miaospeed.MatrixScriptTest && m.Script != nil && m.Script.Key != "" {
+			// Preserve requested script key on missing/decode-error script entries so views align columns accurately.
+			pm.Value = map[string]any{
+				"key":  m.Script.Key,
+				"text": "",
 			}
 		}
 		out = append(out, pm)

@@ -89,11 +89,13 @@ type Resolver struct {
 	catalog *migrate.StaticCatalog
 	tgAuth  *access.TelegramAuthorizer
 
-	rtMu        sync.RWMutex
-	backends    BackendRegistry
-	admitPolicy *AdmitPolicy
-	replayStore *store.Store
-	idemSecret  []byte
+	rtMu         sync.RWMutex
+	backends     BackendRegistry
+	admitPolicy  *AdmitPolicy
+	replayStore  *store.Store
+	idemSecret   []byte
+	gojaEnabled  bool
+	scriptPolicy migrate.ScriptLoadPolicy
 }
 
 // NewResolver constructs an M09 Resolver backed by a static Koipy catalog and M07 live TelegramAuthorizer.
@@ -111,8 +113,9 @@ func NewResolver(catalog *migrate.StaticCatalog, tgAuth *access.TelegramAuthoriz
 }
 
 // BindExecutionRuntime attaches the live read-only BackendRegistry, SQLite Store, HMAC idempotency
-// secret, and server AdmitPolicy so Prepare compiles exact final UnitPlans before StatusReady (R02)
-// and detects already-committed idempotent replays before external fetching (R03).
+// secret, and server AdmitPolicy so Prepare compiles exact final UnitPlans before StatusReady (R02),
+// detects already-committed idempotent replays before external fetching (R03), and enables controlled
+// M15 gojajs script validation/execution.
 func (r *Resolver) BindExecutionRuntime(backends BackendRegistry, st *store.Store, idemSecret []byte, policy AdmitPolicy) {
 	if r == nil {
 		return
@@ -122,12 +125,54 @@ func (r *Resolver) BindExecutionRuntime(backends BackendRegistry, st *store.Stor
 	if len(idemSecret) > 0 {
 		secCopy = append([]byte(nil), idemSecret...)
 	}
+	sp := scriptLoadPolicyFromAdmit(r.catalog, pCopy)
 	r.rtMu.Lock()
 	r.backends = backends
 	r.replayStore = st
 	r.idemSecret = secCopy
 	r.admitPolicy = &pCopy
+	r.gojaEnabled = true
+	r.scriptPolicy = sp
 	r.rtMu.Unlock()
+}
+
+// EnableGojaScripts explicitly enables controlled M15 gojajs script loading/execution on this Resolver
+// with the given ScriptLoadPolicy (for callers that do not bind a full scheduler runtime).
+func (r *Resolver) EnableGojaScripts(policy migrate.ScriptLoadPolicy) {
+	if r == nil {
+		return
+	}
+	if strings.TrimSpace(policy.ResourcesRoot) == "" && r.catalog != nil {
+		policy.ResourcesRoot = r.catalog.ResourcesRoot
+	}
+	r.rtMu.Lock()
+	r.gojaEnabled = true
+	r.scriptPolicy = policy
+	r.rtMu.Unlock()
+}
+
+// GojaScriptsEnabled reports whether controlled M15 gojajs script execution is enabled on this Resolver.
+func (r *Resolver) GojaScriptsEnabled() bool {
+	if r == nil {
+		return false
+	}
+	r.rtMu.RLock()
+	defer r.rtMu.RUnlock()
+	return r.gojaEnabled
+}
+
+// ScriptLoadPolicy returns the effective controlled script load policy bound to this Resolver.
+func (r *Resolver) ScriptLoadPolicy() migrate.ScriptLoadPolicy {
+	if r == nil {
+		return migrate.ScriptLoadPolicy{}
+	}
+	r.rtMu.RLock()
+	sp := r.scriptPolicy
+	r.rtMu.RUnlock()
+	if strings.TrimSpace(sp.ResourcesRoot) == "" && r.catalog != nil {
+		sp.ResourcesRoot = r.catalog.ResourcesRoot
+	}
+	return sp
 }
 
 func (r *Resolver) runtimeBindings() (BackendRegistry, *store.Store, []byte, *AdmitPolicy) {
@@ -851,7 +896,8 @@ func (r *Resolver) Resolve(ctx context.Context, in ResolveInput) *ResolvedPlan {
 		markMissing(MissingChecks)
 		addDiag("checks_selection_required", "info", "checks", "尚未确定检测项目，请通过指令、模板、私人规则或交互选择指定")
 	} else {
-		items, unknownChecks, checksBlocked, checksUnsupported := r.catalog.ResolveChecks(rawChecks)
+		gojaOn := r.GojaScriptsEnabled()
+		items, unknownChecks, checksBlocked, checksUnsupported := r.catalog.ResolveChecksWithOptions(rawChecks, gojaOn)
 		resolvedChecks = items
 		plan.private.resolvedChecks = items
 
@@ -866,7 +912,6 @@ func (r *Resolver) Resolve(ctx context.Context, in ResolveInput) *ResolvedPlan {
 
 		for _, it := range items {
 			execOK := !it.Blocked && it.ExecutionStatus == "supported"
-			// M11 executes latency, download, and UDP (on supported backends); GEO/topo, hijack, gojajs, upload are preview-only.
 			switch it.Category {
 			case "download":
 				hasDownload = true
@@ -877,7 +922,9 @@ func (r *Resolver) Resolve(ctx context.Context, in ResolveInput) *ResolvedPlan {
 				hasUDP = true
 			case "geo":
 				hasGeo = true
-				execOK = false
+				if !gojaOn || plan.preview.CommandKind == CommandKindTopo {
+					execOK = false
+				}
 			case "hijack":
 				hasHijack = true
 				execOK = false
@@ -885,7 +932,9 @@ func (r *Resolver) Resolve(ctx context.Context, in ResolveInput) *ResolvedPlan {
 				hasLatency = true
 			case "script":
 				hasGoja = true
-				execOK = false
+				if !gojaOn {
+					execOK = false
+				}
 			}
 			previewItems = append(previewItems, PreviewCheck{
 				Identifier:      it.Identifier,
@@ -913,6 +962,36 @@ func (r *Resolver) Resolve(ctx context.Context, in ResolveInput) *ResolvedPlan {
 			plan.preview.Checks.Status = "blocked"
 			addReason(&plan.preview.Capabilities.ExecuteReasons, "check_blocked")
 			addDiag("check_blocked", "blocker", "checks", "所选检测项包含被禁用、重名或被阻断的脚本")
+			// Also surface specific sanitized script blocker codes (e.g. cpython, path escape, symlink escape, missing file).
+			for _, it := range items {
+				if !it.Blocked || it.ConfigIndex < 0 || it.ConfigIndex >= len(r.catalog.Scripts) {
+					continue
+				}
+				sc := r.catalog.Scripts[it.ConfigIndex]
+				switch {
+				case sc.Engine == "cpython":
+					addReason(&plan.preview.Capabilities.ExecuteReasons, "script_cpython_unsupported")
+					addDiag("script_cpython_unsupported", "blocker", "checks", "所选脚本为不支持的 cpython 类型，已阻断")
+				case sc.Engine == "gofunc" && sc.ReservedName == "":
+					addReason(&plan.preview.Capabilities.ExecuteReasons, "script_gofunc_unknown_name")
+					addDiag("script_gofunc_unknown_name", "blocker", "checks", "所选 gofunc 名称不在官方预留项列表内，已阻断")
+				case sc.ResourceStatus == migrate.ResourcePathEscape:
+					addReason(&plan.preview.Capabilities.ExecuteReasons, "script_path_escape")
+					addDiag("script_path_escape", "blocker", "checks", "所选脚本文件路径越出 resources_root 边界，已阻断")
+				case sc.ResourceStatus == migrate.ResourceSymlinkEscape:
+					addReason(&plan.preview.Capabilities.ExecuteReasons, "script_symlink_escape")
+					addDiag("script_symlink_escape", "blocker", "checks", "所选脚本文件存在越界软链接逃逸，已阻断")
+				case sc.ResourceStatus == migrate.ResourceURLForbidden:
+					addReason(&plan.preview.Capabilities.ExecuteReasons, "script_url_forbidden")
+					addDiag("script_url_forbidden", "blocker", "checks", "所选脚本禁止使用远程 URL 或 file:// 路径，已阻断")
+				case sc.ResourceStatus == migrate.ResourceIsDirectory || sc.ResourceStatus == migrate.ResourceNonRegularFile:
+					addReason(&plan.preview.Capabilities.ExecuteReasons, "script_not_regular_file")
+					addDiag("script_not_regular_file", "blocker", "checks", "所选脚本路径指向目录或非常规文件，已阻断")
+				case sc.ResourceStatus == migrate.ResourceMissing:
+					addReason(&plan.preview.Capabilities.ExecuteReasons, "script_file_missing")
+					addDiag("script_file_missing", "blocker", "checks", "所选脚本文件在 resources_root 内缺失，已阻断")
+				}
+			}
 		}
 
 		// Determine execution mode strictly from compiled matrix (never inferred solely from command name).
@@ -929,15 +1008,15 @@ func (r *Resolver) Resolve(ctx context.Context, in ResolveInput) *ResolvedPlan {
 			plan.preview.Checks.Status = "unsupported"
 			addReason(&plan.preview.Capabilities.ExecuteReasons, "upload_api_v3_unsupported")
 			addDiag("upload_api_v3_unsupported", "unsupported", "checks", "包含上行测速预留项（USPEED_*），需 API v3 且当前不支持执行")
-		case checksUnsupported || hasGoja || hasGeo || hasHijack:
+		case checksUnsupported || hasHijack || (!gojaOn && (hasGoja || hasGeo)):
 			inferredMode = "preview_only"
 			unsupportedExec = true
 			plan.preview.Checks.Status = "unsupported"
-			if hasGoja {
+			if !gojaOn && hasGoja {
 				addReason(&plan.preview.Capabilities.ExecuteReasons, "gojajs_execution_deferred")
 				addDiag("gojajs_execution_deferred", "unsupported", "checks", "包含 gojajs 脚本项，本阶段仅支持解析与 rank 排序预览，不执行 JS 下发")
 			}
-			if hasGeo {
+			if !gojaOn && hasGeo {
 				addReason(&plan.preview.Capabilities.ExecuteReasons, "geo_execution_deferred_m17")
 				addDiag("geo_execution_deferred_m17", "unsupported", "checks", "包含 GEOIP_INBOUND/GEOIP_OUTBOUND 项，完整拓扑执行列入后续阶段（普通命令不会由此获得完整 IP 权限）")
 			}
@@ -945,18 +1024,28 @@ func (r *Resolver) Resolve(ctx context.Context, in ResolveInput) *ResolvedPlan {
 				addReason(&plan.preview.Capabilities.ExecuteReasons, "hijack_execution_deferred")
 				addDiag("hijack_execution_deferred", "unsupported", "checks", "TEST_HIJACK_DETECTION 劫持检测仅支持解析与预览，执行属后续阶段")
 			}
-			if checksUnsupported && !hasGoja && !hasGeo && !hasHijack {
+			if checksUnsupported && (gojaOn || (!hasGoja && !hasGeo)) && !hasHijack {
 				addReason(&plan.preview.Capabilities.ExecuteReasons, "builtin_check_unsupported_execution")
 				addDiag("builtin_check_unsupported_execution", "unsupported", "checks", "包含官方预留但当前后端版本未注册或不支持执行的测试项")
 			}
 		case hasDownload:
 			inferredMode = "speed"
-		case hasLatency || hasUDP:
+		case hasLatency || hasUDP || (gojaOn && (hasGoja || hasGeo)):
 			inferredMode = "ping"
 		default:
 			inferredMode = "undetermined"
 		}
 		plan.preview.Checks.Mode = inferredMode
+
+		// Fail-Closed controlled gojajs script verification right at Resolve (zero external I/O, zero quota deduction).
+		if gojaOn && !blocked && !unsupportedExec && (hasGoja || hasGeo) {
+			if _, sErr := migrate.LoadTaskScripts(r.catalog, items, r.ScriptLoadPolicy()); sErr != nil {
+				blocked = true
+				plan.preview.Checks.Status = "blocked"
+				addReason(&plan.preview.Capabilities.ExecuteReasons, sErr.Code)
+				addDiag(sErr.Code, "blocker", "checks", sErr.Message)
+			}
+		}
 
 		if hasUDP {
 			addReason(&plan.preview.Capabilities.RenderReasons, "udp_result_display_deferred")

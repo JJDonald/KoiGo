@@ -40,6 +40,7 @@ func BuildAdmitPolicy(cfg *config.ResolvedServeConfig) command.AdmitPolicy {
 		AllowDynamicAll:      p.AllowDynamicAll,
 		DefaultPingURL:       strings.TrimSpace(p.DefaultPingURL),
 		DefaultDownloadURL:   strings.TrimSpace(p.DefaultDownloadURL),
+		ResourcesRoot:        strings.TrimSpace(cfg.Telegram.ResourcesRoot),
 	}
 }
 

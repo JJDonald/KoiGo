@@ -8,7 +8,7 @@ import (
 )
 
 // CurrentSchemaVersion is the latest SQLite schema version supported by this binary.
-const CurrentSchemaVersion = 8
+const CurrentSchemaVersion = 9
 
 type migration struct {
 	version int
@@ -310,6 +310,36 @@ var schemaMigrations = []migration{
 			);`,
 			`CREATE INDEX IF NOT EXISTS idx_telegram_result_deliveries_owner_task
 				ON telegram_result_deliveries(bot_key_hash, owner_id, task_id);`,
+		},
+	},
+	{
+		version: 9,
+		stmts: []string{
+			`CREATE TABLE task_scripts (
+				task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+				script_id TEXT NOT NULL,
+				script_type TEXT NOT NULL CHECK(script_type IN ('media','ip')),
+				display_name TEXT NOT NULL,
+				source_kind TEXT NOT NULL CHECK(source_kind IN ('inline','file')),
+				content_sha256 TEXT NOT NULL,
+				content_bytes INTEGER NOT NULL CHECK(content_bytes > 0),
+				timeout_ms INTEGER NOT NULL CHECK(timeout_ms >= 0),
+				rank INTEGER NOT NULL DEFAULT 0,
+				ordinal INTEGER NOT NULL CHECK(ordinal >= 0),
+				PRIMARY KEY(task_id, script_id)
+			);`,
+			`CREATE TABLE unit_scripts (
+				unit_id TEXT NOT NULL REFERENCES units(id) ON DELETE CASCADE,
+				task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+				script_id TEXT NOT NULL,
+				ordinal INTEGER NOT NULL CHECK(ordinal >= 0),
+				PRIMARY KEY(unit_id, script_id),
+				FOREIGN KEY(task_id, script_id) REFERENCES task_scripts(task_id, script_id) ON DELETE CASCADE
+			);`,
+			`CREATE INDEX IF NOT EXISTS idx_task_scripts_task_ordinal
+				ON task_scripts(task_id, ordinal ASC);`,
+			`CREATE INDEX IF NOT EXISTS idx_unit_scripts_unit_ordinal
+				ON unit_scripts(unit_id, ordinal ASC);`,
 		},
 	},
 }

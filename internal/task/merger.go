@@ -521,24 +521,79 @@ func (m *Merger) Finalize(finishedAt time.Time) Report {
 }
 
 func decodeSlotMatrices(raw []miaospeed.MatrixResponse, requested []miaospeed.MatrixEntry, initFailed bool) ([]miaospeed.DecodedMatrix, []string) {
-	decoded := make([]miaospeed.DecodedMatrix, 0, len(raw)+len(requested))
-	seen := make(map[miaospeed.MatrixType]struct{}, len(raw))
+	// Legacy path when no explicit RequestedMatrices were configured on MergerOptions.
+	if len(requested) == 0 {
+		decoded := make([]miaospeed.DecodedMatrix, 0, len(raw))
+		var errs []string
+		for i, mr := range raw {
+			dm := miaospeed.DecodeMatrix(mr)
+			decoded = append(decoded, dm)
+			if dm.DecodeError != "" {
+				errs = append(errs, fmt.Sprintf("matrix[%d] (%s): %s", i, dm.Type, dm.DecodeError))
+			}
+		}
+		if len(decoded) == 0 {
+			return nil, errs
+		}
+		return decoded, errs
+	}
+
+	reqScriptSet := make(map[string]struct{})
+	reqScriptOrder := make([]string, 0)
+	for _, reqMat := range requested {
+		if reqMat.Type == miaospeed.MatrixScriptTest && reqMat.Params != "" {
+			if _, dup := reqScriptSet[reqMat.Params]; !dup {
+				reqScriptSet[reqMat.Params] = struct{}{}
+				reqScriptOrder = append(reqScriptOrder, reqMat.Params)
+			}
+		}
+	}
+
+	otherDecoded := make([]miaospeed.DecodedMatrix, 0, len(raw))
+	seenOther := make(map[miaospeed.MatrixType]struct{}, len(raw))
+	decodedScripts := make(map[string]miaospeed.DecodedMatrix, len(reqScriptOrder))
 	var errs []string
+
 	for i, mr := range raw {
 		dm := miaospeed.DecodeMatrix(mr)
-		decoded = append(decoded, dm)
-		seen[dm.Type] = struct{}{}
+		if dm.Type == miaospeed.MatrixScriptTest {
+			key := ""
+			if dm.Script != nil {
+				key = dm.Script.Key
+			}
+			if _, ok := reqScriptSet[key]; !ok {
+				// Reject unrequested or unknown script keys so malicious/buggy backends cannot pollute columns.
+				errs = append(errs, fmt.Sprintf("matrix[%d] (%s): rejected unrequested or unknown script key %q", i, dm.Type, key))
+				continue
+			}
+			if _, dup := decodedScripts[key]; dup {
+				errs = append(errs, fmt.Sprintf("matrix[%d] (%s): duplicate script key %q ignored", i, dm.Type, key))
+				continue
+			}
+			decodedScripts[key] = dm
+			if dm.DecodeError != "" {
+				errs = append(errs, fmt.Sprintf("matrix[%d] (%s:%s): %s", i, dm.Type, key, dm.DecodeError))
+			}
+			continue
+		}
+
+		otherDecoded = append(otherDecoded, dm)
+		seenOther[dm.Type] = struct{}{}
 		if dm.DecodeError != "" {
 			errs = append(errs, fmt.Sprintf("matrix[%d] (%s): %s", i, dm.Type, dm.DecodeError))
 		}
 	}
-	if !initFailed && len(requested) > 0 {
+
+	decoded := make([]miaospeed.DecodedMatrix, 0, len(otherDecoded)+len(requested))
+	decoded = append(decoded, otherDecoded...)
+
+	if !initFailed {
 		addedMissing := make(map[miaospeed.MatrixType]struct{}, len(requested))
 		for _, reqMat := range requested {
-			if reqMat.Type == "" {
+			if reqMat.Type == "" || reqMat.Type == miaospeed.MatrixScriptTest {
 				continue
 			}
-			if _, ok := seen[reqMat.Type]; ok {
+			if _, ok := seenOther[reqMat.Type]; ok {
 				continue
 			}
 			if _, dup := addedMissing[reqMat.Type]; dup {
@@ -548,6 +603,16 @@ func decodeSlotMatrices(raw []miaospeed.MatrixResponse, requested []miaospeed.Ma
 			decoded = append(decoded, miaospeed.MissingMatrix(reqMat.Type))
 		}
 	}
+
+	// Emit requested TEST_SCRIPT matrices in exact requested order (strictly matched by script ID).
+	for _, scriptID := range reqScriptOrder {
+		if dm, ok := decodedScripts[scriptID]; ok {
+			decoded = append(decoded, dm)
+		} else if !initFailed {
+			decoded = append(decoded, miaospeed.MissingScriptMatrix(scriptID))
+		}
+	}
+
 	if len(decoded) == 0 {
 		return nil, errs
 	}

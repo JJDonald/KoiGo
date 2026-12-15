@@ -153,6 +153,7 @@ type StaticCatalog struct {
 	ExactScriptIndex       map[string][]int
 	OrderedSelectorScripts []int
 	OrderedGeoScripts      []int
+	ResourcesRoot          string `json:"-"`
 
 	Findings []Finding
 }
@@ -205,6 +206,7 @@ func buildStaticCatalogFromRoot(root *yaml.Node, resourcesRoot string, col *Coll
 		Scripts:                append([]AnalyzedScript(nil), m04.Scripts...),
 		OrderedSelectorScripts: append([]int(nil), m04.OrderedSelectorScripts...),
 		OrderedGeoScripts:      append([]int(nil), m04.OrderedGeoScripts...),
+		ResourcesRoot:          strings.TrimSpace(resourcesRoot),
 		GlobalRuntime:          extractPrivateRuleRuntime(doc.Runtime),
 		GlobalSpeedFileCount:   m03.GlobalSpeedFileCnt,
 		GlobalUsesDynamicAll:   m03.GlobalUsesDynAll,
@@ -435,7 +437,15 @@ func buildStaticCatalogFromRoot(root *yaml.Node, resourcesRoot string, col *Coll
 // ResolveChecks resolves a list of check/script names using the shared M04 registry (exact scriptConfig
 // registration + 20 official reserved names & unambiguous aliases) and sorts them stably by unified
 // rank ascending, preserving first-appearance order on ties.
+// In legacy M09 offline mode (ResolveChecks), gojajs scripts report deferred_gojajs; runtime callers
+// use ResolveChecksWithOptions(rawNames, true) to enable controlled M15 gojajs execution.
 func (c *StaticCatalog) ResolveChecks(rawNames []string) (items []ResolvedCheckItem, unknown []string, blockedAny bool, unsupportedAny bool) {
+	return c.ResolveChecksWithOptions(rawNames, false)
+}
+
+// ResolveChecksWithOptions resolves a list of check/script names using the shared M04 registry and
+// optionally marks verified non-blocked gojajs scripts as executable ("supported") for M15 runtime compilation.
+func (c *StaticCatalog) ResolveChecksWithOptions(rawNames []string, allowGoja bool) (items []ResolvedCheckItem, unknown []string, blockedAny bool, unsupportedAny bool) {
 	seenID := make(map[string]bool, len(rawNames))
 
 	for _, raw := range rawNames {
@@ -475,9 +485,13 @@ func (c *StaticCatalog) ResolveChecks(rawNames []string) (items []ResolvedCheckI
 						note = "脚本存在重名冲突，已阻断"
 					}
 				case sc.Engine == "gojajs":
-					execStatus = "deferred_gojajs"
-					unsupportedAny = true
-					note = "gojajs 脚本在当前阶段仅支持解析与预览，不执行 JS 下发"
+					if allowGoja {
+						execStatus = "supported"
+					} else {
+						execStatus = "deferred_gojajs"
+						unsupportedAny = true
+						note = "gojajs 脚本在当前阶段仅支持解析与预览，不执行 JS 下发"
+					}
 				case execStatus != "" && execStatus != "supported":
 					unsupportedAny = true
 				default:

@@ -255,19 +255,20 @@ type ScriptConfigDoc struct {
 
 // ScriptEntry holds one script entry under `scriptConfig`.
 type ScriptEntry struct {
-	Index       int
-	Path        string
-	Pos         Pos
-	Name        StringField
-	Engine      StringField
-	FilePath    StringField // explicit `path`/`file`
-	Content     StringField // Koipy native `content` (can hold either file path or inline JS)
-	Rank        Int64Field
-	Enable      BoolField
-	GeoFlag     BoolField
-	Category    StringField
-	FromGeoList bool
-	MapKeyed    bool
+	Index         int
+	Path          string
+	Pos           Pos
+	Name          StringField
+	Engine        StringField
+	FilePath      StringField // explicit `path`/`file`
+	Content       StringField // Koipy native `content` (can hold either file path or inline JS)
+	Rank          Int64Field
+	TimeoutMillis Int64Field
+	Enable        BoolField
+	GeoFlag       BoolField
+	Category      StringField
+	FromGeoList   bool
+	MapKeyed      bool
 }
 
 // WatermarkConfig holds `image.watermark`.
@@ -1768,6 +1769,7 @@ func parseScriptConfigSection(n *yaml.Node, col *Collector, unknowns *[]UnknownE
 			"path": true, "file": true, "scriptPath": true, "script_path": true,
 			"content": true, "code": true, "inline": true, "script": true,
 			"rank": true, "order": true,
+			"timeout": true, "timeoutMs": true, "timeoutMillis": true, "timeout_ms": true,
 			"enable": true, "enabled": true,
 			"geo": true, "isGeo": true, "is_geo": true, "category": true,
 		}
@@ -1785,6 +1787,9 @@ func parseScriptConfigSection(n *yaml.Node, col *Collector, unknowns *[]UnknownE
 		}
 		if r := LookupAliased(m, sPath, "script", "rank", []string{"order"}, false, col); r.Found {
 			se.Rank = ReadInt64Field(r.ValNode, "script", sPath+".rank", col)
+		}
+		if r := LookupAliased(m, sPath, "script", "timeout", []string{"timeoutMs", "timeoutMillis", "timeout_ms"}, false, col); r.Found {
+			se.TimeoutMillis = ReadInt64Field(r.ValNode, "script", sPath+".timeout", col)
 		}
 		if r := LookupAliased(m, sPath, "script", "enable", []string{"enabled"}, false, col); r.Found {
 			se.Enable = ReadBoolField(r.ValNode, "script", sPath+".enable", false, col)

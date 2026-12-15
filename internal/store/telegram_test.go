@@ -295,6 +295,8 @@ func assertSchemaV7ObjectsExist(t *testing.T, ctx context.Context, st *Store) {
 		"telegram_origin_receipts",
 		"telegram_send_backoffs",
 		"telegram_result_deliveries",
+		"task_scripts",
+		"unit_scripts",
 	}
 	for _, tbl := range wantTables {
 		var cnt int
@@ -314,6 +316,8 @@ func assertSchemaV7ObjectsExist(t *testing.T, ctx context.Context, st *Store) {
 		"idx_telegram_send_backoffs_bot_until",
 		"idx_telegram_session_receipts_task",
 		"idx_telegram_result_deliveries_owner_task",
+		"idx_task_scripts_task_ordinal",
+		"idx_unit_scripts_unit_ordinal",
 	}
 	for _, idx := range wantIndexes {
 		var cnt int
@@ -394,22 +398,22 @@ func assertSchemaV7ObjectsExist(t *testing.T, ctx context.Context, st *Store) {
 		}
 		versions = append(versions, v)
 	}
-	if len(versions) != 8 || versions[0] != 1 || versions[1] != 2 || versions[2] != 3 || versions[3] != 4 || versions[4] != 5 || versions[5] != 6 || versions[6] != 7 || versions[7] != 8 {
-		t.Fatalf("schema_migrations versions = %v, want [1 2 3 4 5 6 7 8]", versions)
+	if len(versions) != 9 || versions[0] != 1 || versions[1] != 2 || versions[2] != 3 || versions[3] != 4 || versions[4] != 5 || versions[5] != 6 || versions[6] != 7 || versions[7] != 8 || versions[8] != 9 {
+		t.Fatalf("schema_migrations versions = %v, want [1 2 3 4 5 6 7 8 9]", versions)
 	}
 }
 
-func TestSchemaV1ToV7UpgradeToV8PreservesAllDataAndPrecheck(t *testing.T) {
+func TestSchemaV1ToV8UpgradeToV9PreservesAllDataAndPrecheck(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 12, 12, 14, 0, 0, 0, time.UTC)
 
-	if CurrentSchemaVersion != 8 {
-		t.Fatalf("CurrentSchemaVersion = %d, want 8", CurrentSchemaVersion)
+	if CurrentSchemaVersion != 9 {
+		t.Fatalf("CurrentSchemaVersion = %d, want 9", CurrentSchemaVersion)
 	}
 
-	for _, startVer := range []int{1, 2, 3, 4, 5, 6, 7} {
+	for _, startVer := range []int{1, 2, 3, 4, 5, 6, 7, 8} {
 		startVer := startVer
-		t.Run("upgrade_v"+strconv.Itoa(startVer)+"_to_v8", func(t *testing.T) {
+		t.Run("upgrade_v"+strconv.Itoa(startVer)+"_to_v9", func(t *testing.T) {
 			privDir := filepath.Join(t.TempDir(), "upgrade_v"+strconv.Itoa(startVer))
 			if err := os.Mkdir(privDir, 0o700); err != nil {
 				t.Fatal(err)
@@ -520,16 +524,16 @@ func TestSchemaV1ToV7UpgradeToV8PreservesAllDataAndPrecheck(t *testing.T) {
 				}
 			}
 
-			// Now Open upgrades atomically to v8.
+			// Now Open upgrades atomically to v9.
 			st, err := Open(ctx, dbPath)
 			if err != nil {
-				t.Fatalf("Open upgrading v%d -> v8 failed: %v", startVer, err)
+				t.Fatalf("Open upgrading v%d -> v9 failed: %v", startVer, err)
 			}
 			defer st.Close()
 
 			ver, err := st.SchemaVersion(ctx)
-			if err != nil || ver != 8 {
-				t.Fatalf("SchemaVersion = %d (err=%v), want 8", ver, err)
+			if err != nil || ver != 9 {
+				t.Fatalf("SchemaVersion = %d (err=%v), want 9", ver, err)
 			}
 			assertSchemaV7ObjectsExist(t, ctx, st)
 

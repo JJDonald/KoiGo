@@ -4,7 +4,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/netip"
+	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // MatrixDecodeStatus distinguishes valid results, unsupported/invalid entries, and parse errors.
@@ -44,11 +47,35 @@ const (
 	ReasonEmptyPayload      = "empty_payload"
 	ReasonDecodeError       = "decode_error"
 	ReasonScriptMissing     = "script_missing"
+	ReasonScriptTimeout     = "script_timeout"
+	ReasonScriptError       = "script_error"
 	ReasonMissingMatrix     = "missing_matrix"
 	ReasonBackendInitFailed = "backend_init_failed"
 	ReasonConflict          = "conflict"
 	ReasonMissing           = "missing"
 )
+
+// Display text safety bounds for untrusted backend matrix payloads (M15).
+const (
+	MaxScriptKeyRunes   = 64
+	MaxScriptTextRunes  = 128
+	MaxScriptColorRunes = 32
+	MaxGeoTextRunes     = 64
+)
+
+// MissingScriptMatrix builds an explicit missing-quality DecodedMatrix for a requested TEST_SCRIPT
+// entry omitted by the backend, preserving its requested script ID for strict column alignment.
+func MissingScriptMatrix(scriptID string) DecodedMatrix {
+	return DecodedMatrix{
+		Type:          MatrixScriptTest,
+		Status:        MatrixStatusMissing,
+		Quality:       MatrixQualityMissing,
+		QualityReason: ReasonMissingMatrix,
+		Script: &ScriptResult{
+			Key: SanitizeMatrixText(scriptID, MaxScriptKeyRunes),
+		},
+	}
+}
 
 // MissingMatrix builds an explicit missing-quality DecodedMatrix for a requested matrix that
 // the backend omitted from its slot response (R09). Values remain nil (serialized as JSON null).
@@ -441,6 +468,7 @@ func DecodeMatrix(raw MatrixResponse) DecodedMatrix {
 		if err := json.Unmarshal([]byte(payload), &ds); err != nil {
 			return decodeErr(out, err)
 		}
+		sanitizeMultiStacks(&ds)
 		out.GeoIP = &ds
 		out.Status = MatrixStatusOK
 		if ds.MainStack == nil && len(ds.IPv4Stack) == 0 && len(ds.IPv6Stack) == 0 {
@@ -467,11 +495,27 @@ func DecodeMatrix(raw MatrixResponse) DecodedMatrix {
 		return out
 
 	case MatrixScriptTest:
-		var ds ScriptResult
-		if err := json.Unmarshal([]byte(payload), &ds); err != nil {
+		var rawDS struct {
+			Key         string `json:"Key"`
+			Text        string `json:"Text"`
+			Color       string `json:"Color,omitempty"`
+			Background  string `json:"Background,omitempty"`
+			TimeElapsed int64  `json:"TimeElapsed"`
+			Error       string `json:"Error,omitempty"`
+			Timeout     bool   `json:"Timeout,omitempty"`
+		}
+		if err := json.Unmarshal([]byte(payload), &rawDS); err != nil {
 			return decodeErr(out, err)
 		}
-		if ds.Key == "" && ds.Text == "" && ds.TimeElapsed == 0 {
+		ds := ScriptResult{
+			Key:         SanitizeMatrixText(rawDS.Key, MaxScriptKeyRunes),
+			Text:        SanitizeMatrixText(rawDS.Text, MaxScriptTextRunes),
+			Color:       SanitizeMatrixText(rawDS.Color, MaxScriptColorRunes),
+			Background:  SanitizeMatrixText(rawDS.Background, MaxScriptColorRunes),
+			TimeElapsed: rawDS.TimeElapsed,
+		}
+		errMsg := SanitizeMatrixText(rawDS.Error, MaxScriptTextRunes)
+		if ds.Key == "" && ds.Text == "" && ds.TimeElapsed == 0 && !rawDS.Timeout && errMsg == "" {
 			out.Status = MatrixStatusDecodeError
 			out.Quality = MatrixQualityDecodeError
 			out.QualityReason = ReasonScriptMissing
@@ -481,8 +525,21 @@ func DecodeMatrix(raw MatrixResponse) DecodedMatrix {
 		}
 		out.Script = &ds
 		out.Status = MatrixStatusOK
-		// Non-empty script outcomes (including "不解锁") are valid measurements.
-		out.Quality = MatrixQualityValid
+		switch {
+		case rawDS.Timeout || isExplicitScriptTimeoutText(ds.Text):
+			out.Quality = MatrixQualityFailed
+			out.QualityReason = ReasonScriptTimeout
+		case errMsg != "" || isExplicitScriptErrorText(ds.Text):
+			out.Quality = MatrixQualityFailed
+			out.QualityReason = ReasonScriptError
+		case ds.Text == "":
+			out.Quality = MatrixQualityNoData
+			out.QualityReason = ReasonEmptyResult
+		default:
+			// Explicit detection conclusions (including "解锁(US)", "不解锁", "失败", "失败地区",
+			// "自制(JP)", "原生", "非原生", region codes, etc.) are valid measurements (usable=true).
+			out.Quality = MatrixQualityValid
+		}
 		return out
 
 	case MatrixSleep:
@@ -527,11 +584,140 @@ func rejectScalarValueMismatch(raw []byte) error {
 	return nil
 }
 
+// SanitizeMatrixText strips ASCII/C1 control characters, newlines, and Unicode BiDi override /
+// zero-width spoofing runes from untrusted backend matrix text and bounds its rune length.
+func SanitizeMatrixText(raw string, maxRunes int) string {
+	if raw == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(raw))
+	lastSpace := false
+	for len(raw) > 0 {
+		r, sz := utf8.DecodeRuneInString(raw)
+		raw = raw[sz:]
+		if r == utf8.RuneError && sz == 1 {
+			continue
+		}
+		if r == '\t' || r == '\n' || r == '\r' {
+			if !lastSpace && b.Len() > 0 {
+				b.WriteByte(' ')
+				lastSpace = true
+			}
+			continue
+		}
+		if isUnsafeMatrixRune(r) {
+			continue
+		}
+		b.WriteRune(r)
+		lastSpace = (r == ' ')
+	}
+	cleaned := strings.TrimSpace(b.String())
+	if maxRunes > 0 && utf8.RuneCountInString(cleaned) > maxRunes {
+		rs := []rune(cleaned)
+		if maxRunes <= 1 {
+			return string(rs[:maxRunes])
+		}
+		return string(rs[:maxRunes-1]) + "…"
+	}
+	return cleaned
+}
+
+func isUnsafeMatrixRune(r rune) bool {
+	if r < 0x20 || (r >= 0x7f && r <= 0x9f) {
+		return true
+	}
+	switch {
+	case r >= 0x200b && r <= 0x200f:
+		return true
+	case r >= 0x202a && r <= 0x202e:
+		return true
+	case r >= 0x2066 && r <= 0x2069:
+		return true
+	case r == 0xfeff:
+		return true
+	}
+	return unicode.Is(unicode.Cc, r) || unicode.Is(unicode.Cf, r)
+}
+
+func sanitizeGeoInfo(g *GeoInfo) {
+	if g == nil {
+		return
+	}
+	g.Org = SanitizeMatrixText(g.Org, MaxGeoTextRunes)
+	g.TimeZone = SanitizeMatrixText(g.TimeZone, MaxGeoTextRunes)
+	g.ISP = SanitizeMatrixText(g.ISP, MaxGeoTextRunes)
+	g.ASNOrg = SanitizeMatrixText(g.ASNOrg, MaxGeoTextRunes)
+	g.Country = SanitizeMatrixText(g.Country, MaxGeoTextRunes)
+	g.IP = SanitizeMatrixText(g.IP, MaxGeoTextRunes)
+	g.ContinentCode = SanitizeMatrixText(g.ContinentCode, 16)
+	g.CountryCode = SanitizeMatrixText(g.CountryCode, 16)
+	g.StackType = SanitizeMatrixText(g.StackType, 16)
+}
+
+func sanitizeMultiStacks(ms *MultiStacks) {
+	if ms == nil {
+		return
+	}
+	ms.Domain = SanitizeMatrixText(ms.Domain, MaxGeoTextRunes)
+	sanitizeGeoInfo(ms.MainStack)
+	for _, g := range ms.IPv4Stack {
+		sanitizeGeoInfo(g)
+	}
+	for _, g := range ms.IPv6Stack {
+		sanitizeGeoInfo(g)
+	}
+}
+
+func isExplicitScriptTimeoutText(sanitized string) bool {
+	low := strings.ToLower(strings.TrimSpace(sanitized))
+	if low == "" {
+		return false
+	}
+	switch low {
+	case "timeout", "timed out", "script timeout", "execution timeout", "context deadline exceeded",
+		"超时", "脚本超时", "执行超时":
+		return true
+	}
+	for _, prefix := range []string{"timeout:", "timeout(", "script timeout:", "超时:", "超时(", "脚本超时:"} {
+		if strings.HasPrefix(low, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func isExplicitScriptErrorText(sanitized string) bool {
+	low := strings.ToLower(strings.TrimSpace(sanitized))
+	if low == "" {
+		return false
+	}
+	switch low {
+	case "脚本出错", "脚本异常", "脚本错误", "引擎错误", "引擎异常",
+		"script error", "engine error", "goja error", "js error", "runtime error":
+		return true
+	}
+	for _, prefix := range []string{
+		"script error:", "engine error:", "goja error:", "js error:", "runtime error:",
+		"syntaxerror:", "typeerror:", "referenceerror:", "rangeerror:", "evalerror:", "urierror:",
+		"error:", "exception:", "脚本出错:", "脚本异常:", "脚本错误:", "引擎错误:",
+	} {
+		if strings.HasPrefix(low, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 // MaskIP obscures host bits of an IPv4 or IPv6 address for privacy-safe views.
+// It is idempotent on already-masked IPv4 ("a.b.*.*"), IPv6 ("a:b:*:*:*:*:*:*"), and "***" values.
 func MaskIP(ip string) string {
 	trimmed := strings.TrimSpace(ip)
 	if trimmed == "" {
 		return ""
+	}
+	if isAlreadyMaskedIP(trimmed) {
+		return trimmed
 	}
 	addr, err := netip.ParseAddr(trimmed)
 	if err != nil {
@@ -543,4 +729,26 @@ func MaskIP(ip string) string {
 	}
 	b := addr.As16()
 	return fmt.Sprintf("%x:%x:*:*:*:*:*:*", uint16(b[0])<<8|uint16(b[1]), uint16(b[2])<<8|uint16(b[3]))
+}
+
+func isAlreadyMaskedIP(s string) bool {
+	if s == "***" {
+		return true
+	}
+	// Check exact masked IPv4: "<0-255>.<0-255>.*.*"
+	if parts := strings.Split(s, "."); len(parts) == 4 && parts[2] == "*" && parts[3] == "*" {
+		a, err1 := strconv.Atoi(parts[0])
+		b, err2 := strconv.Atoi(parts[1])
+		return err1 == nil && err2 == nil && a >= 0 && a <= 255 && b >= 0 && b <= 255 &&
+			strconv.Itoa(a) == parts[0] && strconv.Itoa(b) == parts[1]
+	}
+	// Check exact masked IPv6: "<hex16>:<hex16>:*:*:*:*:*:*"
+	if parts := strings.Split(s, ":"); len(parts) == 8 &&
+		parts[2] == "*" && parts[3] == "*" && parts[4] == "*" && parts[5] == "*" && parts[6] == "*" && parts[7] == "*" {
+		a, err1 := strconv.ParseUint(parts[0], 16, 16)
+		b, err2 := strconv.ParseUint(parts[1], 16, 16)
+		return err1 == nil && err2 == nil && len(parts[0]) >= 1 && len(parts[0]) <= 4 && len(parts[1]) >= 1 && len(parts[1]) <= 4 &&
+			a <= 0xffff && b <= 0xffff
+	}
+	return false
 }

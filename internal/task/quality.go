@@ -139,6 +139,11 @@ func evaluatePingUsability(matrices []miaospeed.DecodedMatrix) (bool, string) {
 		return true, ""
 	}
 	if rtt == nil && http == nil {
+		// Pure script / GEO / non-latency tasks running under non-download SQLite mode "ping"
+		// evaluate usability across returned matrices so valid conclusions (including "不解锁") count as usable.
+		if len(matrices) > 0 {
+			return evaluateCustomUsability(matrices)
+		}
 		return false, miaospeed.ReasonMissingMatrix
 	}
 	// Classify why neither RTT nor HTTP produced a valid positive measurement.
@@ -201,6 +206,20 @@ func evaluateCustomUsability(matrices []miaospeed.DecodedMatrix) (bool, string) 
 	for i := range matrices {
 		if matrices[i].Quality == miaospeed.MatrixQualityValid {
 			return true, ""
+		}
+	}
+	priorityReasons := []string{
+		miaospeed.ReasonScriptTimeout,
+		miaospeed.ReasonScriptError,
+		miaospeed.ReasonScriptMissing,
+		miaospeed.ReasonDecodeError,
+		miaospeed.ReasonMissingMatrix,
+	}
+	for _, want := range priorityReasons {
+		for i := range matrices {
+			if matrices[i].QualityReason == want {
+				return false, want
+			}
 		}
 	}
 	for i := range matrices {

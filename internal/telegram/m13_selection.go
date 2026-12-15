@@ -10,6 +10,7 @@ import (
 
 	"github.com/JJDonald/KoiGo/internal/command"
 	"github.com/JJDonald/KoiGo/internal/importer"
+	"github.com/JJDonald/KoiGo/internal/migrate"
 	"github.com/JJDonald/KoiGo/internal/scheduler"
 	"github.com/JJDonald/KoiGo/internal/store"
 )
@@ -734,26 +735,110 @@ func (s *Service) buildM13StepItems(
 			})
 		}
 
-		// Individual executable checks in catalog rank order (NEVER raw scripts or unsupported items!).
-		addedCheck := make(map[string]bool)
-		addCheckItem := func(canonical, label string) error {
-			if addedCheck[canonical] {
-				return nil
-			}
-			addedCheck[canonical] = true
-			k, kErr := newKey()
-			if kErr != nil {
-				return kErr
-			}
-			items = append(items, m13StepItem{
-				Key:   k,
-				Label: label,
-				Kind:  "check",
-				Value: canonical,
-			})
-			return nil
+		// Individual executable checks stably mixed by ascending catalog rank (built-ins + verified gojajs ScriptTypeMedia).
+		// GEO scripts (IsGeo == true / ScriptTypeIP), disabled/blocked entries, cpython, and unsupported gofunc are strictly excluded.
+		type checkChoice struct {
+			rank  int64
+			keyID string
+			value string
+			label string
 		}
-		checkCatalogOrder := []struct {
+		builtinMeta := map[string]struct {
+			label    string
+			category string
+		}{
+			"TEST_PING_RTT":         {"RTT 延迟", "latency"},
+			"TEST_PING_CONN":        {"HTTP 延迟", "latency"},
+			"TEST_PING_MAX_RTT":     {"最大 RTT", "latency"},
+			"TEST_PING_TOTAL_RTT":   {"累计 RTT", "latency"},
+			"TEST_PING_TOTAL_CONN":  {"累计 HTTP", "latency"},
+			"TEST_PING_SD_RTT":      {"RTT 波动", "latency"},
+			"TEST_PING_SD_CONN":     {"HTTP 波动", "latency"},
+			"TEST_PING_PACKET_LOSS": {"丢包率", "latency"},
+			"TEST_HTTP_CODE":        {"HTTP 状态码", "latency"},
+			"SPEED_AVERAGE":         {"平均速度", "download"},
+			"SPEED_MAX":             {"峰值速度", "download"},
+			"SPEED_PER_SECOND":      {"逐秒速度", "download"},
+			"UDP_TYPE":              {"UDP 类型", "udp"},
+		}
+		builtinAllowed := func(category string) bool {
+			switch category {
+			case "latency":
+				return pingAllowed
+			case "download":
+				return speedAllowed
+			case "udp":
+				return udpAllowed
+			default:
+				return false
+			}
+		}
+
+		gojaOn := s.resolver != nil && s.resolver.GojaScriptsEnabled()
+		var scriptPol migrate.ScriptLoadPolicy
+		if s.resolver != nil {
+			scriptPol = s.resolver.ScriptLoadPolicy()
+		}
+		if strings.TrimSpace(scriptPol.ResourcesRoot) == "" && strings.TrimSpace(s.cfg.ResourcesRoot) != "" {
+			scriptPol.ResourcesRoot = strings.TrimSpace(s.cfg.ResourcesRoot)
+		}
+
+		var choices []checkChoice
+		seenChoice := make(map[string]bool)
+
+		if s.catalog != nil {
+			for _, sIdx := range s.catalog.OrderedSelectorScripts {
+				if sIdx < 0 || sIdx >= len(s.catalog.Scripts) {
+					continue
+				}
+				sc := s.catalog.Scripts[sIdx]
+				if sc.IsGeo || !sc.Enabled || sc.Blocked || sc.ExactDuplicate {
+					continue
+				}
+				switch sc.Engine {
+				case "gofunc":
+					if sc.ExecutionStatus != "supported" || sc.ReservedName == "" {
+						continue
+					}
+					meta, ok := builtinMeta[sc.ReservedName]
+					if !ok || !builtinAllowed(meta.category) {
+						continue
+					}
+					keyID := "builtin:" + sc.ReservedName
+					if seenChoice[keyID] {
+						continue
+					}
+					seenChoice[keyID] = true
+					choices = append(choices, checkChoice{
+						rank:  sc.Rank,
+						keyID: keyID,
+						value: sc.ReservedName,
+						label: meta.label,
+					})
+				case "gojajs":
+					if !gojaOn || !pingAllowed {
+						continue
+					}
+					if !migrate.CanSelectGojaScript(sc, scriptPol) {
+						continue
+					}
+					keyID := sc.Ref
+					if seenChoice[keyID] {
+						continue
+					}
+					seenChoice[keyID] = true
+					label := truncateRunes(migrate.SanitizeScriptDisplayName(sc.Name, sc.Ref), 24)
+					choices = append(choices, checkChoice{
+						rank:  sc.Rank,
+						keyID: keyID,
+						value: sc.Name,
+						label: label,
+					})
+				}
+			}
+		}
+
+		defaultBuiltins := []struct {
 			name     string
 			label    string
 			category string
@@ -765,19 +850,44 @@ func (s *Service) buildM13StepItems(
 			{"SPEED_PER_SECOND", "逐秒速度", "download"},
 			{"UDP_TYPE", "UDP 类型", "udp"},
 		}
-		for _, c := range checkCatalogOrder {
-			if c.category == "latency" && !pingAllowed {
+		for _, c := range defaultBuiltins {
+			keyID := "builtin:" + c.name
+			if seenChoice[keyID] || !builtinAllowed(c.category) {
 				continue
 			}
-			if c.category == "download" && !speedAllowed {
-				continue
+			// Respect explicit disable/block in scriptConfig if registered there.
+			if s.catalog != nil {
+				if matches := s.catalog.ExactScriptIndex[c.name]; len(matches) > 0 {
+					sc := s.catalog.Scripts[matches[0]]
+					if !sc.Enabled || sc.Blocked || sc.ExactDuplicate {
+						continue
+					}
+				}
 			}
-			if c.category == "udp" && !udpAllowed {
-				continue
+			seenChoice[keyID] = true
+			choices = append(choices, checkChoice{
+				rank:  0,
+				keyID: keyID,
+				value: c.name,
+				label: c.label,
+			})
+		}
+
+		sort.SliceStable(choices, func(i, j int) bool {
+			return choices[i].rank < choices[j].rank
+		})
+
+		for _, ch := range choices {
+			k, kErr := newKey()
+			if kErr != nil {
+				return nil, kErr
 			}
-			if err := addCheckItem(c.name, c.label); err != nil {
-				return nil, err
-			}
+			items = append(items, m13StepItem{
+				Key:   k,
+				Label: ch.label,
+				Kind:  "check",
+				Value: ch.value,
+			})
 		}
 
 	case m13StepSort:
@@ -926,6 +1036,9 @@ func (ps *panelSession) renderM13SelectingLocked(
 			fmt.Fprintf(&b, "已选 %d：%s\n", len(selLabels), strings.Join(selLabels, "、"))
 		} else {
 			b.WriteString("可直接点击上方快捷组合，或勾选单个检测项后点击下一步。\n")
+		}
+		if totalPages := ps.m13TotalStepPagesLocked(); totalPages > 1 {
+			fmt.Fprintf(&b, "第 %d/%d 页（共 %d 项，按 rank 混排）\n", ps.page+1, totalPages, len(ps.m13StepItems))
 		}
 		itemRows, navRow, err := ps.buildPagedItemButtonsLocked(signBtn, false)
 		if err != nil {

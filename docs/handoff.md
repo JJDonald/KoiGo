@@ -1,4 +1,42 @@
-# 开发交接：v0.3.4 · Telegram 测试机器人
+# 开发交接：v0.3.5 · 流媒体解锁脚本、拓扑分析与外部图表渲染
+
+## v0.3.5 第一批 M15（A25–A26 已完成，等待独立验收）
+
+> **验收与安全边界声明**：本批仅基于基线 **`6a893ad`**（`6a893addc0d6ee0ab5e05f4f9c2f782ee7409336`）完成 v0.3.5 第一批 **M15（A25–A26）**，完整保留 v0.1–v0.3.4（含 M01–M14）全部功能、权限与安全回归契约，**未越界开发 M16、M17、M18 或 v0.3.6**，零 CGO 依赖，测试全程使用合成配置、隔离临时 SQLite 数据库与本机回环（`fakeapi.Server`、合成订阅服务、真实签名校验模拟 Miaospeed API v1/v2 WebSocket 后端），**零真实 Bot Token、零真实订阅、零外网访问、不代表实网联调或生产部署批准**。提交后立即停止等待独立验收。
+
+|任务|验收标准|当前状态|
+|---|---|---|
+|M15|A25–A26：上游内置 `gojajs` 资源同步、受控安全装载、GEO `ScriptTypeIP` 与 `ScriptTypeMedia` 严格隔离、Telegram 检测项按 `rank` 稳定混排多选、Schema `v8 → v9` 脚本清单持久化投影、Miaospeed API v1/v2 真实签名下发、`TEST_SCRIPT` 与脱敏 GEO 归并/清洗/有效状态区分|本批已完成并通过静态检查与 Linux 双 `umask`（`022` / `077`）全量 Race 16/16 回归，**待独立验收**|
+|M16|A27–A28：拓扑聚类（`TopoResultView`）、受信自定义拓扑指令与零时间双次 `DecideFullIP` 完整 IP 视图|**未开始（待 M15 验收后排期）**|
+|M17|A29–A30：`tools/koipy-render` Rust 渲染器、`internal/render/extproc.go` 与解锁/拓扑 PNG 渲染|**未开始**|
+|M18|A31：`examples/v035-bot-demo`、`docs/v0.3.5-usage.md` 与综合演示|**未开始**|
+
+- **上游脚本资源与许可同步**：
+  - 从开源仓库 `https://github.com/koipy-org/koipy`（`rust` 分支 `a1b622bd78c0c5d74f19c7d3ebe015f31018ed75`）逐字节同步并校验 17/17 文件 Git Blob SHA-1 至 [resources/THIRD-PARTY-LICENSES.md](../resources/THIRD-PARTY-LICENSES.md)、15 个内置解锁脚本 [resources/scripts/builtin/](../resources/scripts/builtin/)（`Claude.js`、`bilibili.js`、`copilot.js`、`disney+.js`、`dns.js`、`hijack.js`、`iprisk.js`、`netflix.js`、`openai.js`、`spotify.js`、`ssh22.js`、`tiktok.js`、`viu.js`、`wikipedia.js`、`youtube.js`）以及 [resources/scripts/geo/geoip.js](../resources/scripts/geo/geoip.js)。
+  - **上游 `geoip.js` 资产说明**：上游 `a1b622b` 的 `resources/scripts/geo/geoip.js` 为加密/混淆二进制资产（含 NUL 与非 UTF-8 字节），仓库按原样保留同步文件；运行时受控装载器对可下发 `gojajs` 内容强制校验合法 UTF-8 且零 NUL 字节（Fail-Closed 返回 `script_content_invalid_utf8`），自定义方向性 GEO 覆盖脚本须提供明文 UTF-8 JS。
+- **A25 受控装载与隔离（`internal/migrate`、`internal/miaospeed`）**：
+  - [koipy.go](../internal/migrate/koipy.go)、[m04_scripts_resources.go](../internal/migrate/m04_scripts_resources.go)、[static_catalog.go](../internal/migrate/static_catalog.go) 扩展可选脚本 `timeout` 字段、仅内存持有的 `RawFilePath`/`InlineContent`（`json:"-"`）及 `StaticCatalog.ResourcesRoot`；修正 `isGojaContentFileRef` 先检测 URL Scheme 防止远程地址误判为内联 JS；保留裸 `ResolveChecks`（`allowGoja=false`）100% 兼容 M09 离线边界。
+  - 新增纯 Go 零 CGO 受控装载器 [m15_script_loader.go](../internal/migrate/m15_script_loader.go) 及跨平台硬链接检测 [m15_hardlink_unix.go](../internal/migrate/m15_hardlink_unix.go) / [m15_hardlink_windows.go](../internal/migrate/m15_hardlink_windows.go) / [m15_hardlink_other.go](../internal/migrate/m15_hardlink_other.go)：仅允许内联或 `resources_root` 内普通只读文件（支持受控 `/app/resources/...` 容器前缀映射），Fail-Closed 阻断 URL、`..`、未映射绝对路径、符号链接逃逸、硬链接（`Nlink > 1`）、目录/非普通文件、单脚本 `> 256 KiB`、单任务总脚本 `> 1 MiB`、空白/非法 UTF-8/NUL 与越界超时（`<= 0` 或 `> 60000ms`），错误文本零宿主机路径与原文泄露；严格隔离普通 `ScriptTypeMedia`（`script#<idx>`）与方向性 GEO `ScriptTypeIP`（`GEOIP_INBOUND`/`GEOIP_OUTBOUND`）；预留未实现 `gofunc` 与 `cpython` 保持阻断/`unsupported`。
+  - [validation.go](../internal/miaospeed/validation.go) 强化请求校验，拒绝重复 `Script.ID`、非法 `Script.Type`、空脚本内容及 `TEST_SCRIPT` 引用 `ScriptTypeIP`。
+- **A25–A26 命令管线、Telegram 多选、Schema v8 → v9 与真实签名下发（`internal/command`、`internal/store`、`internal/scheduler`、`internal/telegram`）**：
+  - [migrations.go](../internal/store/migrations.go)、[types.go](../internal/store/types.go)、[store.go](../internal/store/store.go) 实施纯增量事务 Schema 升级 **v8 → v9**，新增 `task_scripts`、`unit_scripts` 与索引 `idx_task_scripts_task_ordinal`、`idx_unit_scripts_unit_ordinal`，100% 兼容 `v1–v8` 历史库升级；`AdmitTask` 原子去重持久化脚本清单与 `ContentSHA256`（SQLite/WAL/SHM 零原始 JS 正文），`GetTaskSnapshot` 按序回读 `UnitSnapshot.Scripts`。
+  - [resolver.go](../internal/command/resolver.go)、[prepare.go](../internal/command/prepare.go)、[admit.go](../internal/command/admit.go) 在 `BindExecutionRuntime`/`EnableGojaScripts` 启用已核验 `gojajs` 与普通脱敏 GEO 执行，在 `Resolve` 与抓取前 `Prepare` 双层 Fail-Closed 校验（阻断场景零外部抓取、零配额扣减）；将 `(ScriptID, ContentSHA256)` 纳入幂等哈希；编译 `TEST_SCRIPT` 矩阵、`wireScripts` 与 `scriptManifests` 至 `UnitExecutionSpec`（`PlanPreview` 仅暴露匿名 `script#<idx>`）。
+  - [scheduler.go](../internal/scheduler/scheduler.go) 将编译后的 `Scripts` 注入 Miaospeed API v1/v2 `Configs.Scripts` 真实签名下发，并将纯脚本/纯 GEO（无延迟与下载矩阵）单元正确路由至 `task.ModeCustom`。
+  - [runtime_assembly.go](../internal/telegram/runtime_assembly.go) 透传 `ResourcesRoot`；[m13_selection.go](../internal/telegram/m13_selection.go) 将可执行内置检测项与已核验 `gojajs`（仅 `ScriptTypeMedia`）按 `rank` 升序稳定混排（自动排除 GEO `ScriptTypeIP`、禁用/阻断、`cpython` 与不支持的 `gofunc`），完整保留多页翻页、跨页保序多选、回显、清空与返回；[m14_render.go](../internal/telegram/m14_render.go) 在 M17 外部图表渲染落地前将含 `TEST_SCRIPT` 或原始 GEO 槽位的单元路由至安全结构化文字视图（不影响延迟/下载 M14 PNG 路由）。
+- **A26 `TEST_SCRIPT` / GEO 归并、清洗与视图（`internal/miaospeed`、`internal/task`、`internal/render`）**：
+  - [matrix.go](../internal/miaospeed/matrix.go) 新增 `ReasonScriptTimeout`/`ReasonScriptError`、`SanitizeMatrixText`（剔除 ASCII/C1 控制符、换行/制表符与 Unicode 双向覆盖/隔离/零宽字符并限制字长）、`MissingScriptMatrix` 与幂等 `MaskIP`（防止多层脱敏将 `a.b.*.*` 二次遮蔽为 `***`）；`DecodeMatrix` 将明确业务结论（如 `"解锁(US)"`、`"不解锁"`、`"自制(JP)"`、`"失败(IP阻止)"`、`"原生"`、`"非原生"`）准确识别为 `MatrixQualityValid`，严格区分脚本超时、引擎异常、缺失脚本与空结果。
+  - [merger.go](../internal/task/merger.go)、[quality.go](../internal/task/quality.go) 按请求 `(MatrixType, Params/Key)` 精确归并多脚本列并拒绝未请求多余键污染，纯脚本/GEO 任务将有效检测结论（含 `"不解锁"`）计为 `usable = true` 并以 `succeeded` 完结，脚本超时/异常/缺失或节点初始化失败严格计为不可用并输出确定性原因码。
+  - [view.go](../internal/render/view.go) 扩展 `ScriptColumns`/`ScriptCells` 与脱敏 `GeoInbound`/`GeoOutbound` 展示及中文故障标签；纯脚本任务隐藏无意义的 `RTT 无数据 | HTTP 无数据`，非脚本任务输出保持逐字节不变。
+- **新增回归测试与验证结果**：
+  - 新增/更新测试：[m15_script_loader_test.go](../internal/migrate/m15_script_loader_test.go)、[m15_script_test.go](../internal/miaospeed/m15_script_test.go)、[m15_script_merger_test.go](../internal/task/m15_script_merger_test.go)、[m15_schema_v9_test.go](../internal/store/m15_schema_v9_test.go)、[telegram_test.go](../internal/store/telegram_test.go)（`v1–v8 → v9` 全版本增量升级）、[m15_view_test.go](../internal/render/m15_view_test.go)、[m15_a25_a26_e2e_test.go](../internal/command/m15_a25_a26_e2e_test.go)（API v1/v2 双后端签名校验 Mock WS、签名篡改反例、Fail-Closed 零抓取/零计费、纯脚本 `"不解锁"` 计有效、方向性 GEO 脱敏及 DB/WAL 零 JS 正文审计）、[m15_selection_test.go](../internal/telegram/m15_selection_test.go)（Telegram 多页 `rank` 混排、排除项、跨页选择/清空/返回及真实签名回环执行与文字投递）。
+  - 静态检查（Windows + Linux `go1.27.0 linux/amd64`）：`CGO_ENABLED=0 go build ./...` 通过、`go build ./...` 通过、`go vet ./...` 通过、`gofmt -l cmd internal` 为空、`git diff --check 6a893ad` 无空白问题。
+  - Linux 双 `umask` 全量 Race 回归（WSL Ubuntu `go1.27.0 linux/amd64`）：
+    - `umask 022`：`go test -race -count=1 ./...` — **16/16 测试包全通过**（4m42s）
+    - `umask 077`：`go test -race -count=1 ./...` — **16/16 测试包全通过**（4m44s）
+    - Linux `go test -v -count=1 -run TestM15 ./internal/{migrate,miaospeed,task,store,render,command,telegram}` — 全部 M15 用例通过、0 跳过（含 Linux `symlink_escape` 与 `hardlink_escape` 实测）。
+- **明确未覆盖项（留待后续批次）**：M16 拓扑聚类（`TopoResultView`）与完整 IP 渲染/受信自定义拓扑指令；M17 `tools/koipy-render` Rust 渲染器与解锁/拓扑 PNG 输出；M18 `examples/v035-bot-demo` 与 `docs/v0.3.5-usage.md`；v0.3.6 指令；实网联调与生产部署。
+
+## v0.3.4 历史交接（M12–M14 已通过独立验收）
 
 **M12（Issue #25，A15–A17）已于 [`99ec5be`](https://github.com/JJDonald/KoiGo/commit/99ec5be) 通过 Astra 第六轮中期独立验收；M13（Issue #26，A18–A21 文字闭环）已于 [`f5ed2e7`](https://github.com/JJDonald/KoiGo/commit/f5ed2e7) 通过 Astra 第四轮独立验收；M14（Issue #27，A22–A24：延迟与下载基础 PNG、媒体投递及 `v034-bot-demo` 端到端回环演示）已于 [`6a8ac59`](https://github.com/JJDonald/KoiGo/commit/6a8ac59) 通过 Astra 第四轮独立验收（A22–A24 全部通过，M14-R01 至 R09 历轮问题全部关闭，Linux 双 `umask` 全量 Race 16/16，Issue #27 已关闭）。M12、M13、M14 均已分别完成独立验收，现以 `6a8ac59` 为已验收代码基线，准备进入 v0.3.4 综合验收（暂不进入 v0.3.5，不进行实网联调或生产部署）。**
 

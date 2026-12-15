@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/JJDonald/KoiGo/internal/miaospeed"
 	"github.com/JJDonald/KoiGo/internal/task"
 	_ "modernc.org/sqlite"
 )
@@ -528,7 +529,9 @@ func (s *Store) AdmitTask(ctx context.Context, in AdmitInput) (AdmitResult, erro
 		return AdmitResult{}, wrapTxErr(ctx, "admit_task", err)
 	}
 
-	// 5. Insert units, initial pending slots, and quota_units rows.
+	// 5. Insert units, deduplicated task/unit script manifests (schema v9), initial pending slots, and quota_units rows.
+	insertedTaskScripts := make(map[string]struct{})
+	taskScriptOrdinal := 0
 	for ord, backendID := range in.BackendIDs {
 		uid := unitIDs[ord]
 		if _, err := tx.ExecContext(ctx,
@@ -543,6 +546,50 @@ func (s *Store) AdmitTask(ctx context.Context, in AdmitInput) (AdmitResult, erro
 			uid, in.OwnerID, utcDay, unitNodeCosts[ord], unitWorkCosts[ord],
 		); err != nil {
 			return AdmitResult{}, wrapTxErr(ctx, "admit_task", err)
+		}
+		if ord < len(in.UnitSpecs) && len(in.UnitSpecs[ord].Scripts) > 0 {
+			seenUnitScripts := make(map[string]struct{}, len(in.UnitSpecs[ord].Scripts))
+			unitScriptOrd := 0
+			for _, sc := range in.UnitSpecs[ord].Scripts {
+				sid := strings.TrimSpace(sc.ScriptID)
+				if sid == "" {
+					return AdmitResult{}, wrapRollbackErr("admit_task", errors.New("store: script_id must be non-empty"))
+				}
+				if sc.ScriptType != "media" && sc.ScriptType != "ip" {
+					return AdmitResult{}, wrapRollbackErr("admit_task", fmt.Errorf("store: invalid script_type %q", sc.ScriptType))
+				}
+				if sc.SourceKind != "inline" && sc.SourceKind != "file" {
+					return AdmitResult{}, wrapRollbackErr("admit_task", fmt.Errorf("store: invalid script source_kind %q", sc.SourceKind))
+				}
+				if sc.ContentBytes <= 0 || strings.TrimSpace(sc.ContentSHA256) == "" {
+					return AdmitResult{}, wrapRollbackErr("admit_task", errors.New("store: script manifest requires positive content_bytes and content_sha256"))
+				}
+				disp := miaospeed.SanitizeMatrixText(sc.DisplayName, 48)
+				if disp == "" {
+					disp = sid
+				}
+				if _, exists := insertedTaskScripts[sid]; !exists {
+					if _, err := tx.ExecContext(ctx,
+						`INSERT INTO task_scripts(task_id, script_id, script_type, display_name, source_kind, content_sha256, content_bytes, timeout_ms, rank, ordinal)
+						 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+						taskID, sid, sc.ScriptType, disp, sc.SourceKind, strings.TrimSpace(sc.ContentSHA256), sc.ContentBytes, int64(sc.TimeoutMs), sc.Rank, taskScriptOrdinal,
+					); err != nil {
+						return AdmitResult{}, wrapTxErr(ctx, "admit_task", err)
+					}
+					insertedTaskScripts[sid] = struct{}{}
+					taskScriptOrdinal++
+				}
+				if _, dupUnit := seenUnitScripts[sid]; !dupUnit {
+					if _, err := tx.ExecContext(ctx,
+						`INSERT INTO unit_scripts(unit_id, task_id, script_id, ordinal) VALUES(?, ?, ?, ?)`,
+						uid, taskID, sid, unitScriptOrd,
+					); err != nil {
+						return AdmitResult{}, wrapTxErr(ctx, "admit_task", err)
+					}
+					seenUnitScripts[sid] = struct{}{}
+					unitScriptOrd++
+				}
+			}
 		}
 		for idx, alias := range in.DisplayAliases {
 			safeAlias := SanitizeDisplayAlias(alias, idx)
@@ -1633,6 +1680,40 @@ func (s *Store) GetTaskSnapshot(ctx context.Context, ownerID, taskID string) (*T
 	}
 
 	for i := range units {
+		scRows, err := tx.QueryContext(ctx,
+			`SELECT ts.script_id, ts.script_type, ts.display_name, ts.source_kind,
+			        ts.content_sha256, ts.content_bytes, ts.timeout_ms, ts.rank, us.ordinal
+			 FROM unit_scripts us
+			 JOIN task_scripts ts ON ts.task_id = us.task_id AND ts.script_id = us.script_id
+			 WHERE us.unit_id = ?
+			 ORDER BY us.ordinal ASC`,
+			units[i].ID,
+		)
+		if err != nil {
+			return nil, err
+		}
+		var scripts []TaskScriptManifest
+		for scRows.Next() {
+			var sm TaskScriptManifest
+			var timeoutMs int64
+			if err := scRows.Scan(&sm.ScriptID, &sm.ScriptType, &sm.DisplayName, &sm.SourceKind,
+				&sm.ContentSHA256, &sm.ContentBytes, &timeoutMs, &sm.Rank, &sm.Ordinal); err != nil {
+				_ = scRows.Close()
+				return nil, err
+			}
+			if timeoutMs > 0 {
+				sm.TimeoutMs = uint64(timeoutMs)
+			}
+			scripts = append(scripts, sm)
+		}
+		_ = scRows.Close()
+		if err := scRows.Err(); err != nil {
+			return nil, err
+		}
+		if len(scripts) > 0 {
+			units[i].Scripts = scripts
+		}
+
 		sRows, err := tx.QueryContext(ctx,
 			`SELECT input_index, display_alias, status, usable, metrics_json, reason_code
 			 FROM slots WHERE unit_id = ? ORDER BY input_index ASC`,

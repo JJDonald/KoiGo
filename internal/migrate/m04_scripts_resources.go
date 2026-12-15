@@ -16,9 +16,11 @@ const (
 	ResourceEmpty                ResourceStatus = "empty"
 	ResourceUnverifiedNoRoot     ResourceStatus = "unverified_no_root"
 	ResourceContainerAbsUnmapped ResourceStatus = "container_abs_unmapped"
+	ResourceURLForbidden         ResourceStatus = "url_forbidden"
 	ResourceExists               ResourceStatus = "exists"
 	ResourceMissing              ResourceStatus = "missing"
 	ResourceIsDirectory          ResourceStatus = "is_directory"
+	ResourceNonRegularFile       ResourceStatus = "non_regular_file"
 	ResourcePathEscape           ResourceStatus = "path_escape"
 	ResourceSymlinkEscape        ResourceStatus = "symlink_escape"
 	ResourceRootInvalid          ResourceStatus = "root_invalid"
@@ -89,6 +91,22 @@ func lookupRuleReservedCheck(raw string) (ReservedCheckSpec, bool) {
 	return ReservedCheckSpec{}, false
 }
 
+// looksLikeScriptURL detects remote/file/data URLs so they are never misclassified as inline JS
+// or accessed as local filesystem paths.
+func looksLikeScriptURL(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.ContainsAny(trimmed, "\r\n") {
+		return false
+	}
+	lower := strings.ToLower(trimmed)
+	for _, prefix := range []string{"http://", "https://", "file://", "ftp://", "ws://", "wss://", "data:"} {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 // isGojaContentFileRef distinguishes Koipy native `content` file path references
 // (e.g. `resources/scripts/builtin/youtube.js`, `./s.js`, `../escape.js`, `/app/s.js`)
 // from inline JavaScript source code (e.g. `function handler() { ... }`).
@@ -100,6 +118,10 @@ func isGojaContentFileRef(raw string) bool {
 	// Multi-line content is always inline code.
 	if strings.ContainsAny(trimmed, "\r\n") {
 		return false
+	}
+	// Remote/file URLs MUST be classified as forbidden path refs, never as inline JS.
+	if looksLikeScriptURL(trimmed) {
+		return true
 	}
 	// Presence of JS code delimiters/keywords marks inline source code.
 	if strings.ContainsAny(trimmed, ";{}()") ||
@@ -133,18 +155,22 @@ type AnalyzedScript struct {
 	Ref             string
 	Path            string
 	Pos             Pos
-	Name            string // in-memory only; never echoed
+	Name            string `json:"-"` // in-memory only; never echoed
 	Engine          string // gofunc | gojajs | cpython | unknown
 	SourceKind      string // reserved_gofunc | file | inline | missing
 	ReservedName    string // canonical name if this entry is one of the 20 official reserved names
 	ExecutionStatus string // supported | unsupported_upload_gated | unsupported_unregistered_in_480
 	Rank            int64
 	HasExplicitRnk  bool
+	TimeoutMillis   int64
+	HasTimeout      bool
 	Enabled         bool
 	IsGeo           bool
 	ExactDuplicate  bool
 	Blocked         bool
 	ResourceStatus  ResourceStatus
+	RawFilePath     string `json:"-"` // in-memory only; never echoed in previews, logs, or DB
+	InlineContent   string `json:"-"` // in-memory only; never echoed in previews, logs, or DB
 }
 
 // PublicIdentifier returns the sanitized identifier used in previews:
@@ -256,6 +282,12 @@ func (rc *resourceChecker) checkPath(raw string) ResourceStatus {
 	if trimmed == "" {
 		return ResourceEmpty
 	}
+	if looksLikeScriptURL(trimmed) {
+		return ResourceURLForbidden
+	}
+	if strings.ContainsRune(trimmed, 0) {
+		return ResourcePathEscape
+	}
 
 	// Never directly access host filesystem for container absolute paths without explicit mapping.
 	if isAnyAbsolutePath(trimmed) {
@@ -276,6 +308,19 @@ func (rc *resourceChecker) checkPath(raw string) ResourceStatus {
 		return ResourceRootInvalid
 	}
 
+	st, _ := rc.resolveContainedRelative(norm)
+	if st == ResourceMissing && strings.HasPrefix(norm, "resources/") {
+		trimmedRes := strings.TrimPrefix(norm, "resources/")
+		if trimmedRes != "" && !strings.HasPrefix(trimmedRes, "/") {
+			if altSt, _ := rc.resolveContainedRelative(trimmedRes); altSt != ResourceMissing {
+				return altSt
+			}
+		}
+	}
+	return st
+}
+
+func (rc *resourceChecker) resolveContainedRelative(norm string) (ResourceStatus, string) {
 	parts := strings.Split(norm, "/")
 	curr := rc.realRoot
 	for _, seg := range parts {
@@ -283,12 +328,12 @@ func (rc *resourceChecker) checkPath(raw string) ResourceStatus {
 			continue
 		}
 		if seg == ".." {
-			return ResourcePathEscape
+			return ResourcePathEscape, ""
 		}
 		next := filepath.Join(curr, seg)
 		info, err := os.Lstat(next)
 		if err != nil {
-			return ResourceMissing
+			return ResourceMissing, ""
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
 			// Follow symlink chain up to 16 hops so even chained dangling symlinks escaping root are blocked.
@@ -330,20 +375,20 @@ func (rc *resourceChecker) checkPath(raw string) ResourceStatus {
 				}
 			}
 			if escaped {
-				return ResourceSymlinkEscape
+				return ResourceSymlinkEscape, ""
 			}
 			if danglingMissing {
-				return ResourceMissing
+				return ResourceMissing, ""
 			}
 			resolved, evalErr := filepath.EvalSymlinks(targetPath)
 			if evalErr != nil {
 				if os.IsNotExist(evalErr) {
-					return ResourceMissing
+					return ResourceMissing, ""
 				}
-				return ResourceSymlinkEscape
+				return ResourceSymlinkEscape, ""
 			}
 			if !isWithinRoot(rc.realRoot, filepath.Clean(resolved)) {
-				return ResourceSymlinkEscape
+				return ResourceSymlinkEscape, ""
 			}
 			curr = filepath.Clean(resolved)
 			continue
@@ -354,21 +399,25 @@ func (rc *resourceChecker) checkPath(raw string) ResourceStatus {
 	resolvedFinal, err := filepath.EvalSymlinks(curr)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return ResourceMissing
+			return ResourceMissing, ""
 		}
-		return ResourceSymlinkEscape
+		return ResourceSymlinkEscape, ""
 	}
-	if !isWithinRoot(rc.realRoot, filepath.Clean(resolvedFinal)) {
-		return ResourceSymlinkEscape
+	resolvedFinal = filepath.Clean(resolvedFinal)
+	if !isWithinRoot(rc.realRoot, resolvedFinal) {
+		return ResourceSymlinkEscape, ""
 	}
 	st, err := os.Stat(resolvedFinal)
 	if err != nil {
-		return ResourceMissing
+		return ResourceMissing, ""
 	}
 	if st.IsDir() {
-		return ResourceIsDirectory
+		return ResourceIsDirectory, ""
 	}
-	return ResourceExists
+	if !st.Mode().IsRegular() {
+		return ResourceNonRegularFile, ""
+	}
+	return ResourceExists, resolvedFinal
 }
 
 func emitResourceFinding(status ResourceStatus, scope, path, ref string, pos Pos, missingSeverity Severity, missingCode, missingMsg string, col *Collector) bool {
@@ -385,6 +434,10 @@ func emitResourceFinding(status ResourceStatus, scope, path, ref string, pos Pos
 		col.AddRef("resource_container_abs_path_unmapped", SeverityWarning, scope, path, ref, pos.Line, pos.Column,
 			"检测到旧容器绝对路径且无明确路径映射，已跳过直接访问宿主同名路径，标记为待映射")
 		return false
+	case ResourceURLForbidden:
+		col.AddRef("resource_url_forbidden", SeverityBlocker, scope, path, ref, pos.Line, pos.Column,
+			"禁止通过远程 URL 或 file:// 协议加载脚本或资源文件（地址已脱敏）")
+		return true
 	case ResourcePathEscape:
 		col.AddRef("resource_path_escape", SeverityBlocker, scope, path, ref, pos.Line, pos.Column,
 			"资源路径越出 --resources 根目录边界，已拒绝访问（路径已脱敏）")
@@ -396,6 +449,10 @@ func emitResourceFinding(status ResourceStatus, scope, path, ref string, pos Pos
 	case ResourceIsDirectory:
 		col.AddRef("resource_is_directory", SeverityBlocker, scope, path, ref, pos.Line, pos.Column,
 			"资源路径指向目录而非常规文件")
+		return true
+	case ResourceNonRegularFile:
+		col.AddRef("resource_non_regular_file", SeverityBlocker, scope, path, ref, pos.Line, pos.Column,
+			"资源路径不是常规本地文件，已拒绝访问")
 		return true
 	case ResourceMissing:
 		if missingCode == "" {
@@ -523,6 +580,10 @@ func analyzeM04(doc *KoipyDoc, resourcesRoot string, m02 *m02Result, m03 *m03Res
 			IsGeo:           isGeo,
 			ExecutionStatus: "supported",
 		}
+		if s.TimeoutMillis.Present && !s.TimeoutMillis.Null && s.TimeoutMillis.Valid {
+			as.TimeoutMillis = s.TimeoutMillis.Value
+			as.HasTimeout = true
+		}
 
 		var reservedSpec ReservedCheckSpec
 		var isReservedName bool
@@ -603,6 +664,7 @@ func analyzeM04(doc *KoipyDoc, resourcesRoot string, m02 *m02Result, m03 *m03Res
 			switch {
 			case useFile:
 				as.SourceKind = "file"
+				as.RawFilePath = strings.TrimSpace(fileField.Value)
 				counts.ScriptsGojaFile++
 				st := rc.checkPath(fileField.Value)
 				as.ResourceStatus = st
@@ -614,6 +676,7 @@ func analyzeM04(doc *KoipyDoc, resourcesRoot string, m02 *m02Result, m03 *m03Res
 				}
 			case hasContent:
 				as.SourceKind = "inline"
+				as.InlineContent = s.Content.Value
 				counts.ScriptsGojaInline++
 				col.AddRef("script_gojajs_inline_registered", SeverityInfo, "script", s.Path+".content", ref,
 					s.Content.Pos.Line, s.Content.Pos.Column,

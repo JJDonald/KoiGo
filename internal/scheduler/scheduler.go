@@ -106,6 +106,8 @@ type UnitExecutionSpec struct {
 	BackendID        string
 	Mode             string
 	Matrices         []miaospeed.MatrixEntry
+	Scripts          []miaospeed.Script         // volatile in-memory verified gojajs wire payloads (never persisted to SQLite)
+	ScriptManifests  []store.TaskScriptManifest // sanitized deduplicated manifests persisted to schema v9 task_scripts/unit_scripts
 	DownloadURL      string
 	DownloadDuration int64
 	DownloadThreads  uint
@@ -546,6 +548,7 @@ func (s *Scheduler) SubmitTask(ctx context.Context, req SubmitRequest) (store.Ad
 				WorkCost:         us.WorkCost,
 				DownloadDuration: us.DownloadDuration,
 				DownloadThreads:  us.DownloadThreads,
+				Scripts:          append([]store.TaskScriptManifest(nil), us.ScriptManifests...),
 			}
 		}
 	}
@@ -606,6 +609,12 @@ func (s *Scheduler) SubmitTask(ctx context.Context, req SubmitRequest) (store.Ad
 	for ord, us := range req.Units {
 		cp := us
 		cp.Matrices = append([]miaospeed.MatrixEntry(nil), us.Matrices...)
+		if us.Scripts != nil {
+			cp.Scripts = append([]miaospeed.Script(nil), us.Scripts...)
+		}
+		if us.ScriptManifests != nil {
+			cp.ScriptManifests = append([]store.TaskScriptManifest(nil), us.ScriptManifests...)
+		}
 		if us.DNSServers != nil {
 			cp.DNSServers = append([]string(nil), us.DNSServers...)
 		}
@@ -1420,13 +1429,17 @@ func (s *Scheduler) executeUnit(unitCtx context.Context, u *queuedUnit, payload 
 		taskRetry     uint
 		taskTimeoutMs uint
 		dnsServers    []string
+		scripts       = []miaospeed.Script{}
 	)
 
 	if us, hasSpec := payload.unitSpecs[u.unitID]; hasSpec {
-		// M11 per-backend UnitExecutionSpec projection (fixes baseline task-level duration/threads,
-		// hardcoded matrix rebuild, and hardcoded empty DNSServers!).
+		// M11/M15 per-backend UnitExecutionSpec projection (exact per-backend matrices, verified scripts,
+		// duration/threads, and resolved DNSServers).
 		unitMode = us.Mode
 		matrices = append([]miaospeed.MatrixEntry(nil), us.Matrices...)
+		if len(us.Scripts) > 0 {
+			scripts = append([]miaospeed.Script(nil), us.Scripts...)
+		}
 		if unitMode == task.ModeSpeed {
 			downloadURL = us.DownloadURL
 			downloadDur = us.DownloadDuration
@@ -1507,7 +1520,7 @@ func (s *Scheduler) executeUnit(unitCtx context.Context, u *queuedUnit, payload 
 			TaskRetry:         taskRetry,
 			DNSServers:        dnsServers,
 			TaskTimeout:       taskTimeoutMs,
-			Scripts:           []miaospeed.Script{},
+			Scripts:           scripts,
 			ApiVersion:        b.Spec.APIVersion,
 		},
 		Vendor:         miaospeed.VendorClash,
@@ -1515,12 +1528,26 @@ func (s *Scheduler) executeUnit(unitCtx context.Context, u *queuedUnit, payload 
 		RandomSequence: randSeq,
 	}
 
+	execMode := unitMode
+	if execMode == task.ModePing {
+		hasLatency := false
+		for _, me := range matrices {
+			if me.Type == miaospeed.MatrixRTTPing || me.Type == miaospeed.MatrixHTTPPing {
+				hasLatency = true
+				break
+			}
+		}
+		if !hasLatency {
+			execMode = task.ModeCustom
+		}
+	}
+
 	var progressStoreErr atomic.Value
 	exec := task.NewExecutor(task.MiaospeedClientAdapter{Client: b.Client})
 	rep := exec.Execute(unitCtx, task.ExecuteInput{
 		TaskID:      u.taskID,
 		UnitID:      u.unitID,
-		Mode:        unitMode,
+		Mode:        execMode,
 		BackendID:   b.Spec.ID,
 		BackendName: b.Spec.Name,
 		Token:       b.Spec.Endpoint.Token,

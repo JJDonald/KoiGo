@@ -115,69 +115,91 @@ const (
 	RowStatusMissing  RowStatusKind = "missing"
 )
 
+// ScriptColumnView describes one ordered TEST_SCRIPT column in UnitResultView (M15).
+type ScriptColumnView struct {
+	ScriptID    string `json:"script_id"`
+	DisplayName string `json:"display_name"`
+}
+
+// ScriptCellView captures the sanitized display result and semantic state of one TEST_SCRIPT cell (M15).
+type ScriptCellView struct {
+	ScriptID string      `json:"script_id"`
+	Label    string      `json:"label"`
+	State    MetricState `json:"state"`
+	Display  string      `json:"display"`
+	Color    string      `json:"color,omitempty"`
+	BgColor  string      `json:"background,omitempty"`
+}
+
 // ResultRowView is one globally sorted, sanitized presentation row aligned strictly by InputIndex.
 type ResultRowView struct {
-	DisplayIndex  int            `json:"display_index"`            // 1-based: proven original_index+1, else input_index+1
-	InputIndex    int            `json:"input_index"`              // 0-based authoritative alignment key
-	OriginalIndex *int           `json:"original_index,omitempty"` // 0-based ONLY when SnapshotRef provenance is proven
-	Name          string         `json:"name"`                     // sanitized store display alias (duplicates preserved)
-	SlotStatus    string         `json:"slot_status"`
-	Usable        bool           `json:"usable"`
-	ReasonCode    string         `json:"reason_code,omitempty"`
-	StatusKind    RowStatusKind  `json:"status_kind"`
-	StatusText    string         `json:"status_text"`
-	RTT           MetricCellView `json:"rtt"`
-	HTTP          MetricCellView `json:"http"`
-	AvgSpeed      MetricCellView `json:"avg_speed,omitempty"`
-	MaxSpeed      MetricCellView `json:"max_speed,omitempty"`
-	SpeedSeries   []SpeedSample  `json:"speed_series,omitempty"`
+	DisplayIndex  int              `json:"display_index"`            // 1-based: proven original_index+1, else input_index+1
+	InputIndex    int              `json:"input_index"`              // 0-based authoritative alignment key
+	OriginalIndex *int             `json:"original_index,omitempty"` // 0-based ONLY when SnapshotRef provenance is proven
+	Name          string           `json:"name"`                     // sanitized store display alias (duplicates preserved)
+	SlotStatus    string           `json:"slot_status"`
+	Usable        bool             `json:"usable"`
+	ReasonCode    string           `json:"reason_code,omitempty"`
+	StatusKind    RowStatusKind    `json:"status_kind"`
+	StatusText    string           `json:"status_text"`
+	RTT           MetricCellView   `json:"rtt"`
+	HTTP          MetricCellView   `json:"http"`
+	AvgSpeed      MetricCellView   `json:"avg_speed,omitempty"`
+	MaxSpeed      MetricCellView   `json:"max_speed,omitempty"`
+	SpeedSeries   []SpeedSample    `json:"speed_series,omitempty"`
+	ScriptCells   []ScriptCellView `json:"script_cells,omitempty"`
+	GeoInbound    string           `json:"geo_inbound,omitempty"`
+	GeoOutbound   string           `json:"geo_outbound,omitempty"`
 }
 
 // UnitResultView is the single read-only, sanitized presentation model shared by BOTH PNG rendering
 // and text rendering for ONE backend unit (§4.1). It contains zero raw subscriptions, raw frames,
 // private rule names, full IPs, DNS servers, UIDs, or secrets.
 type UnitResultView struct {
-	Brand              string           `json:"brand"`
-	TaskID             string           `json:"task_id"`
-	UnitID             string           `json:"unit_id"`
-	BackendAlias       string           `json:"backend_alias"`
-	Mode               string           `json:"mode"` // "ping" | "speed"
-	ModeLabel          string           `json:"mode_label"`
-	Status             store.TaskStatus `json:"status"`
-	StatusLabel        string           `json:"status_label"`
-	ReasonCode         string           `json:"reason_code,omitempty"`
-	ReasonLabel        string           `json:"reason_label,omitempty"`
-	UsableCount        int              `json:"usable_count"`
-	CompletedCount     int              `json:"completed_count"`
-	FailedCount        int              `json:"failed_count"`
-	ConflictCount      int              `json:"conflict_count"`
-	MissingCount       int              `json:"missing_count"`
-	TotalCount         int              `json:"total_count"`
-	SortMode           string           `json:"sort_mode"`
-	SortLabel          string           `json:"sort_label"`
-	SortProven         bool             `json:"sort_proven"`
-	IndexProven        bool             `json:"index_proven"`
-	IndexLabel         string           `json:"index_label"` // "原序号" | "输入序号"
-	DurationS          int64            `json:"duration_s,omitempty"`
-	Threads            uint             `json:"threads,omitempty"`
-	PlanProven         bool             `json:"plan_proven"`
-	HasUDP             bool             `json:"has_udp,omitempty"`
-	UDPNote            string           `json:"udp_note,omitempty"`
-	SpeedUnit          SpeedUnit        `json:"speed_unit"`
-	SpeedUnitLabel     string           `json:"speed_unit_label"`
-	SpeedUnitDesc      string           `json:"speed_unit_desc"`
-	HasSpeedSeries     bool             `json:"has_speed_series"`
-	HasDisplayableData bool             `json:"has_displayable_data"`
-	PlannedNodes       int              `json:"planned_nodes,omitempty"`
-	PlannedWork        int              `json:"planned_work,omitempty"`
-	SettledNodes       int              `json:"settled_nodes,omitempty"`
-	SettledWork        int              `json:"settled_work,omitempty"`
-	QuotaState         string           `json:"quota_state,omitempty"`
-	HasCostSummary     bool             `json:"has_cost_summary"`
-	CostMismatch       bool             `json:"cost_mismatch"`
-	TimestampText      string           `json:"timestamp_text"`
-	TimezoneName       string           `json:"timezone_name"`
-	Rows               []ResultRowView  `json:"rows"`
+	Brand              string             `json:"brand"`
+	TaskID             string             `json:"task_id"`
+	UnitID             string             `json:"unit_id"`
+	BackendAlias       string             `json:"backend_alias"`
+	Mode               string             `json:"mode"` // "ping" | "speed"
+	ModeLabel          string             `json:"mode_label"`
+	Status             store.TaskStatus   `json:"status"`
+	StatusLabel        string             `json:"status_label"`
+	ReasonCode         string             `json:"reason_code,omitempty"`
+	ReasonLabel        string             `json:"reason_label,omitempty"`
+	UsableCount        int                `json:"usable_count"`
+	CompletedCount     int                `json:"completed_count"`
+	FailedCount        int                `json:"failed_count"`
+	ConflictCount      int                `json:"conflict_count"`
+	MissingCount       int                `json:"missing_count"`
+	TotalCount         int                `json:"total_count"`
+	SortMode           string             `json:"sort_mode"`
+	SortLabel          string             `json:"sort_label"`
+	SortProven         bool               `json:"sort_proven"`
+	IndexProven        bool               `json:"index_proven"`
+	IndexLabel         string             `json:"index_label"` // "原序号" | "输入序号"
+	DurationS          int64              `json:"duration_s,omitempty"`
+	Threads            uint               `json:"threads,omitempty"`
+	PlanProven         bool               `json:"plan_proven"`
+	HasUDP             bool               `json:"has_udp,omitempty"`
+	UDPNote            string             `json:"udp_note,omitempty"`
+	SpeedUnit          SpeedUnit          `json:"speed_unit"`
+	SpeedUnitLabel     string             `json:"speed_unit_label"`
+	SpeedUnitDesc      string             `json:"speed_unit_desc"`
+	HasSpeedSeries     bool               `json:"has_speed_series"`
+	HasPingMetrics     bool               `json:"has_ping_metrics,omitempty"`
+	HasGeoRaw          bool               `json:"has_geo_raw,omitempty"`
+	ScriptColumns      []ScriptColumnView `json:"script_columns,omitempty"`
+	HasDisplayableData bool               `json:"has_displayable_data"`
+	PlannedNodes       int                `json:"planned_nodes,omitempty"`
+	PlannedWork        int                `json:"planned_work,omitempty"`
+	SettledNodes       int                `json:"settled_nodes,omitempty"`
+	SettledWork        int                `json:"settled_work,omitempty"`
+	QuotaState         string             `json:"quota_state,omitempty"`
+	HasCostSummary     bool               `json:"has_cost_summary"`
+	CostMismatch       bool               `json:"cost_mismatch"`
+	TimestampText      string             `json:"timestamp_text"`
+	TimezoneName       string             `json:"timezone_name"`
+	Rows               []ResultRowView    `json:"rows"`
 }
 
 // BuildUnitViewInput supplies ONLY authorized persisted snapshots and proven display metadata (§4.1).
@@ -291,6 +313,38 @@ func BuildUnitView(in BuildUnitViewInput) UnitResultView {
 	}
 	sortedOrder := command.SortViewIndices(sortViews, effectiveSort)
 
+	// Discover ordered TEST_SCRIPT columns (preferring persisted schema v9 unit.Scripts manifests)
+	// and whether RTT/HTTP or raw redacted GEO metrics are present on this unit.
+	scriptCols := discoverScriptColumns(unit.Scripts, slots)
+	hasPingMetrics := false
+	hasGeoRaw := false
+	for _, sl := range slots {
+		for _, m := range sl.Metrics {
+			switch m.Type {
+			case string(miaospeed.MatrixRTTPing), string(miaospeed.MatrixHTTPPing):
+				hasPingMetrics = true
+			case string(miaospeed.MatrixInboundGeoIP), string(miaospeed.MatrixOutboundGeoIP):
+				hasGeoRaw = true
+			}
+		}
+	}
+	if len(scriptCols) == 0 && !hasGeoRaw {
+		hasPingMetrics = true
+	} else if !isSpeed {
+		switch {
+		case hasPingMetrics && len(scriptCols) > 0:
+			modeLabel = "延迟与脚本检测"
+		case len(scriptCols) > 0 && hasGeoRaw:
+			modeLabel = "脚本与基础 GEO 检测"
+		case hasGeoRaw:
+			modeLabel = "基础 GEO 检测"
+		case len(scriptCols) > 0:
+			modeLabel = "脚本检测"
+		}
+	} else if len(scriptCols) > 0 {
+		modeLabel = "下载测速·脚本"
+	}
+
 	rows := make([]ResultRowView, 0, len(sortedOrder))
 	hasSpeedSeries := false
 	completedSlots := 0
@@ -353,6 +407,16 @@ func BuildUnitView(in BuildUnitViewInput) UnitResultView {
 				hasSpeedSeries = true
 			}
 		}
+		if len(scriptCols) > 0 {
+			row.ScriptCells = make([]ScriptCellView, len(scriptCols))
+			for ci, col := range scriptCols {
+				row.ScriptCells[ci] = buildScriptCell(sl, col)
+			}
+		}
+		if hasGeoRaw {
+			row.GeoInbound = buildRedactedGeoSummary(sl, string(miaospeed.MatrixInboundGeoIP))
+			row.GeoOutbound = buildRedactedGeoSummary(sl, string(miaospeed.MatrixOutboundGeoIP))
+		}
 		rows = append(rows, row)
 	}
 
@@ -405,6 +469,9 @@ func BuildUnitView(in BuildUnitViewInput) UnitResultView {
 		SpeedUnitLabel:     speedUnit.Label(),
 		SpeedUnitDesc:      speedUnit.Description(),
 		HasSpeedSeries:     hasSpeedSeries,
+		HasPingMetrics:     hasPingMetrics,
+		HasGeoRaw:          hasGeoRaw,
+		ScriptColumns:      scriptCols,
 		HasDisplayableData: len(rows) > 0 && usableSlots > 0,
 		TimestampText:      localAt.Format("2006-01-02 15:04:05"),
 		TimezoneName:       tzName,
@@ -708,6 +775,296 @@ func findMetric(metrics []store.PublicMetric, metricType string) (store.PublicMe
 	return store.PublicMetric{}, false
 }
 
+func discoverScriptColumns(manifests []store.TaskScriptManifest, slots []store.SlotSnapshot) []ScriptColumnView {
+	var cols []ScriptColumnView
+	seen := make(map[string]struct{})
+	for _, sm := range manifests {
+		if sm.ScriptType != "media" || strings.TrimSpace(sm.ScriptID) == "" {
+			continue
+		}
+		if _, dup := seen[sm.ScriptID]; dup {
+			continue
+		}
+		seen[sm.ScriptID] = struct{}{}
+		disp := SanitizeDisplayText(sm.DisplayName)
+		if disp == "" {
+			disp = sm.ScriptID
+		}
+		cols = append(cols, ScriptColumnView{
+			ScriptID:    sm.ScriptID,
+			DisplayName: disp,
+		})
+	}
+	for _, sl := range slots {
+		for _, m := range sl.Metrics {
+			if m.Type != string(miaospeed.MatrixScriptTest) {
+				continue
+			}
+			key, _, _, _ := extractScriptMetricFields(m.Value)
+			if key == "" {
+				continue
+			}
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
+			cols = append(cols, ScriptColumnView{
+				ScriptID:    key,
+				DisplayName: key,
+			})
+		}
+	}
+	return cols
+}
+
+func extractScriptMetricFields(val any) (key, text, color, bg string) {
+	if val == nil {
+		return "", "", "", ""
+	}
+	switch v := val.(type) {
+	case map[string]any:
+		if s, ok := v["key"].(string); ok {
+			key = SanitizeDisplayText(s)
+		}
+		if s, ok := v["text"].(string); ok {
+			text = SanitizeDisplayText(s)
+		}
+		if s, ok := v["color"].(string); ok {
+			color = SanitizeDisplayText(s)
+		}
+		if s, ok := v["background"].(string); ok {
+			bg = SanitizeDisplayText(s)
+		}
+	case miaospeed.ScriptResult:
+		key = SanitizeDisplayText(v.Key)
+		text = SanitizeDisplayText(v.Text)
+		color = SanitizeDisplayText(v.Color)
+		bg = SanitizeDisplayText(v.Background)
+	case *miaospeed.ScriptResult:
+		if v != nil {
+			key = SanitizeDisplayText(v.Key)
+			text = SanitizeDisplayText(v.Text)
+			color = SanitizeDisplayText(v.Color)
+			bg = SanitizeDisplayText(v.Background)
+		}
+	}
+	return key, text, color, bg
+}
+
+func buildScriptCell(sl store.SlotSnapshot, col ScriptColumnView) ScriptCellView {
+	base := ScriptCellView{
+		ScriptID: col.ScriptID,
+		Label:    col.DisplayName,
+	}
+	switch sl.Status {
+	case "missing":
+		base.State = MetricMissing
+		base.Display = "缺失"
+		return base
+	case "conflict":
+		base.State = MetricConflict
+		base.Display = "冲突"
+		return base
+	case "node_failed":
+		if sl.ReasonCode == "timeout" || sl.ReasonCode == "deadline_exceeded" {
+			base.State = MetricTimeout
+			base.Display = "超时"
+			return base
+		}
+		base.State = MetricFailed
+		base.Display = "失败"
+		return base
+	}
+	var matched *store.PublicMetric
+	for i := range sl.Metrics {
+		m := &sl.Metrics[i]
+		if m.Type != string(miaospeed.MatrixScriptTest) {
+			continue
+		}
+		k, _, _, _ := extractScriptMetricFields(m.Value)
+		if k == col.ScriptID {
+			matched = m
+			break
+		}
+	}
+	if matched == nil {
+		base.State = MetricNoData
+		base.Display = "无数据"
+		return base
+	}
+	_, text, color, bg := extractScriptMetricFields(matched.Value)
+	base.Color = color
+	base.BgColor = bg
+	switch matched.Quality {
+	case string(miaospeed.MatrixQualityMissing):
+		base.State = MetricMissing
+		base.Display = "缺失"
+		return base
+	case string(miaospeed.MatrixQualityFailed), string(miaospeed.MatrixQualityDecodeError), string(miaospeed.MatrixQualityUnsupported):
+		switch matched.Reason {
+		case miaospeed.ReasonScriptTimeout, "timeout", "deadline_exceeded":
+			base.State = MetricTimeout
+			base.Display = "超时"
+		case miaospeed.ReasonScriptError:
+			base.State = MetricFailed
+			base.Display = "脚本异常"
+		case miaospeed.ReasonScriptMissing:
+			base.State = MetricFailed
+			base.Display = "脚本缺失"
+		default:
+			base.State = MetricFailed
+			base.Display = "失败"
+		}
+		return base
+	case string(miaospeed.MatrixQualityNoData):
+		base.State = MetricNoData
+		base.Display = "无数据"
+		return base
+	case string(miaospeed.MatrixQualityValid), "":
+		if text == "" {
+			base.State = MetricNoData
+			base.Display = "无数据"
+			return base
+		}
+		base.State = MetricOK
+		base.Display = truncateRunes(text, miaospeed.MaxScriptTextRunes)
+		return base
+	default:
+		base.State = MetricNoData
+		base.Display = "无数据"
+		return base
+	}
+}
+
+func buildRedactedGeoSummary(sl store.SlotSnapshot, metricType string) string {
+	m, ok := findMetric(sl.Metrics, metricType)
+	if !ok {
+		return ""
+	}
+	switch sl.Status {
+	case "missing":
+		return "缺失"
+	case "conflict":
+		return "冲突"
+	case "node_failed":
+		return "失败"
+	}
+	switch m.Quality {
+	case string(miaospeed.MatrixQualityMissing):
+		return "缺失"
+	case string(miaospeed.MatrixQualityFailed), string(miaospeed.MatrixQualityDecodeError), string(miaospeed.MatrixQualityUnsupported):
+		return "失败"
+	case string(miaospeed.MatrixQualityNoData):
+		return "无数据"
+	}
+	ms := decodeMultiStacksFromAny(m.Value)
+	if ms == nil {
+		return "无数据"
+	}
+	redacted := ms.RedactedCopy()
+	var parts []string
+	var primary *miaospeed.GeoInfo
+	if redacted.MainStack != nil {
+		primary = redacted.MainStack
+	} else if len(redacted.IPv4Stack) > 0 && redacted.IPv4Stack[0] != nil {
+		primary = redacted.IPv4Stack[0]
+	} else if len(redacted.IPv6Stack) > 0 && redacted.IPv6Stack[0] != nil {
+		primary = redacted.IPv6Stack[0]
+	}
+	if primary != nil {
+		cc := SanitizeDisplayText(primary.CountryCode)
+		if cc == "" {
+			cc = SanitizeDisplayText(primary.Country)
+		}
+		if cc != "" {
+			parts = append(parts, cc)
+		}
+		if primary.ASN > 0 {
+			parts = append(parts, fmt.Sprintf("AS%d", primary.ASN))
+		}
+		if primary.IP != "" {
+			parts = append(parts, SanitizeDisplayText(primary.IP))
+		}
+	}
+	stackTag := ""
+	hasV4 := len(redacted.IPv4Stack) > 0
+	hasV6 := len(redacted.IPv6Stack) > 0
+	switch {
+	case hasV4 && hasV6:
+		stackTag = "46"
+	case hasV4:
+		stackTag = "4"
+	case hasV6:
+		stackTag = "6"
+	}
+	if len(parts) == 0 && stackTag == "" {
+		return "无数据"
+	}
+	summary := strings.Join(parts, "/")
+	if stackTag != "" {
+		if summary != "" {
+			summary += "(" + stackTag + ")"
+		} else {
+			summary = "(" + stackTag + ")"
+		}
+	}
+	return truncateRunes(summary, 64)
+}
+
+func decodeMultiStacksFromAny(val any) *miaospeed.MultiStacks {
+	if val == nil {
+		return nil
+	}
+	switch v := val.(type) {
+	case *miaospeed.MultiStacks:
+		return v
+	case miaospeed.MultiStacks:
+		cp := v
+		return &cp
+	default:
+		raw, err := json.Marshal(v)
+		if err != nil {
+			return nil
+		}
+		var ms miaospeed.MultiStacks
+		if err := json.Unmarshal(raw, &ms); err != nil {
+			return nil
+		}
+		return &ms
+	}
+}
+
+func formatViewRowText(view UnitResultView, r ResultRowView) string {
+	isSpeed := view.Mode == "speed"
+	if len(view.ScriptColumns) == 0 && !view.HasGeoRaw {
+		if isSpeed {
+			return fmt.Sprintf("#%d %s | RTT %s | HTTP %s | 均速 %s | 峰值 %s | %s",
+				r.DisplayIndex, r.Name, r.RTT.Display, r.HTTP.Display, r.AvgSpeed.Display, r.MaxSpeed.Display, r.StatusText)
+		}
+		return fmt.Sprintf("#%d %s | RTT %s | HTTP %s | %s",
+			r.DisplayIndex, r.Name, r.RTT.Display, r.HTTP.Display, r.StatusText)
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "#%d %s", r.DisplayIndex, r.Name)
+	if view.HasPingMetrics || isSpeed {
+		fmt.Fprintf(&b, " | RTT %s | HTTP %s", r.RTT.Display, r.HTTP.Display)
+	}
+	if isSpeed {
+		fmt.Fprintf(&b, " | 均速 %s | 峰值 %s", r.AvgSpeed.Display, r.MaxSpeed.Display)
+	}
+	for _, sc := range r.ScriptCells {
+		fmt.Fprintf(&b, " | %s:%s", sc.Label, sc.Display)
+	}
+	if r.GeoInbound != "" {
+		fmt.Fprintf(&b, " | 入GEO:%s", r.GeoInbound)
+	}
+	if r.GeoOutbound != "" {
+		fmt.Fprintf(&b, " | 出GEO:%s", r.GeoOutbound)
+	}
+	fmt.Fprintf(&b, " | %s", r.StatusText)
+	return b.String()
+}
+
 func extractMetricFloat(metrics []store.PublicMetric, metricType string) (float64, bool) {
 	m, ok := findMetric(metrics, metricType)
 	if !ok || m.Value == nil {
@@ -790,13 +1147,7 @@ func FormatUnitTextPageSlices(view UnitResultView, rowsPerPage, maxRunesPerPage 
 
 	formattedRows := make([]string, 0, len(view.Rows))
 	for _, r := range view.Rows {
-		if isSpeed {
-			formattedRows = append(formattedRows, fmt.Sprintf("#%d %s | RTT %s | HTTP %s | 均速 %s | 峰值 %s | %s",
-				r.DisplayIndex, r.Name, r.RTT.Display, r.HTTP.Display, r.AvgSpeed.Display, r.MaxSpeed.Display, r.StatusText))
-		} else {
-			formattedRows = append(formattedRows, fmt.Sprintf("#%d %s | RTT %s | HTTP %s | %s",
-				r.DisplayIndex, r.Name, r.RTT.Display, r.HTTP.Display, r.StatusText))
-		}
+		formattedRows = append(formattedRows, formatViewRowText(view, r))
 	}
 
 	buildHeader := func(pageNum, totalPages, cStart, cEnd int) string {
@@ -812,6 +1163,8 @@ func FormatUnitTextPageSlices(view UnitResultView, rowsPerPage, maxRunesPerPage 
 			fmt.Fprintf(&h, "执行参数：%d 秒 × %d 线程 · 单位：延迟 ms / 速度 %s\n", view.DurationS, view.Threads, view.SpeedUnitDesc)
 		} else if isSpeed {
 			fmt.Fprintf(&h, "单位：延迟 ms / 速度 %s\n", view.SpeedUnitDesc)
+		} else if !view.HasPingMetrics && (len(view.ScriptColumns) > 0 || view.HasGeoRaw) {
+			h.WriteString("模式：脚本/基础 GEO 检测（不下载，工作量 0；明确检测结论计为有效）\n")
 		} else {
 			h.WriteString("单位：RTT / HTTP 均为 ms（不下载，工作量 0）\n")
 		}
@@ -970,6 +1323,8 @@ func FormatUnitTextSliceChunks(view UnitResultView, startPageNum int, totalFinal
 			fmt.Fprintf(&b, "执行参数：%d 秒 × %d 线程 · 单位：延迟 ms / 速度 %s\n", view.DurationS, view.Threads, view.SpeedUnitDesc)
 		} else if isSpeed {
 			fmt.Fprintf(&b, "单位：延迟 ms / 速度 %s\n", view.SpeedUnitDesc)
+		} else if !view.HasPingMetrics && (len(view.ScriptColumns) > 0 || view.HasGeoRaw) {
+			b.WriteString("模式：脚本/基础 GEO 检测（不下载，工作量 0；明确检测结论计为有效）\n")
 		} else {
 			b.WriteString("单位：RTT / HTTP 均为 ms（不下载，工作量 0）\n")
 		}
@@ -1015,13 +1370,7 @@ func FormatUnitTextSliceChunks(view UnitResultView, startPageNum int, totalFinal
 
 	formatted := make([]string, 0, len(sliceRows))
 	for _, r := range sliceRows {
-		if isSpeed {
-			formatted = append(formatted, fmt.Sprintf("#%d %s | RTT %s | HTTP %s | 均速 %s | 峰值 %s | %s",
-				r.DisplayIndex, r.Name, r.RTT.Display, r.HTTP.Display, r.AvgSpeed.Display, r.MaxSpeed.Display, r.StatusText))
-		} else {
-			formatted = append(formatted, fmt.Sprintf("#%d %s | RTT %s | HTTP %s | %s",
-				r.DisplayIndex, r.Name, r.RTT.Display, r.HTTP.Display, r.StatusText))
-		}
+		formatted = append(formatted, formatViewRowText(view, r))
 	}
 
 	// Calculate exact overhead using worst-case header + footer so every assembled page <= maxRunes.
@@ -1139,6 +1488,14 @@ func FormatSafeReasonCodeCN(code string) string {
 		return "缺少指标"
 	case "decode_error":
 		return "解码异常"
+	case "script_timeout":
+		return "脚本超时"
+	case "script_error":
+		return "脚本异常"
+	case "script_missing":
+		return "脚本缺失"
+	case "empty_result":
+		return "无检测结果"
 	case "auth_revoked", "auth_denied", "auth_expired":
 		return "授权失效中止"
 	case "conflict":
@@ -1178,23 +1535,26 @@ func FormatSortModeCN(mode string) string {
 
 // DesensitizedRowSummary is a safe non-secret snapshot of one rendered row for A22 verification.
 type DesensitizedRowSummary struct {
-	DisplayIndex  int      `json:"display_index"`
-	InputIndex    int      `json:"input_index"`
-	OriginalIndex *int     `json:"original_index,omitempty"`
-	Usable        bool     `json:"usable"`
-	SlotStatus    string   `json:"slot_status"`
-	Name          string   `json:"name"`
-	RTT           string   `json:"rtt"`
-	RawRTTMs      *float64 `json:"raw_rtt_ms,omitempty"`
-	HTTP          string   `json:"http"`
-	RawHTTPMs     *float64 `json:"raw_http_ms,omitempty"`
-	AvgSpeed      string   `json:"avg_speed,omitempty"`
-	RawAvgBps     *float64 `json:"raw_avg_bps,omitempty"`
-	MaxSpeed      string   `json:"max_speed,omitempty"`
-	RawMaxBps     *float64 `json:"raw_max_bps,omitempty"`
-	SparkValidPts int      `json:"spark_valid_pts,omitempty"`
-	SparkGapPts   int      `json:"spark_gap_pts,omitempty"`
-	Status        string   `json:"status"`
+	DisplayIndex  int               `json:"display_index"`
+	InputIndex    int               `json:"input_index"`
+	OriginalIndex *int              `json:"original_index,omitempty"`
+	Usable        bool              `json:"usable"`
+	SlotStatus    string            `json:"slot_status"`
+	Name          string            `json:"name"`
+	RTT           string            `json:"rtt"`
+	RawRTTMs      *float64          `json:"raw_rtt_ms,omitempty"`
+	HTTP          string            `json:"http"`
+	RawHTTPMs     *float64          `json:"raw_http_ms,omitempty"`
+	AvgSpeed      string            `json:"avg_speed,omitempty"`
+	RawAvgBps     *float64          `json:"raw_avg_bps,omitempty"`
+	MaxSpeed      string            `json:"max_speed,omitempty"`
+	RawMaxBps     *float64          `json:"raw_max_bps,omitempty"`
+	SparkValidPts int               `json:"spark_valid_pts,omitempty"`
+	SparkGapPts   int               `json:"spark_gap_pts,omitempty"`
+	ScriptCells   map[string]string `json:"script_cells,omitempty"`
+	GeoInbound    string            `json:"geo_inbound,omitempty"`
+	GeoOutbound   string            `json:"geo_outbound,omitempty"`
+	Status        string            `json:"status"`
 }
 
 // DesensitizedViewSummary exposes the exact desensitized rendering input for A22/M14-R06 verification
@@ -1261,6 +1621,15 @@ func (v UnitResultView) Summary() DesensitizedViewSummary {
 			row.MaxSpeed = r.MaxSpeed.Display
 			row.RawMaxBps = copyFloat(r.MaxSpeed.Raw)
 		}
+		if len(r.ScriptCells) > 0 {
+			scMap := make(map[string]string, len(r.ScriptCells))
+			for _, sc := range r.ScriptCells {
+				scMap[sc.ScriptID] = sc.Display
+			}
+			row.ScriptCells = scMap
+		}
+		row.GeoInbound = r.GeoInbound
+		row.GeoOutbound = r.GeoOutbound
 		rows = append(rows, row)
 	}
 	out := DesensitizedViewSummary{

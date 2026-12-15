@@ -720,9 +720,11 @@ func (s *Service) deliverUnitResultDM(
 		rowsPerPage = render.DefaultRowsPerPage
 	}
 
-	// Empty or all-failed units NEVER generate a fake green PNG; fall back directly to safe text (§4.1, A22).
-	canAttemptPNG := s.mediaClient != nil && s.renderer != nil && s.renderer.Ready() && view.HasDisplayableData
-	if s.mediaClient != nil && view.HasDisplayableData && (s.renderer == nil || !s.renderer.Ready()) {
+	// Empty/all-failed units NEVER generate a fake green PNG; units carrying M15 script or raw GEO
+	// columns also use the structured text view until M17 adds script/topo image rendering.
+	hasM15TextColumns := len(view.ScriptColumns) > 0 || view.HasGeoRaw
+	canAttemptPNG := !hasM15TextColumns && s.mediaClient != nil && s.renderer != nil && s.renderer.Ready() && view.HasDisplayableData
+	if !hasM15TextColumns && s.mediaClient != nil && view.HasDisplayableData && (s.renderer == nil || !s.renderer.Ready()) {
 		s.stats.renderFallbacks.Add(1)
 	}
 

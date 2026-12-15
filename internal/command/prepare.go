@@ -198,6 +198,7 @@ type preparedPrivateData struct {
 	subDNSReason        string
 	selectedBackends    []migrate.StaticBackend
 	resolvedChecks      []migrate.ResolvedCheckItem
+	loadedScripts       []migrate.LoadedScript
 	resolvedSort        SortMode
 	template            *migrate.StaticTemplate
 	ownedRule           *store.OwnedPrivateRule
@@ -319,6 +320,12 @@ func (r *Resolver) Prepare(ctx context.Context, in PrepareInput) *PreparedPlan {
 
 	backends, replayStore, idemSecret, admitPolicy := r.resolvePrepareRuntime(in.Backends, in.Store, in.IdemSecret, in.AdmitPolicy)
 
+	// M15 Fail-Closed controlled script validation STRICTLY BEFORE any external network fetch!
+	loadedScripts, scriptErr := r.loadPlanScripts(in.Plan.private.resolvedChecks, admitPolicy)
+	if scriptErr != nil {
+		return r.rejectPrepared(in.Plan, StatusBlocked, scriptErr.Code, "blocker", "checks", scriptErr.Message)
+	}
+
 	inputHardCap := in.Reader.InputHardMaxNodes()
 	if inputHardCap <= 0 {
 		inputHardCap = importer.DefaultMaxNodes
@@ -354,7 +361,7 @@ func (r *Resolver) Prepare(ctx context.Context, in PrepareInput) *PreparedPlan {
 		docDigest = hex.EncodeToString(sum[:])
 	}
 
-	intentSpec := buildPlanIntentSpec(in.Plan, liveRule, in.Subconverter, docDigest)
+	intentSpec := buildPlanIntentSpec(in.Plan, liveRule, in.Subconverter, docDigest, loadedScripts)
 
 	// R03: Pre-fetch idempotency check AFTER verifying identity & live result visibility,
 	// strictly BEFORE any external network fetch (HTTPS, Subconverter, or Sub-Store)!
@@ -501,7 +508,7 @@ func (r *Resolver) Prepare(ctx context.Context, in PrepareInput) *PreparedPlan {
 		return midRej
 	}
 
-	return r.finalizePreparedNodes(in.Plan, subj, liveRule, rawNodes, inputHardCap, convView, subDNS, subDNSStatus, subDNSReason, intentSpec, backends, admitPolicy, in.Now)
+	return r.finalizePreparedNodes(in.Plan, subj, liveRule, rawNodes, inputHardCap, convView, subDNS, subDNSStatus, subDNSReason, intentSpec, loadedScripts, backends, admitPolicy, in.Now)
 }
 
 // PrepareWithLocalNodes prepares an M09 ResolvedPlan using already-parsed local synthetic nodes
@@ -517,8 +524,14 @@ func (r *Resolver) PrepareWithLocalNodes(ctx context.Context, in PrepareLocalInp
 	}
 	backends, replayStore, idemSecret, admitPolicy := r.resolvePrepareRuntime(in.Backends, in.Store, in.IdemSecret, in.AdmitPolicy)
 
+	// M15 Fail-Closed controlled script validation STRICTLY BEFORE node processing!
+	loadedScripts, scriptErr := r.loadPlanScripts(in.Plan.private.resolvedChecks, admitPolicy)
+	if scriptErr != nil {
+		return r.rejectPrepared(in.Plan, StatusBlocked, scriptErr.Code, "blocker", "checks", scriptErr.Message)
+	}
+
 	localDigest := hashLocalNodes(in.LocalNodes)
-	intentSpec := buildPlanIntentSpec(in.Plan, liveRule, importer.SubconverterPolicy{}, localDigest)
+	intentSpec := buildPlanIntentSpec(in.Plan, liveRule, importer.SubconverterPolicy{}, localDigest, loadedScripts)
 
 	if idemKey := strings.TrimSpace(in.IdempotencyKey); idemKey != "" && replayStore != nil && len(idemSecret) >= 16 {
 		if preRes := r.checkPreFetchIdempotency(ctx, in.Plan, subj, liveRule, intentSpec, idemKey, replayStore, idemSecret); preRes != nil {
@@ -544,7 +557,27 @@ func (r *Resolver) PrepareWithLocalNodes(ctx context.Context, in PrepareLocalInp
 	if len(in.SubscriptionDNSBody) > 0 {
 		subDNS, subDNSStatus, subDNSReason = importer.ExtractSafeSubscriptionDNS(in.SubscriptionDNSBody)
 	}
-	return r.finalizePreparedNodes(in.Plan, subj, liveRule, rawNodes, inputHardCap, PreviewConversion{Action: "not_applicable"}, subDNS, subDNSStatus, subDNSReason, intentSpec, backends, admitPolicy, in.Now)
+	return r.finalizePreparedNodes(in.Plan, subj, liveRule, rawNodes, inputHardCap, PreviewConversion{Action: "not_applicable"}, subDNS, subDNSStatus, subDNSReason, intentSpec, loadedScripts, backends, admitPolicy, in.Now)
+}
+
+func (r *Resolver) loadPlanScripts(checks []migrate.ResolvedCheckItem, admitPolicy *AdmitPolicy) ([]migrate.LoadedScript, *migrate.ScriptLoadError) {
+	pol := r.ScriptLoadPolicy()
+	if admitPolicy != nil {
+		ap := scriptLoadPolicyFromAdmit(r.catalog, *admitPolicy)
+		if ap.ResourcesRoot != "" {
+			pol.ResourcesRoot = ap.ResourcesRoot
+		}
+		if admitPolicy.MaxSingleScriptBytes > 0 {
+			pol.MaxSingleScriptBytes = admitPolicy.MaxSingleScriptBytes
+		}
+		if admitPolicy.MaxTotalScriptBytes > 0 {
+			pol.MaxTotalScriptBytes = admitPolicy.MaxTotalScriptBytes
+		}
+		if admitPolicy.DefaultScriptTimeoutMs > 0 {
+			pol.DefaultTimeoutMs = admitPolicy.DefaultScriptTimeoutMs
+		}
+	}
+	return migrate.LoadTaskScripts(r.catalog, checks, pol)
 }
 
 func (r *Resolver) resolvePrepareRuntime(
@@ -808,6 +841,7 @@ func (r *Resolver) finalizePreparedNodes(
 	subDNSStatus string,
 	subDNSReason string,
 	intentSpec planIntentSpec,
+	loadedScripts []migrate.LoadedScript,
 	backends BackendRegistry,
 	admitPolicy *AdmitPolicy,
 	now time.Time,
@@ -903,6 +937,7 @@ func (r *Resolver) finalizePreparedNodes(
 		subDNSReason:      subDNSReason,
 		selectedBackends:  append([]migrate.StaticBackend(nil), plan.private.selectedBackends...),
 		resolvedChecks:    append([]migrate.ResolvedCheckItem(nil), plan.private.resolvedChecks...),
+		loadedScripts:     append([]migrate.LoadedScript(nil), loadedScripts...),
 		resolvedSort:      plan.private.resolvedSort,
 		template:          plan.private.template,
 		ownedRule:         liveRule,
@@ -1079,7 +1114,7 @@ func (r *Resolver) rejectPrepared(plan *ResolvedPlan, status ResolveStatus, code
 	}
 }
 
-func buildPlanIntentSpec(plan *ResolvedPlan, liveRule *store.OwnedPrivateRule, subcvt importer.SubconverterPolicy, localDigest string) planIntentSpec {
+func buildPlanIntentSpec(plan *ResolvedPlan, liveRule *store.OwnedPrivateRule, subcvt importer.SubconverterPolicy, localDigest string, loadedScripts []migrate.LoadedScript) planIntentSpec {
 	pv := plan.preview
 	srcCat := plan.private.sourceCategory
 	var srcIdent string
@@ -1123,9 +1158,27 @@ func buildPlanIntentSpec(plan *ResolvedPlan, liveRule *store.OwnedPrivateRule, s
 		})
 	}
 
+	loadedDigestByID := make(map[string]string, len(loadedScripts))
+	for _, ls := range loadedScripts {
+		loadedDigestByID[ls.ScriptID] = ls.ContentSHA256
+	}
 	checks := make([]string, 0, len(plan.private.resolvedChecks))
 	for _, c := range plan.private.resolvedChecks {
-		checks = append(checks, c.CanonicalName)
+		if c.Engine == "gojajs" {
+			id := c.Identifier
+			if c.Category == "geo" && c.CanonicalName != "" {
+				id = c.CanonicalName
+			}
+			if dig, ok := loadedDigestByID[id]; ok {
+				checks = append(checks, id+":"+dig)
+			} else {
+				checks = append(checks, id)
+			}
+		} else if c.CanonicalName != "" {
+			checks = append(checks, c.CanonicalName)
+		} else {
+			checks = append(checks, c.Identifier)
+		}
 	}
 
 	realtime := pv.Parameters.Realtime.Effective != nil && *pv.Parameters.Realtime.Effective
