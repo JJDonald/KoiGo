@@ -542,9 +542,24 @@ scriptConfig:
 							})
 						}
 					} else {
+						// M15-R2: Real upstream 5-field empty-Text timeout payloads matching each script's effective timeout
+						// (InlineUnlock=4500ms, YouTube/Netflix default=10000ms).
+						timeoutsByID := make(map[string]uint64, len(req.Configs.Scripts))
+						for _, sc := range req.Configs.Scripts {
+							timeoutsByID[sc.ID] = sc.TimeoutMillis
+						}
 						for _, id := range ids {
+							elapsed := int64(miaospeed.ClampScriptTimeoutMs(timeoutsByID[id])) + 5
 							mats = append(mats, map[string]any{
-								"Type": "TEST_SCRIPT", "Payload": `{"Key":"` + id + `","Text":"脚本超时","TimeElapsed":4500}`,
+								"Type": "TEST_SCRIPT",
+								"Payload": func() string {
+									b, _ := json.Marshal(miaospeed.ScriptResult{
+										Key:         id,
+										Text:        "",
+										TimeElapsed: elapsed,
+									})
+									return string(b)
+								}(),
 							})
 						}
 					}
@@ -741,6 +756,237 @@ scriptConfig:
 		snapJSON, _ := json.Marshal(snap)
 		if strings.Contains(string(snapJSON), "203.0.113.42") || !strings.Contains(string(snapJSON), "203.0.*.*") {
 			t.Fatalf("GEO snapshot did not properly redact IP: %s", string(snapJSON))
+		}
+	})
+
+	// 4. M15-R1 & M15-R2 E2E: All-N/A dead slot unusable (script_no_response), "不解锁"+N/A slot usable,
+	// and real upstream empty-Text short-elapsed -> script_error.
+	t.Run("M15_R1_R2_all_NA_unusable_not_unlocked_plus_NA_usable_and_real_error", func(t *testing.T) {
+		beV1.setHandler(func(conn *websocket.Conn, req miaospeed.Request) {
+			ids := make([]string, 0, len(req.Configs.Scripts))
+			for _, sc := range req.Configs.Scripts {
+				if sc.Type == miaospeed.ScriptTypeMedia {
+					ids = append(ids, sc.ID)
+				}
+			}
+			records := make([]map[string]any, len(req.Nodes))
+			for idx, n := range req.Nodes {
+				var mats []map[string]any
+				switch idx {
+				case 0:
+					// Dead node: all N/A / N/A1 -> unusable script_no_response!
+					mats = []map[string]any{
+						{"Type": "TEST_SCRIPT", "Payload": `{"Key":"` + ids[0] + `","Text":"N/A","Background":"142,140,142","TimeElapsed":15000}`},
+						{"Type": "TEST_SCRIPT", "Payload": `{"Key":"` + ids[1] + `","Text":"N/A1","Background":"142,140,142","TimeElapsed":15000}`},
+					}
+				case 1:
+					// Mixed: one "不解锁" + one "N/A" -> usable!
+					mats = []map[string]any{
+						{"Type": "TEST_SCRIPT", "Payload": `{"Key":"` + ids[0] + `","Text":"不解锁","TimeElapsed":60}`},
+						{"Type": "TEST_SCRIPT", "Payload": `{"Key":"` + ids[1] + `","Text":"N/A","TimeElapsed":15000}`},
+					}
+				case 2:
+					// Real upstream error: empty Text + 3ms elapsed, and real disney+.js catch text "脚本出错" -> script_error!
+					mats = []map[string]any{
+						{"Type": "TEST_SCRIPT", "Payload": `{"Key":"` + ids[0] + `","Text":"","TimeElapsed":3}`},
+						{"Type": "TEST_SCRIPT", "Payload": `{"Key":"` + ids[1] + `","Text":"脚本出错","TimeElapsed":12}`},
+					}
+				}
+				rec := map[string]any{
+					"ProxyInfo":      map[string]any{"Name": n.Name, "Type": "Shadowsocks"},
+					"InvokeDuration": 120,
+					"Matrices":       mats,
+				}
+				records[idx] = rec
+				_ = conn.WriteJSON(map[string]any{
+					"ID": req.Basics.ID, "MiaoSpeedVersion": "4.8.1-mock",
+					"Progress": map[string]any{"Index": idx, "Queuing": 0, "Record": rec},
+				})
+			}
+			_ = conn.WriteJSON(map[string]any{
+				"ID": req.Basics.ID, "MiaoSpeedVersion": "4.8.1-mock",
+				"Result": map[string]any{"Results": records},
+			})
+		})
+
+		plan := res.Resolve(ctx, ResolveInput{
+			Actor:   actor,
+			RawText: "/test?s=beV1&script=YouTube,Netflix&sort=o https://sub.example.invalid/m15-r1-r2",
+		})
+		if plan.Status() != StatusCandidateReady {
+			t.Fatalf("Resolve failed: %s %+v", plan.Status(), plan.Preview().Diagnostics)
+		}
+		prepared := admitter.Prepare(ctx, res, PrepareInput{
+			Plan: plan, Actor: actor, Reader: reader, IdempotencyKey: "m15-r1-r2-1",
+		})
+		if prepared.Status() != StatusReady {
+			t.Fatalf("Prepare failed: %s %+v", prepared.Status(), prepared.Preview().Diagnostics)
+		}
+		admitRes, err := admitter.Admit(ctx, AdmitPlanInput{
+			Prepared: prepared, Actor: actor, IdempotencyKey: "m15-r1-r2-1",
+		})
+		if err != nil {
+			t.Fatalf("Admit: %v", err)
+		}
+		subj, _ := tgAuth.ResolveSubject(ctx, actor, time.Time{})
+		snap := waitM15TaskTerminal(t, st, subj.OwnerID, admitRes.Task.ID)
+
+		u := snap.Units[0]
+		if u.Status != store.TaskPartial || u.Stats.UsableSlots != 1 {
+			t.Fatalf("expected partial with 1/3 usable, got status=%s stats=%+v", u.Status, u.Stats)
+		}
+		if u.Slots[0].Usable || u.Slots[0].ReasonCode != miaospeed.ReasonScriptNoResponse {
+			t.Fatalf("slot 0 (all N/A) expected unusable script_no_response, got %+v", u.Slots[0])
+		}
+		if !u.Slots[1].Usable {
+			t.Fatalf("slot 1 (不解锁 + N/A) expected usable, got %+v", u.Slots[1])
+		}
+		if u.Slots[2].Usable || u.Slots[2].ReasonCode != miaospeed.ReasonScriptError {
+			t.Fatalf("slot 2 (empty Text short elapsed) expected unusable script_error, got %+v", u.Slots[2])
+		}
+	})
+
+	// 5. M15-R3 E2E: Conflicting dual GEO overrides block Fail-Closed (zero fetch, zero WS dial, zero quota);
+	// identical dual GEO overrides deduplicate and dispatch exactly 1 ip-type script.
+	t.Run("M15_R3_geo_single_script_dedup_and_conflict_fail_closed", func(t *testing.T) {
+		subj, _ := tgAuth.ResolveSubject(ctx, actor, time.Time{})
+		day := time.Now().UTC().Format("2006-01-02")
+		quotaBefore, err := st.GetQuotaDaily(ctx, subj.OwnerID, day)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wsBefore := len(beV1.requests())
+		fetchBefore := reader.fetchCalls.Load()
+
+		// Subcase A: Conflicting inbound vs outbound overrides on `res` -> blocked at Resolve & Prepare!
+		badDual := res.Resolve(ctx, ResolveInput{
+			Actor:   actor,
+			RawText: "/test?s=beV1&script=GEOIP_INBOUND,GEOIP_OUTBOUND&sort=o https://sub.example.invalid/m15-r3-diff",
+		})
+		if badDual.Status() != StatusBlocked {
+			t.Fatalf("conflicting dual GEO overrides expected blocked, got %s diags=%+v", badDual.Status(), badDual.Preview().Diagnostics)
+		}
+		foundConflict := false
+		for _, d := range badDual.Preview().Diagnostics {
+			if d.Code == "script_geo_override_conflict" && strings.Contains(d.Message, "后端对入口和出口共用同一个 GEO 脚本") {
+				foundConflict = true
+				break
+			}
+		}
+		if !foundConflict {
+			t.Fatalf("expected script_geo_override_conflict diagnostic, got %+v", badDual.Preview().Diagnostics)
+		}
+		badPrep := admitter.Prepare(ctx, res, PrepareInput{Plan: badDual, Actor: actor, Reader: reader})
+		if badPrep.Status() != StatusBlocked {
+			t.Fatalf("Prepare on conflicting dual GEO expected blocked, got %s", badPrep.Status())
+		}
+		if reader.fetchCalls.Load() != fetchBefore || len(beV1.requests()) != wsBefore {
+			t.Fatalf("conflicting dual GEO must perform 0 fetch and 0 WS dials")
+		}
+		quotaAfter, err := st.GetQuotaDaily(ctx, subj.OwnerID, day)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if quotaAfter != quotaBefore {
+			t.Fatalf("conflicting dual GEO must not deduct quota: before=%+v after=%+v", quotaBefore, quotaAfter)
+		}
+
+		// Subcase B: Dual GEO with IDENTICAL content SHA256 -> succeeds and dispatches strictly 1 ip-type script!
+		sameGeoYAML := strings.Replace(koipyYAML, geoOutJS, geoInJS, 1)
+		catSame, err := migrate.LoadStaticCatalogBytes([]byte(sameGeoYAML), resRoot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resSame, err := NewResolver(catSame, tgAuth)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resSame.BindExecutionRuntime(sched, st, idemSecret, admitPol)
+		admitterSame, err := NewAdmitter(catSame, tgAuth, keys, sched, st, idemSecret, admitPol)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		beV1.setHandler(func(conn *websocket.Conn, req miaospeed.Request) {
+			rec := map[string]any{
+				"ProxyInfo":      map[string]any{"Name": "HK Relay", "Type": "Shadowsocks"},
+				"InvokeDuration": 75,
+				"Matrices": []map[string]any{
+					{"Type": "GEOIP_INBOUND", "Payload": `{"Domain":"in.example","MainStack":{"country_code":"HK","asn":45102,"ip":"198.51.100.10"}}`},
+					{"Type": "GEOIP_OUTBOUND", "Payload": `{"Domain":"out.example","MainStack":{"country_code":"US","asn":13335,"ip":"203.0.113.42"}}`},
+				},
+			}
+			_ = conn.WriteJSON(map[string]any{"ID": req.Basics.ID, "Progress": map[string]any{"Index": 0, "Record": rec}})
+			_ = conn.WriteJSON(map[string]any{"ID": req.Basics.ID, "Result": map[string]any{"Results": []any{rec}}})
+		})
+
+		samePlan := resSame.Resolve(ctx, ResolveInput{
+			Actor:   actor,
+			RawText: "/test?s=beV1&script=GEOIP_INBOUND,GEOIP_OUTBOUND&sort=o https://sub.example.invalid/m15-r3-same",
+		})
+		if samePlan.Status() != StatusCandidateReady {
+			t.Fatalf("identical dual GEO resolve expected candidate_ready, got %s %+v", samePlan.Status(), samePlan.Preview().Diagnostics)
+		}
+		oneNodeReader := &m15CountableReader{imp: imp, nodes: reader.nodes[:1]}
+		samePrep := admitterSame.Prepare(ctx, resSame, PrepareInput{
+			Plan: samePlan, Actor: actor, Reader: oneNodeReader, IdempotencyKey: "m15-r3-same-1",
+		})
+		if samePrep.Status() != StatusReady {
+			t.Fatalf("identical dual GEO prepare expected ready, got %s %+v", samePrep.Status(), samePrep.Preview().Diagnostics)
+		}
+		sameAdmit, err := admitterSame.Admit(ctx, AdmitPlanInput{
+			Prepared: samePrep, Actor: actor, IdempotencyKey: "m15-r3-same-1",
+		})
+		if err != nil {
+			t.Fatalf("identical dual GEO admit: %v", err)
+		}
+		sameSnap := waitM15TaskTerminal(t, st, subj.OwnerID, sameAdmit.Task.ID)
+		if sameSnap.Units[0].Status != store.TaskSucceeded || sameSnap.Units[0].Stats.UsableSlots != 1 {
+			t.Fatalf("identical dual GEO unit expected succeeded, got %+v", sameSnap.Units[0])
+		}
+		reqs := beV1.requests()
+		last := reqs[len(reqs)-1]
+		if !last.SignatureValid || len(last.Request.Configs.Scripts) != 1 ||
+			last.Request.Configs.Scripts[0].Type != miaospeed.ScriptTypeIP ||
+			last.Request.Configs.Scripts[0].Content != geoInJS {
+			t.Fatalf("identical dual GEO must send strictly 1 signed ip-type script, got %+v", last.Request.Configs.Scripts)
+		}
+
+		// Subcase C: Only ONE direction (GEOIP_OUTBOUND) configured override while BOTH directions are requested
+		// -> Fail-Closed script_geo_override_conflict (zero fetch, zero WS dial, zero quota change).
+		partialGeoYAML := strings.Replace(koipyYAML, "    - name: GEOIP_INBOUND\n      type: gojajs\n      rank: -100\n      content: \""+geoInJS+"\"\n", "", 1)
+		catPartial, err := migrate.LoadStaticCatalogBytes([]byte(partialGeoYAML), resRoot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resPartial, err := NewResolver(catPartial, tgAuth)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resPartial.BindExecutionRuntime(sched, st, idemSecret, admitPol)
+		admitterPartial, err := NewAdmitter(catPartial, tgAuth, keys, sched, st, idemSecret, admitPol)
+		if err != nil {
+			t.Fatal(err)
+		}
+		qBeforeC, _ := st.GetQuotaDaily(ctx, subj.OwnerID, day)
+		wsBeforeC := len(beV1.requests())
+		fetchBeforeC := reader.fetchCalls.Load()
+		partialPlan := resPartial.Resolve(ctx, ResolveInput{
+			Actor:   actor,
+			RawText: "/test?s=beV1&script=GEOIP_INBOUND,GEOIP_OUTBOUND&sort=o https://sub.example.invalid/m15-r3-partial",
+		})
+		if partialPlan.Status() != StatusBlocked {
+			t.Fatalf("partial single-direction GEO override on dual request expected blocked, got %s %+v", partialPlan.Status(), partialPlan.Preview().Diagnostics)
+		}
+		partialPrep := admitterPartial.Prepare(ctx, resPartial, PrepareInput{Plan: partialPlan, Actor: actor, Reader: reader})
+		if partialPrep.Status() != StatusBlocked {
+			t.Fatalf("Prepare on partial GEO override expected blocked, got %s", partialPrep.Status())
+		}
+		if reader.fetchCalls.Load() != fetchBeforeC || len(beV1.requests()) != wsBeforeC {
+			t.Fatalf("partial GEO override conflict must perform 0 fetch and 0 WS dials")
+		}
+		if qAfterC, _ := st.GetQuotaDaily(ctx, subj.OwnerID, day); qAfterC != qBeforeC {
+			t.Fatalf("partial GEO override conflict must not deduct quota: before=%+v after=%+v", qBeforeC, qAfterC)
 		}
 	})
 }

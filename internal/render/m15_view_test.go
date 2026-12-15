@@ -149,4 +149,53 @@ func TestM15UnitViewAndTextFormattingForScriptsAndRedactedGeo(t *testing.T) {
 	if sum.Rows[0].ScriptCells["script#0"] != "解锁(US)" || sum.Rows[0].ScriptCells["script#1"] != "不解锁" {
 		t.Fatalf("summary script cells mismatch: %+v", sum.Rows[0])
 	}
+
+	// M15-R1: N/A / N/A1 script cells with Quality=no_data, Reason=script_no_response MUST display verbatim in text view.
+	naUnit := store.UnitSnapshot{
+		ID:         "u_m15_na",
+		BackendID:  "beA",
+		Status:     store.TaskFailed,
+		ReasonCode: miaospeed.ReasonScriptNoResponse,
+		Stats: store.UnitPublicStats{
+			TotalNodes:     1,
+			CompletedSlots: 1,
+			UsableSlots:    0,
+		},
+		Scripts: []store.TaskScriptManifest{
+			{ScriptID: "script#0", ScriptType: "media", DisplayName: "Disney+", SourceKind: "file", Ordinal: 0},
+			{ScriptID: "script#1", ScriptType: "media", DisplayName: "Netflix", SourceKind: "file", Ordinal: 1},
+		},
+		Slots: []store.SlotSnapshot{
+			{
+				InputIndex: 0,
+				Name:       "DeadNode",
+				Status:     "completed",
+				Usable:     false,
+				ReasonCode: miaospeed.ReasonScriptNoResponse,
+				Metrics: []store.PublicMetric{
+					{Type: string(miaospeed.MatrixScriptTest), Quality: "no_data", Reason: miaospeed.ReasonScriptNoResponse, Value: map[string]any{"key": "script#0", "text": "N/A1", "background": "142,140,142", "time_elapsed": 15000}},
+					{Type: string(miaospeed.MatrixScriptTest), Quality: "no_data", Reason: miaospeed.ReasonScriptNoResponse, Value: map[string]any{"key": "script#1", "text": "N/A", "background": "142,140,142", "time_elapsed": 15000}},
+				},
+			},
+		},
+	}
+	naView := BuildUnitView(BuildUnitViewInput{
+		Snapshot:    snap,
+		Unit:        naUnit,
+		SortMode:    command.SortOrigin,
+		SortProven:  true,
+		Location:    time.UTC,
+		GeneratedAt: now,
+	})
+	if naView.Rows[0].ScriptCells[0].State != MetricNoData || naView.Rows[0].ScriptCells[0].Display != "N/A1" ||
+		naView.Rows[0].ScriptCells[1].State != MetricNoData || naView.Rows[0].ScriptCells[1].Display != "N/A" {
+		t.Fatalf("N/A script cells must preserve N/A1 / N/A verbatim, got %+v", naView.Rows[0].ScriptCells)
+	}
+	naPages := FormatUnitTextPages(naView, 16, 4096)
+	if len(naPages) != 1 || !strings.Contains(naPages[0], "Disney+:N/A1") || !strings.Contains(naPages[0], "Netflix:N/A") {
+		t.Fatalf("text view must display N/A1 and N/A verbatim:\n%v", naPages)
+	}
+	if FormatSafeReasonCodeCN(miaospeed.ReasonScriptNoResponse) != "脚本无响应" {
+		t.Fatalf("unexpected reason label for script_no_response: %q", FormatSafeReasonCodeCN(miaospeed.ReasonScriptNoResponse))
+	}
 }

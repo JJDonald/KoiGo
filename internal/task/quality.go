@@ -212,8 +212,10 @@ func evaluateCustomUsability(matrices []miaospeed.DecodedMatrix) (bool, string) 
 		miaospeed.ReasonScriptTimeout,
 		miaospeed.ReasonScriptError,
 		miaospeed.ReasonScriptMissing,
+		miaospeed.ReasonScriptNoResponse,
 		miaospeed.ReasonDecodeError,
 		miaospeed.ReasonMissingMatrix,
+		miaospeed.ReasonEmptyResult,
 	}
 	for _, want := range priorityReasons {
 		for i := range matrices {

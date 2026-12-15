@@ -819,7 +819,13 @@ func (s *Service) buildM13StepItems(
 					if !gojaOn || !pingAllowed {
 						continue
 					}
-					if !migrate.CanSelectGojaScript(sc, scriptPol) {
+					selectable := false
+					if s.resolver != nil {
+						selectable = s.resolver.CanSelectGojaScript(sIdx, scriptPol)
+					} else {
+						selectable = migrate.CanSelectGojaScript(sc, scriptPol)
+					}
+					if !selectable {
 						continue
 					}
 					keyID := sc.Ref

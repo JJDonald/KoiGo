@@ -1340,8 +1340,43 @@ func compileExecutableMatrices(
 	}
 
 	loadedByID := make(map[string]migrate.LoadedScript, len(loaded))
+	ipScriptCount := 0
 	for _, ls := range loaded {
 		loadedByID[ls.ScriptID] = ls
+		if ls.ScriptType == string(miaospeed.ScriptTypeIP) {
+			ipScriptCount++
+		}
+	}
+	if ipScriptCount > 1 {
+		return nil, nil, nil, false, false, &migrate.ScriptLoadError{
+			Code:    "script_geo_override_conflict",
+			Message: "后端对入口和出口共用同一个 GEO 脚本，同一请求最多下发 1 个 ip 类型脚本",
+		}, nil
+	}
+
+	var geoReqIn, geoReqOut, geoOvrIn, geoOvrOut bool
+	for _, it := range items {
+		if it.Category != "geo" {
+			continue
+		}
+		switch it.CanonicalName {
+		case "GEOIP_INBOUND":
+			geoReqIn = true
+			if it.Engine == "gojajs" {
+				geoOvrIn = true
+			}
+		case "GEOIP_OUTBOUND":
+			geoReqOut = true
+			if it.Engine == "gojajs" {
+				geoOvrOut = true
+			}
+		}
+	}
+	if geoReqIn && geoReqOut && (geoOvrIn != geoOvrOut) {
+		return nil, nil, nil, false, false, &migrate.ScriptLoadError{
+			Code:    "script_geo_override_conflict",
+			Message: "后端对入口和出口共用同一个 GEO 脚本，同时请求双方向但仅单侧配置了 GEO 覆写，已阻断",
+		}, nil
 	}
 
 	out := make([]miaospeed.MatrixEntry, 0, len(items))
@@ -1383,11 +1418,10 @@ func compileExecutableMatrices(
 			out = append(out, miaospeed.MatrixEntry{Type: mt})
 		case miaospeed.MatrixInboundGeoIP, miaospeed.MatrixOutboundGeoIP:
 			if it.Engine == "gojajs" {
-				ls, ok := loadedByID[it.CanonicalName]
-				if !ok || ls.ScriptType != string(miaospeed.ScriptTypeIP) {
+				if ipScriptCount != 1 {
 					return nil, nil, nil, false, false, &migrate.ScriptLoadError{
-						Code:      "script_geo_direction_mismatch",
-						Message:   "所选 GEO 覆写脚本未能按方向受控装载，已阻断",
+						Code:      "script_geo_override_conflict",
+						Message:   "后端对入口和出口共用同一个 GEO 脚本，所选 GEO 覆写脚本未能唯一受控装载，已阻断",
 						ScriptRef: it.Identifier,
 					}, nil
 				}

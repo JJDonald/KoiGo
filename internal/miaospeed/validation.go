@@ -116,6 +116,7 @@ func ValidateRequest(req Request, token string, policy PreflightPolicy) Prefligh
 		res.Errors = append(res.Errors, "Options.Matrices must contain at least one matrix")
 	}
 	scriptIndex := make(map[string]Script, len(req.Configs.Scripts))
+	ipScriptCount := 0
 	for i, s := range req.Configs.Scripts {
 		if strings.TrimSpace(s.ID) == "" {
 			res.Errors = append(res.Errors, fmt.Sprintf("Configs.Scripts[%d] has empty ID", i))
@@ -128,6 +129,13 @@ func ValidateRequest(req Request, token string, policy PreflightPolicy) Prefligh
 		if s.Type != ScriptTypeMedia && s.Type != ScriptTypeIP {
 			res.Errors = append(res.Errors, fmt.Sprintf("Configs.Scripts[%d] (%q): unsupported script type %q (expected media or ip)", i, s.ID, s.Type))
 			continue
+		}
+		if s.Type == ScriptTypeIP {
+			ipScriptCount++
+			if ipScriptCount > 1 {
+				res.Errors = append(res.Errors, fmt.Sprintf("Configs.Scripts[%d] (%q): at most 1 ip-type GEO script is allowed per request (backend shares one GEO script for inbound and outbound)", i, s.ID))
+				continue
+			}
 		}
 		if strings.TrimSpace(s.Content) == "" {
 			res.Errors = append(res.Errors, fmt.Sprintf("Configs.Scripts[%d] (%q): script Content must be non-empty", i, s.ID))

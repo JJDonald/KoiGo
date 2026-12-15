@@ -54,11 +54,22 @@ func TestM15ScriptValidationAndSeparation(t *testing.T) {
 	if res := ValidateRequest(dupID, "tok", PreflightPolicy{}); res.OK() {
 		t.Fatalf("duplicate script ID must fail validation")
 	}
+
+	// M15-R3: At most 1 ip-type GEO script is allowed per request.
+	twoIP := baseReq
+	twoIP.Configs.Scripts = []Script{
+		{ID: "script#0", Type: ScriptTypeMedia, Content: "function handler(){return {text:'ok'};}", TimeoutMillis: 5000},
+		{ID: "GEOIP_INBOUND", Type: ScriptTypeIP, Content: "function handler(){return {country_code:'US'};}", TimeoutMillis: 5000},
+		{ID: "GEOIP_OUTBOUND", Type: ScriptTypeIP, Content: "function handler(){return {country_code:'JP'};}", TimeoutMillis: 5000},
+	}
+	if res := ValidateRequest(twoIP, "tok", PreflightPolicy{}); res.OK() {
+		t.Fatalf("2 ip-type GEO scripts in Configs.Scripts must fail validation")
+	}
 }
 
 func TestM15DecodeScriptStatusesSanitizationAndGeoSanitization(t *testing.T) {
-	// 1. Valid business conclusions (including "不解锁", "失败(IP阻止)", "自制(JP)", "原生", "非原生").
-	validTexts := []string{"解锁(US)", "不解锁", "失败", "失败(IP阻止)", "失败地区", "自制(JP)", "原生", "非原生", "JP"}
+	// 1. Valid business conclusions (including "不解锁", "失败", "失败(IP阻止)", "未知", "自制(JP)", "原生", "非原生").
+	validTexts := []string{"解锁(US)", "不解锁", "失败", "失败(IP阻止)", "失败地区", "自制(JP)", "未知", "原生", "非原生", "JP"}
 	for _, txt := range validTexts {
 		dm := DecodeMatrix(MatrixResponse{
 			Type:    MatrixScriptTest,
@@ -72,38 +83,70 @@ func TestM15DecodeScriptStatusesSanitizationAndGeoSanitization(t *testing.T) {
 		}
 	}
 
-	// 2. Explicit script timeout vs engine error vs missing vs empty result.
-	timeoutPayloads := []string{
-		`{"Key":"script#0","Text":"超时","TimeElapsed":5000}`,
-		`{"Key":"script#0","Text":"Timeout","TimeElapsed":5000}`,
-		`{"Key":"script#0","Text":"脚本超时","TimeElapsed":5000}`,
-		`{"Key":"script#0","Text":"context deadline exceeded","TimeElapsed":5000}`,
-		`{"Key":"script#0","Text":"","Timeout":true,"TimeElapsed":5000}`,
+	// 1b. M15-R1: Case-insensitive "^N/A\d*$" (e.g. N/A, N/A1..N/A5) is unusable no_data / script_no_response,
+	// preserving original Text verbatim even when TimeElapsed is large.
+	naPayloads := []struct {
+		payload  string
+		wantText string
+	}{
+		{`{"Key":"script#0","Text":"N/A","Background":"142,140,142","TimeElapsed":15000}`, "N/A"},
+		{`{"Key":"script#0","Text":"n/a","TimeElapsed":300}`, "n/a"},
+		{`{"Key":"script#0","Text":"N/A1","TimeElapsed":120}`, "N/A1"},
+		{`{"Key":"script#0","Text":"N/A5","TimeElapsed":200}`, "N/A5"},
+		{`{"Key":"script#0","Text":"N/A12","TimeElapsed":200}`, "N/A12"},
 	}
-	for _, p := range timeoutPayloads {
-		dm := DecodeMatrix(MatrixResponse{Type: MatrixScriptTest, Payload: p})
-		if dm.Quality != MatrixQualityFailed || dm.QualityReason != ReasonScriptTimeout {
-			t.Fatalf("timeout payload %s: got quality=%s reason=%s", p, dm.Quality, dm.QualityReason)
+	for _, tc := range naPayloads {
+		dm := DecodeMatrix(MatrixResponse{Type: MatrixScriptTest, Payload: tc.payload})
+		if dm.Status != MatrixStatusOK || dm.Quality != MatrixQualityNoData || dm.QualityReason != ReasonScriptNoResponse {
+			t.Fatalf("N/A payload %s: got status=%s quality=%s reason=%s", tc.payload, dm.Status, dm.Quality, dm.QualityReason)
+		}
+		if dm.Script == nil || dm.Script.Text != tc.wantText {
+			t.Fatalf("N/A payload %s must preserve text %q verbatim, got %+v", tc.payload, tc.wantText, dm.Script)
 		}
 	}
 
-	errPayloads := []string{
-		`{"Key":"script#0","Text":"脚本出错","TimeElapsed":12}`,
-		`{"Key":"script#0","Text":"脚本异常","TimeElapsed":12}`,
-		`{"Key":"script#0","Text":"TypeError: undefined is not a function","TimeElapsed":12}`,
-		`{"Key":"script#0","Text":"JS Error: reference error","TimeElapsed":12}`,
-		`{"Key":"script#0","Text":"","Error":"goja panic","TimeElapsed":12}`,
+	// 2. M15-R2: Upstream real 5-field wire payloads classify empty Text by effective per-script timeout,
+	// and real catch text "脚本出错" as script_error (zero dependency on nonexistent Timeout/Error fields).
+	timeoutCases := []struct {
+		name     string
+		payload  string
+		timeouts map[string]uint64
+	}{
+		{"real_empty_default_10s", `{"Key":"script#0","Text":"","TimeElapsed":10003}`, nil},
+		{"real_empty_within_tolerance", `{"Key":"script#0","Text":"","TimeElapsed":9750}`, nil},
+		{"real_empty_custom_3s", `{"Key":"script#0","Text":"","TimeElapsed":2900}`, map[string]uint64{"script#0": 3000}},
+		{"real_empty_clamped_1s", `{"Key":"script#0","Text":"","TimeElapsed":900}`, map[string]uint64{"script#0": 500}},
+		{"explicit_text_timeout_cn", `{"Key":"script#0","Text":"脚本超时","TimeElapsed":5000}`, nil},
 	}
-	for _, p := range errPayloads {
-		dm := DecodeMatrix(MatrixResponse{Type: MatrixScriptTest, Payload: p})
-		if dm.Quality != MatrixQualityFailed || dm.QualityReason != ReasonScriptError {
-			t.Fatalf("error payload %s: got quality=%s reason=%s", p, dm.Quality, dm.QualityReason)
+	for _, tc := range timeoutCases {
+		dm := DecodeMatrixWithScriptTimeouts(MatrixResponse{Type: MatrixScriptTest, Payload: tc.payload}, tc.timeouts)
+		if dm.Status != MatrixStatusOK || dm.Quality != MatrixQualityFailed || dm.QualityReason != ReasonScriptTimeout {
+			t.Fatalf("timeout case %s (%s): got status=%s quality=%s reason=%s", tc.name, tc.payload, dm.Status, dm.Quality, dm.QualityReason)
 		}
 	}
 
-	emptyText := DecodeMatrix(MatrixResponse{Type: MatrixScriptTest, Payload: `{"Key":"script#0","Text":"  \n\t ","TimeElapsed":5}`})
-	if emptyText.Quality != MatrixQualityNoData || emptyText.QualityReason != ReasonEmptyResult {
-		t.Fatalf("empty script text: got quality=%s reason=%s", emptyText.Quality, emptyText.QualityReason)
+	errCases := []struct {
+		name     string
+		payload  string
+		timeouts map[string]uint64
+	}{
+		{"real_empty_short_elapsed", `{"Key":"script#0","Text":"","TimeElapsed":3}`, nil},
+		{"real_whitespace_short_elapsed", `{"Key":"script#0","Text":"  \n\t ","TimeElapsed":5}`, nil},
+		{"real_empty_below_custom_timeout", `{"Key":"script#0","Text":"","TimeElapsed":1200}`, map[string]uint64{"script#0": 5000}},
+		{"real_disney_catch_text", `{"Key":"script#0","Text":"脚本出错","TimeElapsed":12}`, nil},
+		{"explicit_js_typeerror", `{"Key":"script#0","Text":"TypeError: undefined is not a function","TimeElapsed":12}`, nil},
+	}
+	for _, tc := range errCases {
+		dm := DecodeMatrixWithScriptTimeouts(MatrixResponse{Type: MatrixScriptTest, Payload: tc.payload}, tc.timeouts)
+		if dm.Status != MatrixStatusOK || dm.Quality != MatrixQualityFailed || dm.QualityReason != ReasonScriptError {
+			t.Fatalf("error case %s (%s): got status=%s quality=%s reason=%s", tc.name, tc.payload, dm.Status, dm.Quality, dm.QualityReason)
+		}
+	}
+
+	// Zero ScriptTestDS struct (missing script ID on backend) -> script_missing.
+	missingScript := DecodeMatrix(MatrixResponse{Type: MatrixScriptTest, Payload: `{"Key":"","Text":"","TimeElapsed":0}`})
+	if missingScript.Status != MatrixStatusDecodeError || missingScript.Quality != MatrixQualityDecodeError || missingScript.QualityReason != ReasonScriptMissing {
+		t.Fatalf("zero script payload expected script_missing, got %+v", missingScript)
 	}
 
 	// 3. Control chars, newlines, BiDi override spoofing, and oversized text safely stripped & bounded.

@@ -101,10 +101,20 @@ func (e *Executor) Execute(ctx context.Context, in ExecuteInput) Report {
 	}
 
 	mode := InferMode(in.Mode, req.Options.Matrices)
+	var reqScriptTimeouts map[string]uint64
+	if len(req.Configs.Scripts) > 0 {
+		reqScriptTimeouts = make(map[string]uint64, len(req.Configs.Scripts))
+		for _, sc := range req.Configs.Scripts {
+			if sc.Type == miaospeed.ScriptTypeMedia && sc.ID != "" {
+				reqScriptTimeouts[sc.ID] = sc.TimeoutMillis
+			}
+		}
+	}
 	mergerOpts := MergerOptions{
 		AllowSingleResidualBackfill: true,
 		Mode:                        mode,
 		RequestedMatrices:           append([]miaospeed.MatrixEntry(nil), req.Options.Matrices...),
+		ScriptTimeouts:              reqScriptTimeouts,
 	}
 	if in.MergerOptions != nil {
 		mergerOpts = *in.MergerOptions
@@ -113,6 +123,9 @@ func (e *Executor) Execute(ctx context.Context, in ExecuteInput) Report {
 		}
 		if len(mergerOpts.RequestedMatrices) == 0 {
 			mergerOpts.RequestedMatrices = append([]miaospeed.MatrixEntry(nil), req.Options.Matrices...)
+		}
+		if len(mergerOpts.ScriptTimeouts) == 0 && len(reqScriptTimeouts) > 0 {
+			mergerOpts.ScriptTimeouts = reqScriptTimeouts
 		}
 	}
 	merger := NewMerger(taskID, unitID, req.Nodes, &mergerOpts)

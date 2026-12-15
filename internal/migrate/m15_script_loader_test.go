@@ -267,13 +267,18 @@ func TestM15ScriptLoaderFailClosedSecurityBoundaries(t *testing.T) {
 			wantCode: "script_cpython_unsupported",
 		},
 		{
+			name:     "timeout_too_small",
+			script:   AnalyzedScript{Index: 15, Ref: "script#15", Name: "fast", Engine: "gojajs", SourceKind: "inline", Enabled: true, InlineContent: "function handler(){}", HasTimeout: true, TimeoutMillis: 500},
+			wantCode: "script_timeout_invalid",
+		},
+		{
 			name:     "timeout_too_large",
-			script:   AnalyzedScript{Index: 15, Ref: "script#15", Name: "slow", Engine: "gojajs", SourceKind: "inline", Enabled: true, InlineContent: "function handler(){}", HasTimeout: true, TimeoutMillis: 99999},
+			script:   AnalyzedScript{Index: 16, Ref: "script#16", Name: "slow", Engine: "gojajs", SourceKind: "inline", Enabled: true, InlineContent: "function handler(){}", HasTimeout: true, TimeoutMillis: 60001},
 			wantCode: "script_timeout_invalid",
 		},
 		{
 			name:     "geo_unknown_direction",
-			script:   AnalyzedScript{Index: 16, Ref: "script#16", Name: "custom_geo", Engine: "gojajs", SourceKind: "inline", Enabled: true, IsGeo: true, InlineContent: "function handler(){}"},
+			script:   AnalyzedScript{Index: 17, Ref: "script#17", Name: "custom_geo", Engine: "gojajs", SourceKind: "inline", Enabled: true, IsGeo: true, InlineContent: "function handler(){}"},
 			wantCode: "script_geo_direction_invalid",
 		},
 	}
@@ -345,5 +350,114 @@ scriptConfig:
 	}
 	if _, sErr := LoadTaskScripts(catTotal, checks, pol); sErr == nil || sErr.Code != "script_total_size_exceeded" {
 		t.Fatalf("expected script_total_size_exceeded for 5x220KiB payload, got %v", sErr)
+	}
+
+	// N01: Verify exact upstream timeout bounds [1000, 60000]ms succeed and error text matches 1000–60000ms.
+	for _, okMs := range []int64{1000, 10000, 60000} {
+		ls, sErr := LoadScript(AnalyzedScript{
+			Index: 0, Ref: "script#0", Name: "bound_ok", Engine: "gojajs", SourceKind: "inline",
+			Enabled: true, InlineContent: "function handler(){return {text:'ok'};}", HasTimeout: true, TimeoutMillis: okMs,
+		}, pol)
+		if sErr != nil || ls.TimeoutMillis != uint64(okMs) {
+			t.Fatalf("timeout %dms should succeed, got ls=%+v err=%v", okMs, ls, sErr)
+		}
+	}
+	if _, sErr := LoadScript(AnalyzedScript{
+		Index: 0, Ref: "script#0", Name: "bound_bad", Engine: "gojajs", SourceKind: "inline",
+		Enabled: true, InlineContent: "function handler(){}", HasTimeout: true, TimeoutMillis: 999,
+	}, pol); sErr == nil || sErr.Code != "script_timeout_invalid" || !strings.Contains(sErr.Message, "1000–60000ms") {
+		t.Fatalf("timeout 999ms expected script_timeout_invalid mentioning 1000–60000ms, got %v", sErr)
+	}
+}
+
+func TestM15R3GeoSingleScriptSemanticsAndN02Notice(t *testing.T) {
+	// N02: Verify KoiGo attribution notice exists alongside upstream THIRD-PARTY-LICENSES.md.
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	noticeRaw, err := os.ReadFile(filepath.Join(repoRoot, "resources", "scripts", "NOTICE.md"))
+	if err != nil {
+		t.Fatalf("resources/scripts/NOTICE.md missing: %v", err)
+	}
+	for _, want := range []string{"https://github.com/koipy-org/koipy", "a1b622bd78c0c5d74f19c7d3ebe015f31018ed75", "MIT", "resources/scripts/builtin/youtube.js"} {
+		if !strings.Contains(string(noticeRaw), want) {
+			t.Fatalf("NOTICE.md missing %q", want)
+		}
+	}
+
+	sharedJS := "function handler() { return { country_code: 'US', ip: '198.51.100.1' }; }"
+	otherJS := "function handler() { return { country_code: 'JP', ip: '198.51.100.2' }; }"
+
+	// Case 1: Dual direction with IDENTICAL content SHA256 -> deduplicated to 1 ip script!
+	catSame, err := LoadStaticCatalogBytes([]byte(`
+admin: [1001]
+scriptConfig:
+  scripts:
+    - name: GEOIP_INBOUND
+      type: gojajs
+      content: "`+sharedJS+`"
+    - name: GEOIP_OUTBOUND
+      type: gojajs
+      content: "`+sharedJS+`"
+`), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	itemsSame, _, _, _ := catSame.ResolveChecksWithOptions([]string{"GEOIP_INBOUND", "GEOIP_OUTBOUND"}, true)
+	loadedSame, sErr := LoadTaskScripts(catSame, itemsSame, ScriptLoadPolicy{})
+	if sErr != nil {
+		t.Fatalf("dual GEO with identical SHA256 should succeed, got %v", sErr)
+	}
+	if len(loadedSame) != 1 || loadedSame[0].ScriptType != "ip" || loadedSame[0].Content != sharedJS {
+		t.Fatalf("dual GEO with identical SHA256 must emit exactly 1 ip script, got %+v", loadedSame)
+	}
+
+	// Case 2: Dual direction with DIFFERENT content -> Fail-Closed script_geo_override_conflict!
+	catDiff, err := LoadStaticCatalogBytes([]byte(`
+admin: [1001]
+scriptConfig:
+  scripts:
+    - name: GEOIP_INBOUND
+      type: gojajs
+      content: "`+sharedJS+`"
+    - name: GEOIP_OUTBOUND
+      type: gojajs
+      content: "`+otherJS+`"
+`), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	itemsDiff, _, _, _ := catDiff.ResolveChecksWithOptions([]string{"GEOIP_INBOUND", "GEOIP_OUTBOUND"}, true)
+	if _, sErr := LoadTaskScripts(catDiff, itemsDiff, ScriptLoadPolicy{}); sErr == nil ||
+		sErr.Code != "script_geo_override_conflict" ||
+		!strings.Contains(sErr.Message, "后端对入口和出口共用同一个 GEO 脚本") {
+		t.Fatalf("dual GEO with different overrides must fail with script_geo_override_conflict, got %v", sErr)
+	}
+
+	// Case 3: Only ONE direction configured override, BOTH directions requested -> Fail-Closed script_geo_override_conflict!
+	catPartial, err := LoadStaticCatalogBytes([]byte(`
+admin: [1001]
+scriptConfig:
+  scripts:
+    - name: GEOIP_OUTBOUND
+      type: gojajs
+      content: "`+otherJS+`"
+`), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	itemsPartial, _, _, _ := catPartial.ResolveChecksWithOptions([]string{"GEOIP_INBOUND", "GEOIP_OUTBOUND"}, true)
+	if _, sErr := LoadTaskScripts(catPartial, itemsPartial, ScriptLoadPolicy{}); sErr == nil ||
+		sErr.Code != "script_geo_override_conflict" ||
+		!strings.Contains(sErr.Message, "后端对入口和出口共用同一个 GEO 脚本") {
+		t.Fatalf("partial GEO override with dual directions must fail with script_geo_override_conflict, got %v", sErr)
+	}
+
+	// Case 4: Single direction requested with its own override -> allowed (1 ip script).
+	itemsSingle, _, _, _ := catPartial.ResolveChecksWithOptions([]string{"GEOIP_OUTBOUND"}, true)
+	loadedSingle, sErr := LoadTaskScripts(catPartial, itemsSingle, ScriptLoadPolicy{})
+	if sErr != nil || len(loadedSingle) != 1 || loadedSingle[0].ScriptID != "GEOIP_OUTBOUND" || loadedSingle[0].ScriptType != "ip" {
+		t.Fatalf("single GEO override should succeed, got loaded=%+v err=%v", loadedSingle, sErr)
 	}
 }

@@ -918,7 +918,12 @@ func buildScriptCell(sl store.SlotSnapshot, col ScriptColumnView) ScriptCellView
 		return base
 	case string(miaospeed.MatrixQualityNoData):
 		base.State = MetricNoData
-		base.Display = "无数据"
+		if matched.Reason == miaospeed.ReasonScriptNoResponse && text != "" {
+			// M15-R1: Display "N/A" (or "N/A1"-"N/A5") verbatim in text views.
+			base.Display = truncateRunes(text, miaospeed.MaxScriptTextRunes)
+		} else {
+			base.Display = "无数据"
+		}
 		return base
 	case string(miaospeed.MatrixQualityValid), "":
 		if text == "" {
@@ -1494,6 +1499,8 @@ func FormatSafeReasonCodeCN(code string) string {
 		return "脚本异常"
 	case "script_missing":
 		return "脚本缺失"
+	case "script_no_response":
+		return "脚本无响应"
 	case "empty_result":
 		return "无检测结果"
 	case "auth_revoked", "auth_denied", "auth_expired":

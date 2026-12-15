@@ -656,4 +656,69 @@ scriptConfig:
 			t.Fatalf("unexpected dispatched script: id=%s type=%s len=%d", sc.ID, sc.Type, len(sc.Content))
 		}
 	}
+
+	// N03: Verify Resolver eligibility cache avoids repeated disk reads on check picker renders using an
+	// isolated temp resources_root, while live Resolve/LoadTaskScripts still fails closed if deleted before dispatch.
+	t.Run("N03_selector_eligibility_cached_and_dispatch_still_live_fail_closed", func(t *testing.T) {
+		tmpRes := t.TempDir()
+		tmpScriptDir := filepath.Join(tmpRes, "scripts", "builtin")
+		if err := os.MkdirAll(tmpScriptDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		tmpJS := filepath.Join(tmpScriptDir, "ephemeral.js")
+		if err := os.WriteFile(tmpJS, []byte("function handler(){ return { text: '解锁(US)' }; }"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		tmpCat, err := migrate.LoadStaticCatalogBytes([]byte(`
+admin: [9007199254740993]
+user: [9007199254740993]
+slaveConfig:
+  slaves:
+    - id: beA
+      type: miaospeed
+      address: "127.0.0.1:1"
+      tls: false
+      invoker: "100001"
+      token: "SYNTH_TOK"
+      option:
+        apiVersion: 2
+scriptConfig:
+  scripts:
+    - name: EphemeralCheck
+      type: gojajs
+      rank: 1
+      content: "scripts/builtin/ephemeral.js"
+`), tmpRes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tmpResv, err := command.NewResolver(tmpCat, tgAuth)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tmpResv.EnableGojaScripts(migrate.ScriptLoadPolicy{ResourcesRoot: tmpRes})
+
+		// Delete file AFTER binding: cached eligibility stays true (proving zero disk re-read on picker render),
+		// whereas live Resolve/LoadTaskScripts MUST still fail closed!
+		if err := os.Remove(tmpJS); err != nil {
+			t.Fatal(err)
+		}
+		idx := tmpCat.ExactScriptIndex["EphemeralCheck"][0]
+		if !tmpResv.CanSelectGojaScript(idx, tmpResv.ScriptLoadPolicy()) {
+			t.Fatalf("expected Resolver.CanSelectGojaScript to use cached eligibility without re-reading disk (N03)")
+		}
+		n03Actor := access.VerifiedTelegramIdentity{
+			Kind:     access.TelegramActorPersonal,
+			UserID:   m13TestAdminUID,
+			ChatID:   m13TestAdminUID,
+			ChatType: access.ChatPrivate,
+		}
+		failPlan := tmpResv.Resolve(ctx, command.ResolveInput{
+			Actor:   n03Actor,
+			RawText: "/test?s=beA&script=EphemeralCheck&sort=o https://sub.example.invalid/n03-removed",
+		})
+		if failPlan.Status() != command.StatusBlocked {
+			t.Fatalf("live Resolve/LoadTaskScripts must still fail closed after script file disappears, got %s", failPlan.Status())
+		}
+	})
 }

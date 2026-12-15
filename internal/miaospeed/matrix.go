@@ -49,19 +49,46 @@ const (
 	ReasonScriptMissing     = "script_missing"
 	ReasonScriptTimeout     = "script_timeout"
 	ReasonScriptError       = "script_error"
+	ReasonScriptNoResponse  = "script_no_response"
 	ReasonMissingMatrix     = "missing_matrix"
 	ReasonBackendInitFailed = "backend_init_failed"
 	ReasonConflict          = "conflict"
 	ReasonMissing           = "missing"
 )
 
-// Display text safety bounds for untrusted backend matrix payloads (M15).
+// Display text safety bounds and upstream Miaospeed script timeout semantics (M15 / R2).
 const (
 	MaxScriptKeyRunes   = 64
 	MaxScriptTextRunes  = 128
 	MaxScriptColorRunes = 32
 	MaxGeoTextRunes     = 64
+
+	// Upstream Miaospeed engine.RunWithTimeout clamps script execution timeout to [1000, 60000]ms.
+	MinScriptTimeoutMs     uint64 = 1000
+	DefaultScriptTimeoutMs uint64 = 10000
+	MaxScriptTimeoutMs     uint64 = 60000
+
+	// ScriptTimeoutToleranceMs tolerates minor timer/scheduling jitter when classifying empty-Text
+	// TEST_SCRIPT payloads returned by upstream Miaospeed (vm.Interrupt vs JS error): if Text is
+	// empty and TimeElapsed >= clampedEffectiveTimeout - 250ms, classify as script_timeout;
+	// otherwise classify as script_error.
+	ScriptTimeoutToleranceMs int64 = 250
 )
+
+// ClampScriptTimeoutMs normalizes a requested script timeout (ms) using upstream Miaospeed's
+// [1000, 60000]ms engine clamp, defaulting 0 to DefaultScriptTimeoutMs (10000ms).
+func ClampScriptTimeoutMs(timeoutMs uint64) int64 {
+	if timeoutMs == 0 {
+		return int64(DefaultScriptTimeoutMs)
+	}
+	if timeoutMs < MinScriptTimeoutMs {
+		return int64(MinScriptTimeoutMs)
+	}
+	if timeoutMs > MaxScriptTimeoutMs {
+		return int64(MaxScriptTimeoutMs)
+	}
+	return int64(timeoutMs)
+}
 
 // MissingScriptMatrix builds an explicit missing-quality DecodedMatrix for a requested TEST_SCRIPT
 // entry omitted by the backend, preserving its requested script ID for strict column alignment.
@@ -218,9 +245,17 @@ type DecodedMatrix struct {
 	Script         *ScriptResult   `json:"script,omitempty"`
 }
 
-// DecodeMatrix parses a single MatrixResponse according to Miaospeed DS definitions.
+// DecodeMatrix parses a single MatrixResponse according to Miaospeed DS definitions, using
+// DefaultScriptTimeoutMs (10000ms) when classifying empty-Text TEST_SCRIPT payloads.
 // Speed values remain in B/s; packet loss remains in 0-100%; RTT/HTTP pings remain in ms.
 func DecodeMatrix(raw MatrixResponse) DecodedMatrix {
+	return DecodeMatrixWithScriptTimeouts(raw, nil)
+}
+
+// DecodeMatrixWithScriptTimeouts parses a single MatrixResponse using per-script effective timeouts
+// (keyed by Script.ID) so empty-Text TEST_SCRIPT payloads returned by upstream Miaospeed can be
+// accurately classified into script_timeout vs script_error.
+func DecodeMatrixWithScriptTimeouts(raw MatrixResponse, scriptTimeouts map[string]uint64) DecodedMatrix {
 	out := DecodedMatrix{
 		Type: raw.Type,
 	}
@@ -495,15 +530,10 @@ func DecodeMatrix(raw MatrixResponse) DecodedMatrix {
 		return out
 
 	case MatrixScriptTest:
-		var rawDS struct {
-			Key         string `json:"Key"`
-			Text        string `json:"Text"`
-			Color       string `json:"Color,omitempty"`
-			Background  string `json:"Background,omitempty"`
-			TimeElapsed int64  `json:"TimeElapsed"`
-			Error       string `json:"Error,omitempty"`
-			Timeout     bool   `json:"Timeout,omitempty"`
-		}
+		// Upstream Miaospeed interfaces.ScriptTestDS exposes strictly 5 wire fields:
+		// Key, Text, Color, Background, and TimeElapsed. On vm.Interrupt timeout or JS
+		// runtime/compile error, engine.RunWithTimeout returns empty Text with real TimeElapsed.
+		var rawDS ScriptResult
 		if err := json.Unmarshal([]byte(payload), &rawDS); err != nil {
 			return decodeErr(out, err)
 		}
@@ -514,8 +544,7 @@ func DecodeMatrix(raw MatrixResponse) DecodedMatrix {
 			Background:  SanitizeMatrixText(rawDS.Background, MaxScriptColorRunes),
 			TimeElapsed: rawDS.TimeElapsed,
 		}
-		errMsg := SanitizeMatrixText(rawDS.Error, MaxScriptTextRunes)
-		if ds.Key == "" && ds.Text == "" && ds.TimeElapsed == 0 && !rawDS.Timeout && errMsg == "" {
+		if ds.Key == "" && ds.Text == "" && ds.TimeElapsed == 0 {
 			out.Status = MatrixStatusDecodeError
 			out.Quality = MatrixQualityDecodeError
 			out.QualityReason = ReasonScriptMissing
@@ -526,18 +555,32 @@ func DecodeMatrix(raw MatrixResponse) DecodedMatrix {
 		out.Script = &ds
 		out.Status = MatrixStatusOK
 		switch {
-		case rawDS.Timeout || isExplicitScriptTimeoutText(ds.Text):
+		case ds.Text == "":
+			var reqTimeout uint64
+			if scriptTimeouts != nil {
+				reqTimeout = scriptTimeouts[ds.Key]
+			}
+			effTimeoutMs := ClampScriptTimeoutMs(reqTimeout)
 			out.Quality = MatrixQualityFailed
-			out.QualityReason = ReasonScriptTimeout
-		case errMsg != "" || isExplicitScriptErrorText(ds.Text):
+			if ds.TimeElapsed >= effTimeoutMs-ScriptTimeoutToleranceMs {
+				out.QualityReason = ReasonScriptTimeout
+			} else {
+				out.QualityReason = ReasonScriptError
+			}
+		case isScriptNoResponseText(ds.Text):
+			// R1: Built-in scripts return "N/A" (or "N/A1"-"N/A5") when proxy/target fails to respond.
+			// Keep ds.Text verbatim for display while marking the measurement unusable (no_data).
+			out.Quality = MatrixQualityNoData
+			out.QualityReason = ReasonScriptNoResponse
+		case isExplicitScriptErrorText(ds.Text):
 			out.Quality = MatrixQualityFailed
 			out.QualityReason = ReasonScriptError
-		case ds.Text == "":
-			out.Quality = MatrixQualityNoData
-			out.QualityReason = ReasonEmptyResult
+		case isExplicitScriptTimeoutText(ds.Text):
+			out.Quality = MatrixQualityFailed
+			out.QualityReason = ReasonScriptTimeout
 		default:
-			// Explicit detection conclusions (including "解锁(US)", "不解锁", "失败", "失败地区",
-			// "自制(JP)", "原生", "非原生", region codes, etc.) are valid measurements (usable=true).
+			// Explicit detection conclusions after reaching the target (including "解锁(US)", "不解锁",
+			// "失败", "失败(IP阻止)", "自制(JP)", "未知", "原生", "非原生", etc.) are valid (usable=true).
 			out.Quality = MatrixQualityValid
 		}
 		return out
@@ -667,6 +710,21 @@ func sanitizeMultiStacks(ms *MultiStacks) {
 	for _, g := range ms.IPv6Stack {
 		sanitizeGeoInfo(g)
 	}
+}
+
+// isScriptNoResponseText matches case-insensitive "^N/A\d*$" (e.g. "N/A", "N/A1"-"N/A5"),
+// which upstream builtin scripts emit when no HTTP response is received through the proxy.
+func isScriptNoResponseText(sanitized string) bool {
+	low := strings.ToLower(strings.TrimSpace(sanitized))
+	if !strings.HasPrefix(low, "n/a") {
+		return false
+	}
+	for i := 3; i < len(low); i++ {
+		if low[i] < '0' || low[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func isExplicitScriptTimeoutText(sanitized string) bool {

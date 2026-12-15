@@ -89,13 +89,16 @@ type Resolver struct {
 	catalog *migrate.StaticCatalog
 	tgAuth  *access.TelegramAuthorizer
 
-	rtMu         sync.RWMutex
-	backends     BackendRegistry
-	admitPolicy  *AdmitPolicy
-	replayStore  *store.Store
-	idemSecret   []byte
-	gojaEnabled  bool
-	scriptPolicy migrate.ScriptLoadPolicy
+	rtMu                sync.RWMutex
+	backends            BackendRegistry
+	admitPolicy         *AdmitPolicy
+	replayStore         *store.Store
+	idemSecret          []byte
+	gojaEnabled         bool
+	scriptPolicy        migrate.ScriptLoadPolicy
+	selectableGoja      map[int]bool
+	selectableGojaPol   migrate.ScriptLoadPolicy
+	selectableGojaReady bool
 }
 
 // NewResolver constructs an M09 Resolver backed by a static Koipy catalog and M07 live TelegramAuthorizer.
@@ -126,6 +129,7 @@ func (r *Resolver) BindExecutionRuntime(backends BackendRegistry, st *store.Stor
 		secCopy = append([]byte(nil), idemSecret...)
 	}
 	sp := scriptLoadPolicyFromAdmit(r.catalog, pCopy)
+	sel := computeSelectableGoja(r.catalog, sp)
 	r.rtMu.Lock()
 	r.backends = backends
 	r.replayStore = st
@@ -133,6 +137,9 @@ func (r *Resolver) BindExecutionRuntime(backends BackendRegistry, st *store.Stor
 	r.admitPolicy = &pCopy
 	r.gojaEnabled = true
 	r.scriptPolicy = sp
+	r.selectableGoja = sel
+	r.selectableGojaPol = sp
+	r.selectableGojaReady = true
 	r.rtMu.Unlock()
 }
 
@@ -145,10 +152,70 @@ func (r *Resolver) EnableGojaScripts(policy migrate.ScriptLoadPolicy) {
 	if strings.TrimSpace(policy.ResourcesRoot) == "" && r.catalog != nil {
 		policy.ResourcesRoot = r.catalog.ResourcesRoot
 	}
+	sel := computeSelectableGoja(r.catalog, policy)
 	r.rtMu.Lock()
 	r.gojaEnabled = true
 	r.scriptPolicy = policy
+	r.selectableGoja = sel
+	r.selectableGojaPol = policy
+	r.selectableGojaReady = true
 	r.rtMu.Unlock()
+}
+
+// CanSelectGojaScript reports whether the catalog script at configIndex is eligible to appear in
+// interactive check pickers, reusing the eligibility cache computed at runtime binding (N03) so
+// panel renders do not repeatedly read script files from disk. Real dispatch paths still perform
+// full live Fail-Closed LoadTaskScripts validation before execution.
+func (r *Resolver) CanSelectGojaScript(configIndex int, fallbackPolicy migrate.ScriptLoadPolicy) bool {
+	if r == nil || r.catalog == nil || configIndex < 0 || configIndex >= len(r.catalog.Scripts) {
+		return false
+	}
+	eff := fallbackPolicy
+	if strings.TrimSpace(eff.ResourcesRoot) == "" {
+		eff.ResourcesRoot = r.ScriptLoadPolicy().ResourcesRoot
+	}
+	r.rtMu.RLock()
+	if r.selectableGojaReady && sameScriptLoadPolicy(r.selectableGojaPol, eff) {
+		ok := r.selectableGoja[configIndex]
+		r.rtMu.RUnlock()
+		return ok
+	}
+	r.rtMu.RUnlock()
+
+	sel := computeSelectableGoja(r.catalog, eff)
+	r.rtMu.Lock()
+	r.selectableGoja = sel
+	r.selectableGojaPol = eff
+	r.selectableGojaReady = true
+	r.rtMu.Unlock()
+	return sel[configIndex]
+}
+
+func computeSelectableGoja(cat *migrate.StaticCatalog, policy migrate.ScriptLoadPolicy) map[int]bool {
+	if cat == nil || len(cat.OrderedSelectorScripts) == 0 {
+		return nil
+	}
+	out := make(map[int]bool, len(cat.OrderedSelectorScripts))
+	for _, sIdx := range cat.OrderedSelectorScripts {
+		if sIdx < 0 || sIdx >= len(cat.Scripts) {
+			continue
+		}
+		sc := cat.Scripts[sIdx]
+		if sc.Engine != "gojajs" || sc.IsGeo || !sc.Enabled || sc.Blocked || sc.ExactDuplicate {
+			continue
+		}
+		if migrate.CanSelectGojaScript(sc, policy) {
+			out[sIdx] = true
+		}
+	}
+	return out
+}
+
+func sameScriptLoadPolicy(a, b migrate.ScriptLoadPolicy) bool {
+	return strings.TrimSpace(a.ResourcesRoot) == strings.TrimSpace(b.ResourcesRoot) &&
+		a.MaxSingleScriptBytes == b.MaxSingleScriptBytes &&
+		a.MaxTotalScriptBytes == b.MaxTotalScriptBytes &&
+		a.DefaultTimeoutMs == b.DefaultTimeoutMs
 }
 
 // GojaScriptsEnabled reports whether controlled M15 gojajs script execution is enabled on this Resolver.

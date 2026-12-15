@@ -20,10 +20,10 @@ const (
 	// DefaultMaxTotalScriptBytes caps combined script payloads per task (Spec §2.1: 1 MiB).
 	DefaultMaxTotalScriptBytes int64 = 1024 * 1024
 
-	// Controlled script execution timeout bounds passed to Miaospeed (ms).
-	MinScriptTimeoutMs     uint64 = 100
+	// Controlled script execution timeout bounds aligned with upstream Miaospeed engine.RunWithTimeout ([1s, 60s]).
+	MinScriptTimeoutMs     uint64 = 1000
 	DefaultScriptTimeoutMs uint64 = 10000
-	MaxScriptTimeoutMs     uint64 = 30000
+	MaxScriptTimeoutMs     uint64 = 60000
 
 	containerResourcesPrefix = "/app/resources/"
 )
@@ -282,9 +282,9 @@ func LoadScript(sc AnalyzedScript, policy ScriptLoadPolicy) (LoadedScript, *Scri
 	}, nil
 }
 
-// LoadTaskScripts validates and loads all gojajs scripts needed by checks (both ScriptTypeMedia
-// and directional GEOIP_INBOUND/GEOIP_OUTBOUND ScriptTypeIP overrides when explicitly configured),
-// enforcing per-script and per-task total payload caps Fail-Closed.
+// LoadTaskScripts validates and loads all gojajs scripts needed by checks (ScriptTypeMedia and
+// at most one shared ScriptTypeIP GEO override), enforcing per-script/per-task payload caps and
+// upstream Miaospeed's single-GEO-script semantics Fail-Closed (M15 / R3).
 func LoadTaskScripts(cat *StaticCatalog, checks []ResolvedCheckItem, policy ScriptLoadPolicy) ([]LoadedScript, *ScriptLoadError) {
 	pol := normalizeScriptLoadPolicy(policy)
 	if pol.ResourcesRoot == "" && cat != nil && strings.TrimSpace(cat.ResourcesRoot) != "" {
@@ -292,12 +292,24 @@ func LoadTaskScripts(cat *StaticCatalog, checks []ResolvedCheckItem, policy Scri
 	}
 
 	var (
-		loaded     []LoadedScript
-		seenIDs    = make(map[string]bool)
-		totalBytes int64
+		loaded               []LoadedScript
+		seenIDs              = make(map[string]bool)
+		totalBytes           int64
+		geoRequestedInbound  bool
+		geoRequestedOutbound bool
+		geoOverrides         = make(map[string]LoadedScript, 2)
+		firstGeoOverride     *LoadedScript
 	)
 
 	for _, it := range checks {
+		if it.Category == "geo" {
+			switch it.CanonicalName {
+			case "GEOIP_INBOUND":
+				geoRequestedInbound = true
+			case "GEOIP_OUTBOUND":
+				geoRequestedOutbound = true
+			}
+		}
 		if it.Blocked {
 			return nil, &ScriptLoadError{
 				Code:      "script_blocked",
@@ -352,6 +364,32 @@ func LoadTaskScripts(cat *StaticCatalog, checks []ResolvedCheckItem, policy Scri
 					ScriptRef: it.Identifier,
 				}
 			}
+			if existing, dupDir := geoOverrides[it.CanonicalName]; dupDir {
+				if existing.ContentSHA256 != ls.ContentSHA256 {
+					return nil, &ScriptLoadError{
+						Code:      "script_geo_override_conflict",
+						Message:   "后端对入口和出口共用同一个 GEO 脚本，检测到冲突的 GEO 覆写脚本，已阻断",
+						ScriptRef: ls.ScriptID,
+					}
+				}
+				continue
+			}
+			geoOverrides[it.CanonicalName] = ls
+			if firstGeoOverride != nil {
+				// Upstream Miaospeed geo/macro.go takes only the first ip-type script for BOTH inbound
+				// and outbound; identical SHA256 is deduplicated to a single wire script, while different
+				// contents fail closed (M15-R3).
+				if firstGeoOverride.ContentSHA256 != ls.ContentSHA256 {
+					return nil, &ScriptLoadError{
+						Code:      "script_geo_override_conflict",
+						Message:   "后端对入口和出口共用同一个 GEO 脚本，入口与出口 GEO 覆写脚本内容不一致，已阻断",
+						ScriptRef: firstGeoOverride.ScriptID + "," + ls.ScriptID,
+					}
+				}
+				continue
+			}
+			lsCopy := ls
+			firstGeoOverride = &lsCopy
 		} else if ls.ScriptType != "media" {
 			return nil, &ScriptLoadError{
 				Code:      "script_geo_in_ordinary_selector_forbidden",
@@ -374,6 +412,17 @@ func LoadTaskScripts(cat *StaticCatalog, checks []ResolvedCheckItem, policy Scri
 		}
 		loaded = append(loaded, ls)
 	}
+
+	// M15-R3: When both GEOIP_INBOUND and GEOIP_OUTBOUND are requested, configuring an override on
+	// only one direction would silently hijack the other direction on upstream Miaospeed.
+	if geoRequestedInbound && geoRequestedOutbound && len(geoOverrides) == 1 && firstGeoOverride != nil {
+		return nil, &ScriptLoadError{
+			Code:      "script_geo_override_conflict",
+			Message:   "后端对入口和出口共用同一个 GEO 脚本，同时请求双方向但仅单侧配置了 GEO 覆写，已阻断",
+			ScriptRef: firstGeoOverride.ScriptID,
+		}
+	}
+
 	return loaded, nil
 }
 

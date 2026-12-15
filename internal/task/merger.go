@@ -22,6 +22,10 @@ type MergerOptions struct {
 	// RequestedMatrices lists the matrices explicitly requested on this task so completed slots
 	// that omit a requested matrix emit an explicit quality="missing" entry (R09).
 	RequestedMatrices []miaospeed.MatrixEntry
+
+	// ScriptTimeouts maps requested TEST_SCRIPT Script.ID -> configured TimeoutMillis so
+	// empty-Text script responses can be classified into script_timeout vs script_error (M15-R2).
+	ScriptTimeouts map[string]uint64
 }
 
 // MergerSnapshot captures an immutable point-in-time view of unit statistics for persistence callbacks.
@@ -68,6 +72,13 @@ func NewMerger(taskID, unitID string, nodes []miaospeed.RequestNode, opts *Merge
 		effectiveOpts = *opts
 		if effectiveOpts.Mode == "" {
 			effectiveOpts.Mode = ModeCustom
+		}
+		if len(opts.ScriptTimeouts) > 0 {
+			cp := make(map[string]uint64, len(opts.ScriptTimeouts))
+			for k, v := range opts.ScriptTimeouts {
+				cp[k] = v
+			}
+			effectiveOpts.ScriptTimeouts = cp
 		}
 	}
 
@@ -184,7 +195,7 @@ func (m *Merger) ApplyFrame(frame miaospeed.ParsedFrame, now time.Time) []Event 
 
 func (m *Merger) applySlotRecord(idx int, rec miaospeed.SlaveEntrySlot, source SlotSource, now time.Time) []Event {
 	m.firstRealNodeReceived = true
-	decoded, decodeErrs := decodeSlotMatrices(rec.Matrices, m.opts.RequestedMatrices, rec.IsBackendInitFailure())
+	decoded, decodeErrs := decodeSlotMatrices(rec.Matrices, m.opts.RequestedMatrices, m.opts.ScriptTimeouts, rec.IsBackendInitFailure())
 	slot := &m.slots[idx]
 
 	if slot.Status == SlotPending {
@@ -520,13 +531,13 @@ func (m *Merger) Finalize(finishedAt time.Time) Report {
 	}
 }
 
-func decodeSlotMatrices(raw []miaospeed.MatrixResponse, requested []miaospeed.MatrixEntry, initFailed bool) ([]miaospeed.DecodedMatrix, []string) {
+func decodeSlotMatrices(raw []miaospeed.MatrixResponse, requested []miaospeed.MatrixEntry, scriptTimeouts map[string]uint64, initFailed bool) ([]miaospeed.DecodedMatrix, []string) {
 	// Legacy path when no explicit RequestedMatrices were configured on MergerOptions.
 	if len(requested) == 0 {
 		decoded := make([]miaospeed.DecodedMatrix, 0, len(raw))
 		var errs []string
 		for i, mr := range raw {
-			dm := miaospeed.DecodeMatrix(mr)
+			dm := miaospeed.DecodeMatrixWithScriptTimeouts(mr, scriptTimeouts)
 			decoded = append(decoded, dm)
 			if dm.DecodeError != "" {
 				errs = append(errs, fmt.Sprintf("matrix[%d] (%s): %s", i, dm.Type, dm.DecodeError))
@@ -555,7 +566,7 @@ func decodeSlotMatrices(raw []miaospeed.MatrixResponse, requested []miaospeed.Ma
 	var errs []string
 
 	for i, mr := range raw {
-		dm := miaospeed.DecodeMatrix(mr)
+		dm := miaospeed.DecodeMatrixWithScriptTimeouts(mr, scriptTimeouts)
 		if dm.Type == miaospeed.MatrixScriptTest {
 			key := ""
 			if dm.Script != nil {
